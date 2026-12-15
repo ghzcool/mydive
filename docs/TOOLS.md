@@ -21,6 +21,14 @@ Typing and key presses.
 - Args: `action` (`type`, `press`, `hotkey`), `text`, `key`, `keys`.
 - `type` uses clipboard paste for Unicode (restores previous text clipboard).
 
+### `input_queue`
+Execute an ordered queue of **input (mouse and keyboard)** actions in one tool call.
+
+- Args: `actions` (non-empty list up to 100 objects, each `{action, ...}`), `delay_ms` (pause between actions, default 80), `stop_on_error` (default true).
+- Action types: mouse `move(x,y,duration)`, `click(x,y,button,clicks)`, `double_click`, `right_click`, `drag(x,y,to_x,to_y,button,duration)`, `scroll(x,y,clicks)`; keyboard `type(text)`, `press(key)`, `hotkey(keys)`; `wait(ms)`.
+- Returns a per-step summary (`executed N/M actions`, errors count); `is_error` when any step failed; supports cancellation (`cancel()` event checked between actions/waits).
+- Use it for predictable sequences (click → hotkey → type → Enter, select-all + type, drag, repeated clicks) instead of one model step per action. Single `mouse`/`keyboard` calls remain for actions that require inspecting a screenshot in between.
+
 ### `windows`
 Window and app management.
 

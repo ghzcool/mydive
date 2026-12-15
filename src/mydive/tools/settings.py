@@ -255,7 +255,7 @@ class SettingsTool(Tool):
                 "base_url": cfg.get(f"llm.{llm_active}.base_url", ""),
                 "max_steps": cfg.get("llm.max_steps", 30),
                 "reasoning_effort": cfg.get("llm.reasoning_effort", ""),
-                "context_window_tokens": cfg.get("llm.context_window_tokens", 32000),
+                "context_window_tokens": cfg.get("llm.context_window_tokens", 1000000),
                 "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.7),
                 "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),
             },

@@ -67,7 +67,7 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "api_key_env": "LOCAL_LLM_API_KEY",
     },
     ("stt", "local_whisper"): {
-        "model": "small",
+        "model": "whisper-large-v3-turbo",
         "device": "auto",
         "compute_type": "auto",
         "language": "ru",
@@ -136,11 +136,11 @@ LANGUAGES = [
     ("ja", "日本語"),
 ]
 WHISPER_MODELS = [
+    ("whisper-large-v3-turbo", "whisper-large-v3-turbo — рекомендуется (быстро и точно)"),
     ("tiny", "tiny — самый быстрый"),
     ("base", "base — быстрый"),
-    ("small", "small — рекомендуется"),
+    ("small", "small"),
     ("medium", "medium — точнее, медленнее"),
-    ("large-v3-turbo", "large-v3-turbo"),
     ("large-v3", "large-v3 — максимальное качество"),
 ]
 PIPER_VOICES = [
@@ -516,7 +516,7 @@ class SettingsDialog(QDialog):
         self._context_window.setRange(2000, 2000000)
         self._context_window.setSingleStep(1000)
         self._context_window.setSuffix(" токенов")
-        self._context_window.setValue(int(self.cfg.get("llm.context_window_tokens", 32000)))
+        self._context_window.setValue(int(self.cfg.get("llm.context_window_tokens", 1000000)))
         self._compact_ratio = QSpinBox(tab)
         self._compact_ratio.setRange(30, 95)
         self._compact_ratio.setSingleStep(5)

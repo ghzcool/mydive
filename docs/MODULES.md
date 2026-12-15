@@ -121,7 +121,7 @@ noise_scale = 0.667
 noise_w_scale = 0.8
 ```
 
-`audio.block_ms` default is 50 ms for responsive wake/barge-in detection. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API; empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
+Defaults (v0.1.8): wake phrase `компьютер` (aliases `["компьютер"]`), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 30`, `llm.reasoning_effort = "low"`, local STT model `whisper-large-v3-turbo` (mapped to faster-whisper `large-v3-turbo`). `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API; empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
 
 ## Extending with new modules
 

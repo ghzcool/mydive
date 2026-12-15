@@ -11,10 +11,10 @@ from .base import ImageAttachment, Tool, ToolResult
 class ScreenshotTool(Tool):
     name = "screenshot"
     description = (
-        "Capture the current screen on demand. Returns image dimensions, the scale factor "
-        "applied to the returned image, and the image itself. Mouse coordinates use original "
-        "screen pixels: if the returned image is scaled, multiply image coordinates by the "
-        "reported scale factor."
+        "Capture the current screen on demand. Returns the full screen size, captured area size, "
+        "returned screenshot size, the screenshot/screen size ratio, the screen/screenshot coordinate "
+        "scale factor and the origin, plus the image itself. Mouse coordinates use original screen "
+        "pixels: convert image coordinates using the reported scale factor and origin."
     )
     parameters = {
         "type": "object",
@@ -72,20 +72,35 @@ class ScreenshotTool(Tool):
             image = Image.frombytes("RGB", shot.size, shot.rgb)
 
         orig_w, orig_h = image.size
+        primary_w = int(monitors[1]["width"]) if len(monitors) > 1 else orig_w
+        primary_h = int(monitors[1]["height"]) if len(monitors) > 1 else orig_h
+        monitor_sizes = "; ".join(
+            f"{i}: {int(m['width'])}x{int(m['height'])} at ({int(m['left'])},{int(m['top'])})"
+            for i, m in enumerate(monitors[1:], start=1)
+        )
         limit = int(max_width) if max_width else self.default_max_width
-        scale = 1.0
+        scale_x = 1.0
+        scale_y = 1.0
         if limit and orig_w > limit:
             new_w = limit
             new_h = max(1, round(orig_h * limit / orig_w))
             image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            scale = orig_w / new_w
+            scale_x = orig_w / float(new_w)
+            scale_y = orig_h / float(new_h)
+        ret_w, ret_h = image.size
 
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=self.quality)
         text = (
-            f"Screen captured: original {orig_w}x{orig_h} px, origin=({bbox['left']},{bbox['top']}); "
-            f"returned image {image.size[0]}x{image.size[1]} px; scale factor {scale:.4g} "
-            "(screen_x = image_x * scale + origin_x, screen_y = image_y * scale + origin_y)."
+            f"Screen captured: full screen {primary_w}x{primary_h} px (monitors: {monitor_sizes or 'n/a'}); "
+            f"captured area original {orig_w}x{orig_h} px at origin=({bbox['left']},{bbox['top']}); "
+            f"returned screenshot {ret_w}x{ret_h} px; "
+            f"size ratio screenshot/screen = {ret_w / float(primary_w):.4f} x {ret_h / float(primary_h):.4f} "
+            f"(returned/captured area = {ret_w / float(orig_w):.4f} x {ret_h / float(orig_h):.4f}); "
+            f"coordinate scale factor screen/screenshot = {scale_x:.4f} x {scale_y:.4f} "
+            f"(screen_x = image_x * {scale_x:.4f} + {bbox['left']}, "
+            f"screen_y = image_y * {scale_y:.4f} + {bbox['top']}). "
+            "Mouse coordinates are original screen pixels."
         )
         return ToolResult(
             text=text,

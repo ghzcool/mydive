@@ -8,6 +8,7 @@ from ..config import Config
 from .automations import AutomationTool
 from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
+from .input_queue import InputQueueTool
 from .keyboard import KeyboardTool
 from .memory import MemoryTool
 from .mouse import MouseTool
@@ -30,6 +31,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "memory": MemoryTool,
     "settings": SettingsTool,
     "automations": AutomationTool,
+    "input_queue": InputQueueTool,
 }
 
 

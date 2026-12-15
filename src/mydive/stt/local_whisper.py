@@ -11,6 +11,23 @@ from .base import STTClient
 
 logger = logging.getLogger(__name__)
 
+_MODEL_ALIASES = {
+    "whisper-large-v3-turbo": "large-v3-turbo",
+    "whisper-large-v3": "large-v3",
+    "whisper-large-v2": "large-v2",
+    "whisper-medium": "medium",
+    "whisper-small": "small",
+    "whisper-base": "base",
+    "whisper-tiny": "tiny",
+}
+
+
+def normalize_model_name(value: str) -> str:
+    name = str(value or "").strip()
+    if name.lower() in _MODEL_ALIASES:
+        return _MODEL_ALIASES[name.lower()]
+    return name
+
 
 class LocalWhisperSTT(STTClient):
     """Offline transcription with faster-whisper on CUDA when available, else CPU."""
@@ -19,7 +36,7 @@ class LocalWhisperSTT(STTClient):
 
     def __init__(self, options: dict[str, Any]):
         self.options = dict(options)
-        self.model_name = str(options.get("model", "small"))
+        self.model_name = normalize_model_name(str(options.get("model", "small")))
         self.device = str(options.get("device", "auto") or "auto")
         self.compute_type = str(options.get("compute_type", "auto") or "auto")
         self.language = str(options.get("language", "ru") or "") or None

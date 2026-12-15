@@ -47,7 +47,7 @@ def build_agent(
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
         memory_store=MemoryStore(memory_path),
-        context_window_tokens=int(cfg.get("llm.context_window_tokens", 32000)),
+        context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
         compact_at_ratio=float(cfg.get("llm.compact_at_ratio", 0.7)),
         compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
         on_context=on_context,

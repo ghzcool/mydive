@@ -180,12 +180,12 @@ begin
   PlaceLabel(VoicePage, 48, 'Кодовое слово для пробуждения:');
   WakePhraseEdit := TNewEdit.Create(VoicePage);
   PlaceEdit(VoicePage, WakePhraseEdit, 66, False);
-  WakePhraseEdit.Text := 'алиса';
+  WakePhraseEdit.Text := 'компьютер';
 
   PlaceLabel(VoicePage, 96, 'Ждать команду после кодового слова (сек, 1–30):');
   StartTimeoutEdit := TNewEdit.Create(VoicePage);
   PlaceEdit(VoicePage, StartTimeoutEdit, 114, False);
-  StartTimeoutEdit.Text := '6';
+  StartTimeoutEdit.Text := '3';
 
   PlaceLabel(VoicePage, 144, 'Пауза в конце команды, конец записи (мс, 300–10000):');
   SilenceMsEdit := TNewEdit.Create(VoicePage);

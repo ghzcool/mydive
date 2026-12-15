@@ -6,7 +6,7 @@ active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
 max_steps = 30             # maximum tool/LLM steps per request (actions budget)
 reasoning_effort = "low"   # "", "minimal", "low", "medium", "high", "max" — lower = faster, less thinking
 max_history_messages = 60
-context_window_tokens = 32000   # session context budget used for the fill indicator and compaction
+context_window_tokens = 1000000  # session context budget used for the fill indicator and compaction
 compact_at_ratio = 0.7          # compact the session when this share of the window is used
 compact_keep_turns = 2          # number of recent user turns kept verbatim after compaction
 
@@ -54,7 +54,7 @@ timeout_s = 180
 active = "local_whisper"   # local_whisper | openai | "pkg.module:Class"
 
 [stt.local_whisper]
-model = "small"
+model = "whisper-large-v3-turbo"
 device = "auto"
 compute_type = "auto"
 language = "ru"
@@ -112,8 +112,8 @@ active = "vosk"
 
 [wake.vosk]
 model_path = "models/vosk-model-small-ru-0.22"
-phrase = "алиса"
-aliases = ["алиса", "алис"]
+phrase = "компьютер"
+aliases = ["компьютер"]
 sample_rate = 16000
 
 [audio]
@@ -122,10 +122,10 @@ input_device = ""
 output_device = ""
 silence_ms = 1200
 min_command_ms = 300
-max_command_s = 20
+max_command_s = 60
 pre_roll_ms = 300
 rms_threshold = 0.02
-start_timeout_s = 6
+start_timeout_s = 3
 block_ms = 50
 
 [voice]
