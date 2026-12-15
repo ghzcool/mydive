@@ -179,3 +179,116 @@ def launch_installed(exe_path: str | Path | None = None) -> None:
     if exe is None or not exe.is_file():
         return
     subprocess.Popen([str(exe)], close_fds=True)
+
+
+UPDATE_HELPER_SCRIPT = r'''param(
+    [Parameter(Mandatory=$true)][string]$Installer,
+    [Parameter(Mandatory=$true)][string]$Log,
+    [string]$Exe = "",
+    [int]$WaitSeconds = 120
+)
+$ErrorActionPreference = "Continue"
+function Write-Log([string]$Message) {
+    try {
+        $dir = Split-Path -Parent $Log
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message) -Encoding UTF8
+    } catch { }
+}
+Write-Log "update helper started (installer=$Installer, exe=$Exe)"
+# Wait until the old MyDive process has fully exited so the installer does not kill it mid-update.
+$deadline = (Get-Date).AddSeconds($WaitSeconds)
+while ((Get-Date) -lt $deadline) {
+    $procs = @(Get-Process -Name "MyDive" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 400
+}
+Start-Sleep -Milliseconds 700
+Write-Log "running installer silently"
+try {
+    $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=""' -Wait -PassThru
+    Write-Log ("installer exited with code {0}" -f $p.ExitCode)
+} catch {
+    Write-Log ("installer launch failed: {0}" -f $_.Exception.Message)
+}
+Start-Sleep -Milliseconds 800
+$running = @(Get-Process -Name "MyDive" -ErrorAction SilentlyContinue)
+if ($running.Count -eq 0 -and $Exe -and (Test-Path -LiteralPath $Exe)) {
+    try {
+        Start-Process -FilePath $Exe | Out-Null
+        Write-Log "launched new version: $Exe"
+    } catch {
+        Write-Log ("launch failed: {0}" -f $_.Exception.Message)
+    }
+} elseif ($running.Count -gt 0) {
+    Write-Log "new MyDive process is already running (started by installer)"
+} else {
+    Write-Log "new executable not found: $Exe"
+}
+Write-Log "update helper finished"
+'''
+
+
+def write_update_helper(path: str | Path) -> Path:
+    script = Path(path)
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(UPDATE_HELPER_SCRIPT, encoding="utf-8-sig")
+    return script
+
+
+def launch_detached_installer(
+    installer_path: str | Path,
+    *,
+    exe_path: str | Path | None = None,
+    log_path: str | Path | None = None,
+    helper_dir: str | Path | None = None,
+    wait_seconds: int = 120,
+) -> Path:
+    """Spawn a detached PowerShell helper that waits for this app to exit, installs the update and launches it.
+
+    The helper is independent from the Qt application process, so it survives app exit and
+    avoids the installer's CloseApplications step killing our own in-process update thread.
+    """
+    installer = Path(installer_path).resolve()
+    if not installer.is_file():
+        raise RuntimeError(f"Установщик не найден: {installer}")
+    if log_path is None:
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) / "MyDive" / "logs" if local else Path.cwd() / "logs"
+        log_path = base / "update.log"
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if helper_dir is None:
+        helper_dir = log_path.parent / "update"
+    helper = write_update_helper(Path(helper_dir) / "mydive-update-helper.ps1")
+    exe = str(Path(exe_path)) if exe_path else str(installed_exe_path() or "")
+    args = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(helper),
+        "-Installer",
+        str(installer),
+        "-Log",
+        str(log_path),
+        "-Exe",
+        exe,
+        "-WaitSeconds",
+        str(int(wait_seconds)),
+    ]
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
+    return helper

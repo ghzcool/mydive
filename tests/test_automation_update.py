@@ -135,6 +135,36 @@ def test_updater_download(tmp_path: Path, monkeypatch):
     assert progress and progress[-1][0] == 15
 
 
+def test_update_helper_script_and_detached_launch(tmp_path: Path, monkeypatch):
+    from mydive import updater
+
+    installer = tmp_path / "MyDiveSetup-9.9.9.exe"
+    installer.write_bytes(b"MZ")
+    helper = updater.write_update_helper(tmp_path / "helper.ps1")
+    text = helper.read_text(encoding="utf-8-sig")
+    assert "Get-Process -Name \"MyDive\"" in text
+    assert "/VERYSILENT" in text and "Start-Process -FilePath $Exe" in text
+    calls = {}
+
+    def fake_popen(args, **kwargs):
+        calls["args"] = args
+        calls["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(updater.subprocess, "Popen", fake_popen)
+    helper_path = updater.launch_detached_installer(
+        installer,
+        exe_path=tmp_path / "MyDive.exe",
+        log_path=tmp_path / "logs" / "update.log",
+        helper_dir=tmp_path / "helper",
+    )
+    assert helper_path.is_file()
+    assert calls["args"][0] == "powershell.exe"
+    assert "-Installer" in calls["args"] and str(installer.resolve()) in calls["args"]
+    assert str(tmp_path / "logs" / "update.log") in calls["args"]
+    assert str(tmp_path / "MyDive.exe") in calls["args"]
+
+
 def test_agent_session_persists_and_restores(tmp_path: Path):
     class OneLLM(LLMClient):
         def __init__(self, text):

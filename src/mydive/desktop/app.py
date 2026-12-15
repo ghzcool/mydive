@@ -27,7 +27,13 @@ from .. import __version__
 from ..automation import AutomationScheduler, AutomationTask
 from ..config import Config
 from ..logging_setup import setup_logging
-from ..updater import UpdateInfo, check_for_update, download_update, install_update, launch_installed
+from ..updater import (
+    UpdateInfo,
+    check_for_update,
+    download_update,
+    installed_exe_path,
+    launch_detached_installer,
+)
 from .activity import (
     ActivityLog,
     LogWindow,
@@ -107,6 +113,7 @@ class _Bridge(QObject):
     context_changed = Signal(int, int, float)
     compacted = Signal(str)
     update_result = Signal(object)
+    update_downloaded = Signal(object)
 
 
 class DesktopController(QObject):
@@ -162,6 +169,7 @@ class DesktopController(QObject):
         self.bridge.context_changed.connect(self._on_context)
         self.bridge.compacted.connect(self._on_compacted)
         self.bridge.update_result.connect(self._on_update_result)
+        self.bridge.update_downloaded.connect(self._on_update_downloaded)
 
         self.service = AssistantService(
             self.cfg,
@@ -333,31 +341,78 @@ class DesktopController(QObject):
                 f"Доступна версия {info.version}.\nАвтоматическая установка доступна в установленной версии.\n\n{info.html_url}",
             )
             return
+        self._update_busy = True
+        self.update_action.setEnabled(False)
+        self.update_action.setText(f"Загрузка обновления v{info.version}…")
+        self.activity.add(f"[update] downloading v{info.version} from {info.asset_url}")
+        write_crash_log(f"[update] download requested: v{info.version} {info.asset_url}")
         try:
-            self.service.stop(timeout=3.0)
+            self.tray.showMessage(
+                "MyDive — обновление",
+                f"Скачивается v{info.version}… Приложение останется открытым до загрузки.",
+                self._icon("waiting_wake"),
+                5000,
+            )
         except Exception:  # noqa: BLE001
             pass
-        self.activity.add(f"[update] installing v{info.version} from {info.asset_url}; app will restart")
-        write_crash_log(f"[update] install requested: v{info.version} {info.asset_url}")
         import tempfile
 
         tmpdir = tempfile.mkdtemp(prefix="mydive-update-")
 
         def worker() -> None:
+            payload: dict[str, Any]
             try:
                 path = download_update(info, tmpdir)
                 write_crash_log(f"[update] downloaded {path} ({path.stat().st_size} bytes)")
-                rc = install_update(path)
-                write_crash_log(f"[update] installer exit code {rc}")
-                if rc == 0:
-                    launch_installed()
-                    write_crash_log("[update] new version launched")
-            except Exception:  # noqa: BLE001
-                write_crash_log("[update] failed: " + traceback.format_exc())
+                payload = {"path": str(path), "error": "", "info": info}
+            except Exception as exc:  # noqa: BLE001
+                write_crash_log("[update] download failed: " + traceback.format_exc())
+                payload = {"path": "", "error": str(exc), "info": info}
+            self.bridge.update_downloaded.emit(payload)
 
-        # Non-daemon thread: survives Qt app.quit() so installation finishes after UI closes.
-        threading.Thread(target=worker, name="mydive-update-worker").start()
-        QTimer.singleShot(200, self.quit)
+        threading.Thread(target=worker, daemon=True, name="mydive-update-download").start()
+
+    @_guard_slot
+    def _on_update_downloaded(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        self._update_busy = False
+        info = payload.get("info")
+        error = str(payload.get("error") or "")
+        if error:
+            self.update_action.setEnabled(True)
+            if isinstance(info, UpdateInfo):
+                self.update_action.setText(f"Установить обновление v{info.version}…")
+            else:
+                self.update_action.setText("Проверить обновления…")
+            self.activity.add(f"[update] download failed: {error}")
+            self.tray.showMessage("MyDive — обновление", f"Не удалось скачать обновление: {error}"[:250], self._icon("error"), 8000)
+            QMessageBox.warning(None, "Обновление", f"Не удалось скачать обновление:\n{error}")
+            return
+        path = str(payload.get("path") or "")
+        if not path or not os.path.isfile(path):
+            self.update_action.setEnabled(True)
+            self.activity.add("[update] downloaded file is missing")
+            QMessageBox.warning(None, "Обновление", "Загруженный установщик не найден.")
+            return
+        try:
+            self.service.stop(timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+        log_path = self.cfg.root / "logs" / "update.log"
+        exe = installed_exe_path()
+        write_crash_log(f"[update] launching detached installer helper for v{getattr(info, 'version', '?')}")
+        try:
+            helper = launch_detached_installer(path, exe_path=exe, log_path=log_path)
+        except Exception as exc:  # noqa: BLE001
+            write_crash_log("[update] helper launch failed: " + traceback.format_exc())
+            self.update_action.setEnabled(True)
+            self.activity.add(f"[update] helper launch failed: {exc}")
+            QMessageBox.warning(None, "Обновление", f"Не удалось запустить установщик обновления:\n{exc}")
+            return
+        self.activity.add(f"[update] helper started: {helper}; log: {log_path}; quitting for update")
+        write_crash_log(f"[update] helper script: {helper}; installer: {path}")
+        QTimer.singleShot(400, self.quit)
 
     @_guard_slot
     def _heartbeat(self) -> None:
