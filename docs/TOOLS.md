@@ -45,14 +45,8 @@ Run a terminal command with a timeout and return exit code, stdout and stderr.
 - Output is truncated to a safe size. Long-running commands should use a timeout.
 - Dangerous patterns (e.g. recursive deletes, disk formatting, force-push, registry deletion, piping downloads into a shell) require confirmation via the agent's confirmation callback. In voice mode without a confirmation flow they are refused with an explanatory error.
 
-### `opencode`
-Delegate a software task to an OpenCode session through the `opencode` CLI.
-
-- Args: `action` (`run`, `start`, `status`, `result`), `prompt`, `project_dir`, `session_id`, `continue_last`, `timeout_s`, `model`, `auto_approve`.
-- `run`: runs `opencode run --format json` synchronously in `project_dir`, parses the JSON event stream for the session id and final text, and returns both.
-- `start`: launches the same command in a background job and returns a job id immediately.
-- `status` / `result`: inspect or retrieve background job output.
-- Completed background jobs are reported through the runtime notification callback (spoken/written) when configured.
+### `opencode` (planned, stage 3 — not implemented yet)
+Delegating software tasks to OpenCode sessions (`run`, `start`, `status`, `result`) is part of the stage 3 change plan in `docs/PROJECT.md`.
 
 ## Adding a tool
 

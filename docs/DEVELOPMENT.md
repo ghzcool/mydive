@@ -41,9 +41,11 @@ Use `uv run python -m mydive ...` to run inside the managed virtualenv.
 ## Tests
 
 ```powershell
-uv run pytest -q                   # unit tests only; no network, mic, GPU or models required
-uv run pytest -m live -q           # optional live checks (LLM/TTS network calls); need real credentials
+uv run pytest -q                              # unit tests only; no network, mic, GPU or models required
+$env:MYDIVE_LIVE_TESTS = "1"; uv run pytest -m live -q   # optional live checks; need real credentials/services
 ```
+
+Live tests are skipped unless `MYDIVE_LIVE_TESTS=1` is set.
 
 Tests must stay deterministic and isolated: use fakes for providers and synthetic numpy audio for the endpointer.
 

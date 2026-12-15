@@ -18,11 +18,12 @@ Voice-first desktop assistant with swappable local/cloud modules: wake-word list
 uv venv --python 3.12
 uv sync --extra stt --extra wake --extra dev
 Copy-Item .env.example .env    # put real keys in .env; it is git-ignored
-python -m mydive download-models
 uv run python -m mydive doctor
 uv run python -m mydive chat
-uv run python -m mydive voice
+uv run python -m mydive ask "Проверь громкость звука"
 ```
+
+Voice commands (`voice`, `say`, `download-models`) are delivered by stage 2 of the change plan in [`docs/PROJECT.md`](docs/PROJECT.md).
 
 Switch providers by editing `config.toml`, for example:
 
