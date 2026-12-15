@@ -32,6 +32,7 @@ The project is modular: LLM, STT, TTS and wake-word providers are interchangeabl
 ## Current state
 
 - Repository on branch `main`, remote `origin` = `git@github.com:ghzcool/mydive.git` (private). Secrets live only in the untracked local `.env`.
+- GitHub release `v0.1.0` publishes the Windows installer asset `MyDiveSetup-0.1.0.exe`; the repository also has annotated tag `v0.1.0`.
 - Documentation in `docs/` (`PROJECT.md`, `ARCHITECTURE.md`, `MODULES.md`, `TOOLS.md`, `DESKTOP.md`, `INSTALLER.md`, `DEVELOPMENT.md`), agent instructions in `AGENTS.md`.
 - Core package `src/mydive/`:
   - `config.py`: TOML loading, `.env` loading, `${VAR}` expansion, secret helpers. `frozen.py`: frozen-build data dir `%LOCALAPPDATA%\MyDive`, config seeding, stdio redirection. `selfcheck.py`: frozen-bundle self-check written to `logs/selfcheck.json`.

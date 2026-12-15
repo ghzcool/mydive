@@ -6,6 +6,8 @@ The installer is built from two parts: a PyInstaller onedir bundle of the deskto
 
 `dist\installer\MyDiveSetup-<version>.exe` (not committed; produced locally by the build script).
 
+Release `v0.1.0` on GitHub has `MyDiveSetup-0.1.0.exe` attached as a release asset (the repository is private, so downloading requires GitHub access).
+
 ## Building
 
 Prerequisites: Windows x64, `uv`, Inno Setup 6 (`ISCC.exe`, auto-detected in standard locations or pass `-IsccPath`), local project environment synced with extras `stt wake desktop browser piper build dev`.
