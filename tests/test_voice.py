@@ -134,9 +134,11 @@ def test_voice_run_once_full_flow():
     assert tts.texts == ["Готово, громкость 40%."]
     assert len(player.played) == 1
     assert player.played[0][:4] == b"RIFF"
-    # Microphone is opened once for the command and once more for barge-in while speaking.
-    assert mic.start_calls == 2 and mic.stop_calls == 2
-    assert mic.active is False
+    # Microphone stream is opened once and kept open across command/agent/speaking phases.
+    assert mic.start_calls == 1 and mic.stop_calls == 0
+    assert mic.active is True
+    assistant.close()
+    assert mic.stop_calls == 1 and mic.active is False
 
 
 def test_voice_timeout_without_speech():
@@ -157,6 +159,8 @@ def test_voice_timeout_without_speech():
     assert assistant.run_once() is False
     assert stt.calls == 0
     assert tts.texts == []
+    assert mic.start_calls == 1
+    assistant.close()
     assert mic.stop_calls == 1
 
 
@@ -568,6 +572,10 @@ def test_voice_monitor_cancels_running_tool():
     assert llm.calls == 1
     assert tts.texts == []
     assert player.played == []
+    # The single persistent microphone stream stays open for the next listening cycle.
+    assert assistant.mic.start_calls == 1 and assistant.mic.active is True
+    assistant.close()
+    assert assistant.mic.active is False
 
 
 def test_voice_should_continue_stops_listening():
@@ -605,7 +613,9 @@ def test_voice_confirm_yes_no_timeout():
         )
         assert assistant.confirm("удалить файл") is expected
         assert tts.texts and "Подтверди" in tts.texts[0]
-        assert mic.start_calls == 1 and mic.stop_calls == 1
+        assert mic.start_calls == 1 and mic.active is True
+        assistant.close()
+        assert mic.stop_calls == 1 and mic.active is False
 
     # Silence -> cancelled without calling STT meaningfully.
     mic = FakeMic([chunk_bytes(0.0)] * 20)

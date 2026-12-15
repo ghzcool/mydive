@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from .vad import Endpointer
@@ -52,15 +53,31 @@ class Microphone:
         import sounddevice as sd
 
         device = resolve_device(self.device_option, "input")
-        stream = sd.RawInputStream(
-            samplerate=self.sample_rate,
-            blocksize=self.block_frames,
-            device=device,
-            dtype="int16",
-            channels=1,
-        )
-        stream.start()
-        self._stream = stream
+        last_error: Exception | None = None
+        for attempt in range(3):
+            stream = None
+            try:
+                stream = sd.RawInputStream(
+                    samplerate=self.sample_rate,
+                    blocksize=self.block_frames,
+                    device=device,
+                    dtype="int16",
+                    channels=1,
+                )
+                stream.start()
+                self._stream = stream
+                return
+            except Exception as exc:  # noqa: BLE001 - device may be busy right after a previous stream
+                last_error = exc
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if attempt < 2:
+                    time.sleep(0.12)
+        if last_error is not None:
+            raise last_error
 
     def read_chunk(self) -> bytes:
         if self._stream is None:

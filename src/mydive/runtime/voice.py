@@ -67,6 +67,30 @@ class VoiceAssistant:
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
+        self._mic_open = False
+
+    def _open_mic(self) -> None:
+        """Open the input stream once and keep it open across phases (avoids PortAudio open/close races)."""
+        if not self._mic_open:
+            self.mic.start()
+            self._mic_open = True
+
+    def _close_mic(self) -> None:
+        if not self._mic_open:
+            return
+        self._mic_open = False
+        try:
+            self.mic.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _flush_mic(self) -> None:
+        flush = getattr(self.mic, "flush", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:  # noqa: BLE001
+                pass
 
     # --- callbacks ------------------------------------------------------
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -106,6 +130,7 @@ class VoiceAssistant:
                 stop()
         except Exception:  # noqa: BLE001
             pass
+        self._close_mic()
 
     def notify(self, text: str) -> None:
         """Speak/write an asynchronous notification (e.g. background OpenCode job finished)."""
@@ -155,15 +180,13 @@ class VoiceAssistant:
             start_timeout_s=float(opts.get("confirm_start_timeout_s", 6.0)),
         )
         self._set_state("listening")
-        self.mic.start()
-        try:
-            while not endpointer.finished:
-                if not self._continue():
-                    return False
-                chunk = self.mic.read_chunk()
-                endpointer.feed(pcm16_to_float32(chunk))
-        finally:
-            self.mic.stop()
+        self._open_mic()
+        self._flush_mic()
+        while not endpointer.finished:
+            if not self._continue():
+                return False
+            chunk = self.mic.read_chunk()
+            endpointer.feed(pcm16_to_float32(chunk))
         clip = endpointer.clip()
         if clip is None:
             print("[confirm] no answer; action cancelled.", flush=True)
@@ -320,18 +343,14 @@ class VoiceAssistant:
                     self._set_state("waiting_wake")
                     return ""
                 # Too short: likely the tail of the wake word; keep listening.
-                flush = getattr(self.mic, "flush", None)
-                if callable(flush):
-                    flush()
+                self._flush_mic()
                 continue
             self._set_state("thinking")
             text = self._transcribe(clip)
             cleaned = self._strip_wake_prefix(text)
             if not cleaned:
                 print("[voice] wake word only; still listening for command...", flush=True)
-                flush = getattr(self.mic, "flush", None)
-                if callable(flush):
-                    flush()
+                self._flush_mic()
                 self._set_state("listening")
                 continue
             return cleaned
@@ -363,8 +382,9 @@ class VoiceAssistant:
         stop_event = threading.Event()
 
         def monitor() -> None:
-            self.mic.start()
             try:
+                self._open_mic()
+                self._flush_mic()
                 self.wake.reset()
                 while not stop_event.is_set():
                     if not self._continue():
@@ -373,6 +393,7 @@ class VoiceAssistant:
                     if stop_event.is_set():
                         break
                     if self.wake.feed(chunk):
+                        print("[voice] interrupt monitor: wake word detected", flush=True)
                         text = self._capture_command_after_wake(extra_continue=lambda: not stop_event.is_set())
                         if text and not stop_event.is_set():
                             self._submit_agent_interrupt(agent, text)
@@ -382,22 +403,23 @@ class VoiceAssistant:
             except Exception as exc:  # noqa: BLE001 - monitor must never crash the session
                 if not stop_event.is_set():
                     print(f"[voice] interrupt monitor error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            finally:
-                try:
-                    self.mic.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+                    try:
+                        from ..desktop.activity import write_crash_log
+
+                        write_crash_log(f"[interrupt monitor] {type(exc).__name__}: {exc}")
+                    except Exception:  # noqa: BLE001
+                        pass
 
         thread = threading.Thread(target=monitor, daemon=True, name="mydive-agent-interrupt-monitor")
         thread.start()
         return {"thread": thread, "stop": stop_event}
 
-    @staticmethod
-    def _stop_agent_monitor(monitor: dict[str, Any]) -> None:
+    def _stop_agent_monitor(self, monitor: dict[str, Any]) -> None:
         monitor["stop"].set()
         thread = monitor.get("thread")
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
+        self._flush_mic()
 
     def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
@@ -427,7 +449,8 @@ class VoiceAssistant:
             finally:
                 done.set()
 
-        self.mic.start()
+        self._open_mic()
+        self._flush_mic()
         self.wake.reset()
         worker = threading.Thread(target=play_worker, daemon=True, name="mydive-tts-playback")
         worker.start()
@@ -455,28 +478,25 @@ class VoiceAssistant:
             if not done.is_set():
                 self._stop_playback()
                 done.wait(0.5)
-            self.mic.stop()
 
     # --- main loop ------------------------------------------------------
     def _listen_command(self) -> str:
         """Wait for the wake word and record/transcribe the following command."""
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
-        self.mic.start()
-        try:
-            self.wake.reset()
-            while True:
-                if not self._continue():
-                    return ""
-                chunk = self.mic.read_chunk()
-                if self.wake.feed(chunk):
-                    # Interrupt background notification speech if it was playing.
-                    self._stop_playback()
-                    break
-            print("[voice] wake word detected; listening for command...", flush=True)
-            text = self._capture_command_after_wake()
-        finally:
-            self.mic.stop()
+        self._open_mic()
+        self._flush_mic()
+        self.wake.reset()
+        while True:
+            if not self._continue():
+                return ""
+            chunk = self.mic.read_chunk()
+            if self.wake.feed(chunk):
+                # Interrupt background notification speech if it was playing.
+                self._stop_playback()
+                break
+        print("[voice] wake word detected; listening for command...", flush=True)
+        text = self._capture_command_after_wake()
         if not text:
             self._set_state("waiting_wake")
             return ""
