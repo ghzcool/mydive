@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .state import display_text, state_info
+
+DEFAULT_INDICATOR_WIDTH = 240
+MIN_INDICATOR_WIDTH = 180
+MAX_INDICATOR_WIDTH = 460
+DEFAULT_INDICATOR_OPACITY = 0.85
 
 
 class IndicatorWindow(QWidget):
@@ -27,7 +32,7 @@ class IndicatorWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(300, 46)
+        self.setFixedSize(DEFAULT_INDICATOR_WIDTH, 46)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip("MyDive — перетащите, чтобы переместить; двойной клик — настройки")
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -36,10 +41,119 @@ class IndicatorWindow(QWidget):
         self._detail = ""
         self._context_ratio: float | None = None
         self._phase = 0.0
+        self._opacity_level = DEFAULT_INDICATOR_OPACITY
         self._drag_offset: QPoint | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._fade_anim.finished.connect(self._on_fade_finished)
+        self._fade_out_pending = False
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._start_fade_out)
+        self.setWindowOpacity(self._opacity_level)
+
+    # --- opacity / width / fade ----------------------------------------
+    def pill_width(self) -> int:
+        return self.width()
+
+    def opacity_level(self) -> float:
+        return self._opacity_level
+
+    def set_pill_width(self, width: int) -> None:
+        try:
+            value = int(width)
+        except (TypeError, ValueError):
+            value = DEFAULT_INDICATOR_WIDTH
+        value = max(MIN_INDICATOR_WIDTH, min(MAX_INDICATOR_WIDTH, value))
+        if value != self.width():
+            self.setFixedSize(value, self.height())
+            self.update()
+
+    def set_opacity_level(self, level: float) -> None:
+        try:
+            value = float(level)
+        except (TypeError, ValueError):
+            value = DEFAULT_INDICATOR_OPACITY
+        self._opacity_level = max(0.25, min(1.0, value))
+        if self._fade_anim.state() != QPropertyAnimation.State.Running and self.isVisible() and not self._fade_out_pending:
+            self.setWindowOpacity(self._opacity_level)
+
+    def is_fading_out(self) -> bool:
+        return bool(self._fade_out_pending)
+
+    def hide_now(self) -> None:
+        self._hide_timer.stop()
+        self._fade_out_pending = False
+        if self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        self.hide()
+        self.setWindowOpacity(self._opacity_level)
+
+    def cancel_fade(self) -> None:
+        self._hide_timer.stop()
+        self._fade_out_pending = False
+        if self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        if self.isVisible():
+            self.setWindowOpacity(self._opacity_level)
+
+    def show_with_fade(self, duration_ms: int = 180) -> None:
+        """Show the indicator (if needed) and animate opacity up to the configured level."""
+        self._hide_timer.stop()
+        self._fade_out_pending = False
+        if self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        was_visible = self.isVisible()
+        current = self.windowOpacity() if was_visible else 0.0
+        if not was_visible:
+            self.setWindowOpacity(0.0)
+            self.show()
+        self.raise_()
+        if was_visible and abs(current - self._opacity_level) < 0.02:
+            self.setWindowOpacity(self._opacity_level)
+            return
+        if duration_ms <= 0:
+            self.setWindowOpacity(self._opacity_level)
+            return
+        self._fade_anim.stop()
+        self._fade_anim.setDuration(int(duration_ms))
+        self._fade_anim.setStartValue(float(current))
+        self._fade_anim.setEndValue(float(self._opacity_level))
+        self._fade_anim.start()
+
+    def fade_out(self, delay_ms: int = 0, duration_ms: int = 450) -> None:
+        """Fade the indicator out smoothly, optionally after a delay, then hide it."""
+        self._hide_timer.stop()
+        if not self.isVisible() and not self._fade_out_pending:
+            return
+        if self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        self._fade_duration_ms = max(50, int(duration_ms))
+        self._fade_out_pending = True
+        if delay_ms > 0:
+            self._hide_timer.start(int(delay_ms))
+        else:
+            self._start_fade_out()
+
+    def _start_fade_out(self) -> None:
+        if not self.isVisible():
+            self._fade_out_pending = False
+            return
+        self._fade_anim.stop()
+        self._fade_anim.setDuration(int(getattr(self, "_fade_duration_ms", 450)))
+        self._fade_anim.setStartValue(float(self.windowOpacity()))
+        self._fade_anim.setEndValue(0.0)
+        self._fade_anim.start()
+
+    def _on_fade_finished(self) -> None:
+        if self._fade_out_pending and self.windowOpacity() <= 0.01:
+            self._fade_out_pending = False
+            self.hide()
+            self.setWindowOpacity(self._opacity_level)
 
     # --- state ----------------------------------------------------------
     def state(self) -> str:
@@ -89,7 +203,7 @@ class IndicatorWindow(QWidget):
 
         info = state_info(self._state)
         color = QColor(str(info["color"]))
-        cx = 24.0
+        cx = 20.0
         cy = (self.height() - 6.0) / 2.0
 
         if info.get("pulse"):
@@ -112,7 +226,7 @@ class IndicatorWindow(QWidget):
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.setPen(QColor("#F3F6FA"))
-        text_rect = QRectF(44.0, -3.0, self.width() - 44.0 - 14.0, float(self.height()) - 3.0)
+        text_rect = QRectF(37.0, -3.0, self.width() - 37.0 - 11.0, float(self.height()) - 3.0)
         metrics = QFontMetrics(font)
         elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.drawText(
@@ -124,8 +238,8 @@ class IndicatorWindow(QWidget):
         # Session context fill bar
         if self._context_ratio is not None:
             ratio = max(0.0, min(1.0, self._context_ratio))
-            bar_x = 18.0
-            bar_w = self.width() - 36.0
+            bar_x = 13.0
+            bar_w = self.width() - 26.0
             bar_h = 3.5
             bar_y = self.height() - 8.0
             painter.setPen(Qt.PenStyle.NoPen)

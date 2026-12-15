@@ -203,7 +203,8 @@ class VoiceAssistant:
             "cancel",
             "прекрати",
         }
-        return words[0] in stop_words
+        # Allow short fillers/tails before the stop word (e.g. "а стоп", "ну стоп").
+        return any(word in stop_words for word in words[:2])
 
     def _strip_wake_prefix(self, text: str) -> str:
         """Remove a leading wake word/alias from a transcript (e.g. 'алиса стоп' -> 'стоп')."""
@@ -256,6 +257,43 @@ class VoiceAssistant:
             print("[voice] command too short or silent.", flush=True)
         return clip
 
+    def _capture_command_after_wake(self) -> str:
+        """Record a command after the wake word, tolerating pauses and wake-word-only fragments.
+
+        The wake detector may fire while the wake word is still being spoken, so the first
+        recording window can contain only the tail of the wake word (too short) or its
+        transcript. In that case listening continues for the real command instead of
+        dropping back to waiting for the wake word again.
+        """
+        self._set_state("listening")
+        for _attempt in range(4):
+            if not self._continue():
+                return ""
+            endpointer = self._make_endpointer()
+            clip = self._record_command_open_mic(endpointer)
+            if clip is None:
+                if endpointer.state == "timeout":
+                    self._set_state("waiting_wake")
+                    return ""
+                # Too short: likely the tail of the wake word; keep listening.
+                flush = getattr(self.mic, "flush", None)
+                if callable(flush):
+                    flush()
+                continue
+            self._set_state("thinking")
+            text = self._transcribe(clip)
+            cleaned = self._strip_wake_prefix(text)
+            if not cleaned:
+                print("[voice] wake word only; still listening for command...", flush=True)
+                flush = getattr(self.mic, "flush", None)
+                if callable(flush):
+                    flush()
+                self._set_state("listening")
+                continue
+            return cleaned
+        self._set_state("waiting_wake")
+        return ""
+
     def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
 
@@ -299,15 +337,8 @@ class VoiceAssistant:
                     self._stop_playback()
                     done.wait(0.5)
                     print("[voice] playback interrupted by wake word.", flush=True)
-                    self._set_state("listening")
-                    endpointer = self._make_endpointer()
-                    clip = self._record_command_open_mic(endpointer)
-                    if clip is None:
-                        return ("empty", None)
-                    self._set_state("thinking")
-                    next_text = self._transcribe(clip)
+                    next_text = self._capture_command_after_wake()
                     if not next_text:
-                        print("[voice] speech was not recognized.", flush=True)
                         return ("empty", None)
                     return ("command", next_text)
                 if done.is_set():
@@ -323,7 +354,6 @@ class VoiceAssistant:
         """Wait for the wake word and record/transcribe the following command."""
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
-        endpointer = self._make_endpointer()
         self.mic.start()
         try:
             self.wake.reset()
@@ -335,18 +365,11 @@ class VoiceAssistant:
                     # Interrupt background notification speech if it was playing.
                     self._stop_playback()
                     break
-            self._set_state("listening")
             print("[voice] wake word detected; listening for command...", flush=True)
-            clip = self._record_command_open_mic(endpointer)
+            text = self._capture_command_after_wake()
         finally:
             self.mic.stop()
-        if clip is None:
-            self._set_state("waiting_wake")
-            return ""
-        self._set_state("thinking")
-        text = self._transcribe(clip)
         if not text:
-            print("[voice] speech was not recognized.", flush=True)
             self._set_state("waiting_wake")
             return ""
         return text

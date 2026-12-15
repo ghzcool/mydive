@@ -68,6 +68,19 @@ class Microphone:
         data, _overflowed = self._stream.read(self.block_frames)
         return bytes(data)
 
+    def flush(self) -> None:
+        """Discard audio currently buffered in the input stream (non-blocking)."""
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            available = int(stream.read_available)
+            while available > 0:
+                stream.read(min(available, self.block_frames))
+                available = int(stream.read_available)
+        except Exception:  # noqa: BLE001 - best-effort flush
+            pass
+
     def stop(self) -> None:
         stream, self._stream = self._stream, None
         if stream is None:

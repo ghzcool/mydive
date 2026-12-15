@@ -18,12 +18,21 @@ Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instanc
 
 - Round colored icon with a white "M"; the color follows the current state.
 - Tooltip: state label + session context fill percentage; briefly the last transcript/answer while processing.
-- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
+- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Журнал…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
 - Left click / double click opens settings. Tray notifications announce background OpenCode job results, context compaction, saved settings and errors.
+
+## Activity and log window
+
+«Журнал…» opens a non-modal `LogWindow` with two tabs:
+
+- **Сейчас** — live assistant state (Russian label), detail (current tool/error), last recognized command, last spoken answer, session context percent and progress bar.
+- **Журнал** — everything that would otherwise be printed to the terminal (voice runtime prints, tool calls/results, errors, notifications, state transitions) with `HH:MM:SS` timestamps, persisted to `logs/activity.log`, auto-appended from worker threads, with «Очистить журнал» and «Копировать всё» buttons. Previous lines from the log file are loaded when the window opens.
 
 ## On-screen indicator
 
-`IndicatorWindow` is a frameless, translucent, always-on-top 300×46 pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Position and visibility are stored with `QSettings("MyDive", "MyDive")`. The bottom of the pill has a thin context-fill bar (green < 50 %, orange < 75 %, red ≥ 75 %) that always reflects the current session context usage.
+`IndicatorWindow` is a frameless, translucent, always-on-top pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Default size is 240×46 px (configurable 180–460 via `desktop.indicator_width`, UI spinbox in Система). Opacity level is configurable 25–100 % (`desktop.indicator_opacity`, default 0.85, UI slider). Position and visibility master toggle are stored with `QSettings("MyDive", "MyDive")`. The bottom of the pill has a thin context-fill bar (green < 50 %, orange < 75 %, red ≥ 75 %).
+
+**Auto-hide/fade (`desktop.indicator_auto_hide`, default true):** the indicator appears with a short fade on every state change (listening/thinking/acting/speaking/paused/error) and, when returning to `waiting_wake`, stays briefly (`desktop.indicator_hide_delay_ms`, default 1200 ms) then fades out smoothly (`desktop.indicator_fade_ms`, default 450 ms) and hides. `paused` and `error` stay visible. Disable the option to keep the indicator permanently visible. The same checkbox is in Settings → Система, and the `settings` tool accepts `desktop.indicator_auto_hide`, `desktop.indicator_opacity`, `desktop.indicator_width`.
 
 States (`desktop/state.py`):
 
@@ -67,7 +76,7 @@ While the answer is spoken, TTS playback runs in a worker thread and the microph
 2. **Распознавание речи** — `local_whisper` (model, device, compute type, language) or `openai` (Base URL, model, language, key).
 3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `piper` (voice, model dir, CPU/CUDA, speed), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice). Piper is the fast local CPU option (~2× real time, ~60 MB voice, noticeably better than SAPI and far lighter than VoxCPM2).
 4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
-5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated).
+5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated), indicator width (180–460 px), indicator opacity slider (25–100 %), checkbox «Показывать индикатор при изменении состояния и плавно скрывать в ожидании».
 6. **О программе** — version and hints.
 
 Saving merges into `config.toml` via tomlkit (comments/unrelated sections preserved); non-empty key fields are written only to local `.env` and applied to `os.environ`; empty key fields never erase secrets. The controller reloads config, restarts hotkey monitoring and the voice service, and shows a tray notification.

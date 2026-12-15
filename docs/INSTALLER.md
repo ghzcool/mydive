@@ -6,7 +6,7 @@ The installer is built from two parts: a PyInstaller onedir bundle of the deskto
 
 `dist\installer\MyDiveSetup-<version>.exe` (not committed; produced locally by the build script).
 
-Release `v0.1.0` on GitHub has `MyDiveSetup-0.1.0.exe` attached as a release asset (the repository is private, so downloading requires GitHub access).
+Release `v0.1.1` on GitHub has `MyDiveSetup-0.1.1.exe` attached as a release asset (the repository is private, so downloading requires GitHub access); `v0.1.0` remains available with the initial installer.
 
 ## Building
 
@@ -30,7 +30,10 @@ The script:
 - Installs the app into `{localappdata}\Programs\MyDive` (no admin rights required).
 - Installs `models/vosk-model-small-ru-0.22` and the two Piper voices into `{localappdata}\MyDive\models`.
 - Copies `config.example.toml` to `{localappdata}\MyDive\config.toml` only if no config exists yet (`config.toml` and `.env` are never overwritten and survive uninstall).
-- Copies `.env.example` for reference; API keys are entered in the app's settings dialog and saved only to `{localappdata}\MyDive\.env`.
+- Copies `.env.example` for reference. On a fresh install, two custom wizard pages collect initial settings so the app works right after installation:
+  - **Языковая модель (LLM)**: provider (`OpenCode Go` default, `OpenRouter`, `Локальный OpenAI-совместимый сервер`), API key (password field; written only to local `{localappdata}\MyDive\.env` as `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` / `LOCAL_LLM_API_KEY`), model and Base URL (defaults auto-filled per provider). If a remote provider is chosen with an empty key, the installer asks for confirmation and allows configuring later. Unknown/empty values are validated; model/URL are required.
+  - **Голос и пробуждение**: TTS voice (`Piper — Ирина` default, `Piper — Дмитрий`, `MacVox — Hazel (HTTP)`, `Windows SAPI`), wake phrase (default `алиса`, written to `wake.vosk.phrase` and aliases), wait-for-command timeout after wake word (seconds, default 6), end-of-command pause in ms (default 1200). Numeric ranges are validated (1–30 s, 300–10000 ms).
+  - At `ssPostInstall`, `ApplyInstallerSettings` updates `config.toml` and `.env` accordingly. If `%LOCALAPPDATA%\MyDive\config.toml` already existed before setup, these installer writes are skipped so existing user settings are never overwritten on reinstall/upgrade.
 - Creates Start Menu shortcuts (MyDive, uninstall) and an optional desktop shortcut (unchecked task).
 - Offers optional autostart task (unchecked by default): writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `MyDive` = `"<app>\MyDive.exe"`. The app's own Система → «Запускать MyDive при входе в Windows» checkbox controls the same value.
 - Optional launch after install.
@@ -42,7 +45,7 @@ The script:
 - User data root: `%LOCALAPPDATA%\MyDive` (`config.toml`, `.env`, `models/`, `logs/`, `.mydive/` for OpenCode session map, browser profile, persistent memory `memory.md`).
 - Logs: `%LOCALAPPDATA%\MyDive\logs\desktop.log`.
 - `MyDive.exe --selfcheck` verifies bundled imports/resources (Qt, LLM/STT/TTS modules, Playwright, Piper, Vosk, memory/settings tools, models present) and writes `%LOCALAPPDATA%\MyDive\logs\selfcheck.json`; exit code 0 means all checks passed.
-- First launch without an OpenCode key shows an error state; open settings from the tray (or double-click the indicator) and enter the API key, then save (the service reloads automatically).
+- In silent installs (`/VERYSILENT`) the wizard uses its defaults: OpenCode Go with empty key, Piper Irina, wake phrase «алиса», 6 s wait, 1200 ms pause. Without a key the first launch shows an error state; open settings from the tray (or double-click the indicator), enter the API key and save (the service reloads automatically). A normal interactive install fills these fields on the wizard pages.
 
 ## Silent install/uninstall (for testing/automation)
 

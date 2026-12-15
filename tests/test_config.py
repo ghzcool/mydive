@@ -48,6 +48,13 @@ def test_load_dotenv_does_not_override_by_default(tmp_path: Path, monkeypatch: p
     assert __import__("os").environ["X_VAR"] == "from-file"
 
 
+def test_config_with_utf8_bom(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_bytes(b"\xef\xbb\xbf[llm]\nactive = \"local\"\n")
+    cfg = Config.load(path)
+    assert cfg.get("llm.active") == "local"
+
+
 def test_resolve_path(tmp_path: Path):
     cfg = Config({}, tmp_path)
     assert cfg.resolve_path("models/x") == tmp_path / "models" / "x"

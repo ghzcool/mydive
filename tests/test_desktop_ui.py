@@ -48,8 +48,25 @@ def test_indicator_renders_all_states(qapp):
         assert window.detail() == detail
         pixmap = window.grab()
         assert not pixmap.isNull()
-        assert (pixmap.width(), pixmap.height()) == (300, 46)
+        assert window.pill_width() == 240
+        assert (pixmap.width(), pixmap.height()) == (240, 46)
         window.hide()
+    window.set_pill_width(320)
+    assert window.pill_width() == 320
+    window.set_pill_width(50)
+    assert window.pill_width() == 180
+    window.set_pill_width(9999)
+    assert window.pill_width() == 460
+    window.set_pill_width(240)
+    window.set_opacity_level(0.5)
+    assert window.opacity_level() == pytest.approx(0.5)
+    window.set_opacity_level(5.0)
+    assert window.opacity_level() == pytest.approx(1.0)
+    window.show_with_fade(10)
+    qapp.processEvents()
+    window.fade_out(0, 10)
+    window.hide_now()
+    assert window.isVisible() is False
     window.set_state("acting", "opencode")
     assert window.detail() == "opencode"
     window.set_context(0.65)
@@ -102,6 +119,9 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     dialog._pause_hotkey.setText("Ctrl+Shift+Space")
     dialog._context_window.setValue(64000)
     dialog._compact_ratio.setValue(80)
+    dialog._indicator_width.setValue(280)
+    dialog._indicator_opacity.setValue(70)
+    dialog._indicator_auto_hide.setChecked(False)
 
     keys = {(cat, prov, env): edit for cat, prov, env, edit in dialog._key_fields}
     keys[("llm", "local", "LOCAL_LLM_API_KEY")].setText("local-secret")
@@ -130,6 +150,9 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert saved.get("desktop.pause_hotkey") == "ctrl+shift+space"
     assert saved.get("llm.context_window_tokens") == 64000
     assert saved.get("llm.compact_at_ratio") == 0.8
+    assert saved.get("desktop.indicator_width") == 280
+    assert saved.get("desktop.indicator_opacity") == 0.7
+    assert saved.get("desktop.indicator_auto_hide") is False
 
     env_text = (project / ".env").read_text(encoding="utf-8")
     assert "LOCAL_LLM_API_KEY=local-secret" in env_text

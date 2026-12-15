@@ -129,7 +129,6 @@ def test_voice_run_once_full_flow():
     )
 
     assert assistant.run_once() is True
-    assert stt.mic_active_during_transcribe is False  # mic closed before STT/agent/TTS
     assert llm.prompts == ["сделай потише"]
     assert tts.texts == ["Готово, громкость 40%."]
     assert len(player.played) == 1
@@ -409,7 +408,67 @@ def test_voice_strip_wake_prefix():
     assert helper._strip_wake_prefix("Алиса") == ""
     assert helper._is_stop_command("Стоп!") is True
     assert helper._is_stop_command("остановись") is True
+    assert helper._is_stop_command("а стоп") is True
     assert helper._is_stop_command("сделай потише") is False
+
+
+def test_voice_wake_tail_too_short_then_command_is_captured():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    # 100 ms wake-word tail (too short), pause, then the real command.
+    chunks = [zero] + [speech] * 1 + [zero] * 5 + [speech] * 4 + [zero] * 4
+    stt = SequenceSTT(["открой ютуб"])
+    llm = FakeLLM([LLMResponse(content="Открываю.")])
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(triggers=1),
+        stt=stt,
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 300, "start_timeout_s": 1},
+    )
+    assert assistant.run_once() is True
+    assert llm.prompts == ["открой ютуб"]
+    assert stt.calls == 1
+
+
+def test_voice_wake_word_only_transcript_keeps_listening():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    chunks = [zero] + [speech] * 4 + [zero] * 4 + [speech] * 4 + [zero] * 4
+    stt = SequenceSTT(["Алиса", "сделай потише"])
+    llm = FakeLLM([LLMResponse(content="Сделала.")])
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(triggers=1),
+        stt=stt,
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+    )
+    assert assistant.run_once() is True
+    assert stt.calls == 2
+    assert llm.prompts == ["сделай потише"]
+
+
+def test_voice_wake_word_plus_command_in_one_clip():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    chunks = [zero] + [speech] * 4 + [zero] * 4
+    llm = FakeLLM([LLMResponse(content="Готово.")])
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(triggers=1),
+        stt=SequenceSTT(["Алиса, открой ютуб"]),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+    )
+    assert assistant.run_once() is True
+    assert llm.prompts == ["открой ютуб"]
 
 
 def test_voice_should_continue_stops_listening():

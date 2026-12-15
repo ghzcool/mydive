@@ -97,7 +97,12 @@ compact_keep_turns = 2        # recent user turns kept verbatim after compaction
 path = ".mydive/memory.md"    # persistent memory list (untracked), injected into the prompt
 
 [desktop]
-pause_hotkey = "ctrl+alt+m"   # global pause/resume hotkey; empty disables it
+pause_hotkey = "ctrl+alt+m"     # global pause/resume hotkey; empty disables it
+indicator_width = 240           # indicator width in px (180-460)
+indicator_opacity = 0.85        # indicator opacity level 0.25-1.0
+indicator_auto_hide = true      # show on state changes and fade out while waiting
+indicator_hide_delay_ms = 1200  # delay before fading out in waiting_wake
+indicator_fade_ms = 450         # fade animation duration
 
 [tools.browser]
 headless = false

@@ -155,6 +155,9 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "audio.pre_roll_ms": _int_range(0, 2000),
     # Desktop
     "desktop.pause_hotkey": _hotkey,
+    "desktop.indicator_width": _int_range(180, 460),
+    "desktop.indicator_opacity": _float_range(0.25, 1.0),
+    "desktop.indicator_auto_hide": _bool,
 }
 
 ALIASES = {
@@ -192,7 +195,8 @@ class SettingsTool(Tool):
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
         "voice.speak_replies (bool); voice.language; llm.active; llm.opencode.model; llm.openrouter.model; "
         "llm.local.model; llm.local.base_url; llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
-        "stt.active; stt.local_whisper.model; desktop.pause_hotkey. "
+        "stt.active; stt.local_whisper.model; desktop.pause_hotkey; desktop.indicator_width; "
+        "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
     )
     parameters = {
@@ -274,7 +278,12 @@ class SettingsTool(Tool):
                 "max_command_s": cfg.get("audio.max_command_s", 20),
                 "rms_threshold": cfg.get("audio.rms_threshold", 0.02),
             },
-            "desktop": {"pause_hotkey": cfg.get("desktop.pause_hotkey", "")},
+            "desktop": {
+                "pause_hotkey": cfg.get("desktop.pause_hotkey", ""),
+                "indicator_width": cfg.get("desktop.indicator_width", 240),
+                "indicator_opacity": cfg.get("desktop.indicator_opacity", 0.85),
+                "indicator_auto_hide": cfg.get("desktop.indicator_auto_hide", True),
+            },
         }
         return json.dumps(data, ensure_ascii=False, indent=2)
 

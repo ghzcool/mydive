@@ -59,7 +59,7 @@ def save_settings(
     import tomlkit
 
     if config_path.is_file():
-        doc = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+        doc = tomlkit.parse(config_path.read_text(encoding="utf-8-sig"))
     else:
         doc = tomlkit.document()
     _merge_into_table(doc, updates)

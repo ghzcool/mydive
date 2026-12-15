@@ -1,4 +1,4 @@
-#define MyAppName "MyDive"
+﻿#define MyAppName "MyDive"
 #ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
 #endif
@@ -15,11 +15,17 @@ DefaultDirName={localappdata}\Programs\MyDive
 DefaultGroupName=MyDive
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+#ifdef FASTTEST
+OutputDir=..\dist\installer-test
+Compression=none
+SolidCompression=no
+#else
 OutputDir=..\dist\installer
-OutputBaseFilename=MyDiveSetup-{#MyAppVersion}
-SetupIconFile=..\assets\mydive.ico
 Compression=lzma2
 SolidCompression=yes
+#endif
+OutputBaseFilename=MyDiveSetup-{#MyAppVersion}
+SetupIconFile=..\assets\mydive.ico
 WizardStyle=modern
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
@@ -64,3 +70,326 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 [UninstallDelete]
 ; Remove bundled model files; user config.toml and .env stay in {localappdata}\MyDive.
 Type: filesandordirs; Name: "{localappdata}\MyDive\models"
+
+[Code]
+var
+  LlmPage, VoicePage: TWizardPage;
+  LlmProviderCombo, TtsCombo: TNewComboBox;
+  ApiKeyEdit, ModelEdit, BaseUrlEdit: TNewEdit;
+  WakePhraseEdit, StartTimeoutEdit, SilenceMsEdit: TNewEdit;
+  LastProviderIndex: Integer;
+  ConfigExistedBefore: Boolean;
+
+function TomlQuote(const Value: String): String;
+var
+  S: String;
+begin
+  S := Value;
+  StringChangeEx(S, '\', '\\', True);
+  StringChangeEx(S, '"', '\"', True);
+  Result := '"' + S + '"';
+end;
+
+procedure PlaceLabel(Page: TWizardPage; Top: Integer; const Caption: String);
+var
+  L: TNewStaticText;
+begin
+  L := TNewStaticText.Create(Page);
+  L.Parent := Page.Surface;
+  L.Left := 0;
+  L.Top := Top;
+  L.Caption := Caption;
+end;
+
+procedure PlaceEdit(Page: TWizardPage; Edit: TNewEdit; Top: Integer; IsPassword: Boolean);
+begin
+  Edit.Parent := Page.Surface;
+  Edit.Left := 0;
+  Edit.Top := Top;
+  Edit.Width := Page.SurfaceWidth;
+  if IsPassword then
+    Edit.PasswordChar := '*';
+end;
+
+procedure PlaceCombo(Page: TWizardPage; Combo: TNewComboBox; Top: Integer);
+begin
+  Combo.Parent := Page.Surface;
+  Combo.Left := 0;
+  Combo.Top := Top;
+  Combo.Width := Page.SurfaceWidth;
+  Combo.Style := csDropDownList;
+end;
+
+procedure ApplyProviderDefaults(Index: Integer);
+begin
+  case Index of
+    1: begin
+      ModelEdit.Text := 'deepseek/deepseek-v4.1-flash';
+      BaseUrlEdit.Text := 'https://openrouter.ai/api/v1';
+    end;
+    2: begin
+      ModelEdit.Text := 'qwen/qwen3.6-35b-a3b';
+      BaseUrlEdit.Text := 'http://127.0.0.1:1234/v1';
+    end;
+  else
+  begin
+    ModelEdit.Text := 'deepseek-v4.1-flash';
+    BaseUrlEdit.Text := 'https://opencode.ai/inference/go/openai/v1';
+  end;
+  end;
+  LastProviderIndex := Index;
+end;
+
+procedure InitializeWizard;
+begin
+  ConfigExistedBefore := FileExists(ExpandConstant('{localappdata}\MyDive\config.toml'));
+
+  LlmPage := CreateCustomPage(wpSelectTasks, 'Языковая модель (LLM)',
+    'Выберите провайдера и укажите ключ. Ключ сохраняется только локально в .env и не попадает в git.');
+  PlaceLabel(LlmPage, 0, 'Провайдер LLM:');
+  LlmProviderCombo := TNewComboBox.Create(LlmPage);
+  PlaceCombo(LlmPage, LlmProviderCombo, 18);
+  LlmProviderCombo.Items.Add('OpenCode Go (подписка) — рекомендуется');
+  LlmProviderCombo.Items.Add('OpenRouter');
+  LlmProviderCombo.Items.Add('Локальный OpenAI-совместимый сервер');
+  LlmProviderCombo.ItemIndex := 0;
+
+  PlaceLabel(LlmPage, 48, 'API-ключ (OpenCode Go / OpenRouter; для локального сервера можно пусто):');
+  ApiKeyEdit := TNewEdit.Create(LlmPage);
+  PlaceEdit(LlmPage, ApiKeyEdit, 66, True);
+
+  PlaceLabel(LlmPage, 96, 'Модель:');
+  ModelEdit := TNewEdit.Create(LlmPage);
+  PlaceEdit(LlmPage, ModelEdit, 114, False);
+
+  PlaceLabel(LlmPage, 144, 'Base URL:');
+  BaseUrlEdit := TNewEdit.Create(LlmPage);
+  PlaceEdit(LlmPage, BaseUrlEdit, 162, False);
+
+  LastProviderIndex := 0;
+  ApplyProviderDefaults(0);
+
+  VoicePage := CreateCustomPage(LlmPage.ID, 'Голос и пробуждение',
+    'Выберите голос озвучки, кодовое слово и паузы. Всё это можно изменить позже в настройках из трея.');
+  PlaceLabel(VoicePage, 0, 'Голос озвучки:');
+  TtsCombo := TNewComboBox.Create(VoicePage);
+  PlaceCombo(VoicePage, TtsCombo, 18);
+  TtsCombo.Items.Add('Piper — Ирина (локально, быстро) — рекомендуется');
+  TtsCombo.Items.Add('Piper — Дмитрий (локально, быстро)');
+  TtsCombo.Items.Add('MacVox — Hazel (HTTP-сервер в локальной сети)');
+  TtsCombo.Items.Add('Windows SAPI (системный голос)');
+  TtsCombo.ItemIndex := 0;
+
+  PlaceLabel(VoicePage, 48, 'Кодовое слово для пробуждения:');
+  WakePhraseEdit := TNewEdit.Create(VoicePage);
+  PlaceEdit(VoicePage, WakePhraseEdit, 66, False);
+  WakePhraseEdit.Text := 'алиса';
+
+  PlaceLabel(VoicePage, 96, 'Ждать команду после кодового слова (сек, 1–30):');
+  StartTimeoutEdit := TNewEdit.Create(VoicePage);
+  PlaceEdit(VoicePage, StartTimeoutEdit, 114, False);
+  StartTimeoutEdit.Text := '6';
+
+  PlaceLabel(VoicePage, 144, 'Пауза в конце команды, конец записи (мс, 300–10000):');
+  SilenceMsEdit := TNewEdit.Create(VoicePage);
+  PlaceEdit(VoicePage, SilenceMsEdit, 162, False);
+  SilenceMsEdit.Text := '1200';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Value: Integer;
+begin
+  Result := True;
+  if WizardSilent then
+    Exit;
+  if CurPageID = LlmPage.ID then
+  begin
+    if LlmProviderCombo.ItemIndex <> LastProviderIndex then
+      ApplyProviderDefaults(LlmProviderCombo.ItemIndex);
+    if Trim(ModelEdit.Text) = '' then
+    begin
+      MsgBox('Укажите модель LLM.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if Trim(BaseUrlEdit.Text) = '' then
+    begin
+      MsgBox('Укажите Base URL LLM.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if (LlmProviderCombo.ItemIndex <> 2) and (Trim(ApiKeyEdit.Text) = '') then
+    begin
+      if MsgBox('API-ключ не указан. MyDive можно будет настроить позже в настройках из трея. Продолжить?',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON1) <> IDYES then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  end
+  else if CurPageID = VoicePage.ID then
+  begin
+    if Trim(WakePhraseEdit.Text) = '' then
+    begin
+      MsgBox('Укажите кодовое слово для пробуждения.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    Value := StrToIntDef(Trim(StartTimeoutEdit.Text), -1);
+    if (Value < 1) or (Value > 30) then
+    begin
+      MsgBox('Ожидание команды после кодового слова должно быть числом от 1 до 30 секунд.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    Value := StrToIntDef(Trim(SilenceMsEdit.Text), -1);
+    if (Value < 300) or (Value > 10000) then
+    begin
+      MsgBox('Пауза в конце команды должна быть числом от 300 до 10000 мс.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+procedure ReplaceTomlValue(var Lines: TArrayOfString; const Section, Key, ValueText: String);
+var
+  I, P: Integer;
+  Line, Trimmed, CurSection: String;
+begin
+  CurSection := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Lines[I];
+    Trimmed := Trim(Line);
+    if (Length(Trimmed) > 0) and (Trimmed[1] = '[') then
+    begin
+      P := Pos(']', Trimmed);
+      if P > 2 then
+        CurSection := Copy(Trimmed, 2, P - 2);
+    end
+    else if CurSection = Section then
+    begin
+      if (Pos(Key + ' =', Trimmed) = 1) or (Pos(Key + '=', Trimmed) = 1) then
+      begin
+        Lines[I] := Key + ' = ' + ValueText;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+procedure UpdateEnvFile(const EnvPath, Key, Value: String);
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  Found: Boolean;
+begin
+  if Value = '' then
+    Exit;
+  SetArrayLength(Lines, 0);
+  if FileExists(EnvPath) then
+    LoadStringsFromFile(EnvPath, Lines);
+  Found := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    if Pos(Key + '=', Trim(Lines[I])) = 1 then
+    begin
+      Lines[I] := Key + '=' + Value;
+      Found := True;
+    end;
+  end;
+  if not Found then
+  begin
+    I := GetArrayLength(Lines);
+    SetArrayLength(Lines, I + 1);
+    Lines[I] := Key + '=' + Value;
+  end;
+  if GetArrayLength(Lines) = 0 then
+  begin
+    SetArrayLength(Lines, 1);
+    Lines[0] := Key + '=' + Value;
+  end;
+  SaveStringsToUTF8File(EnvPath, Lines, False);
+end;
+
+procedure ApplyInstallerSettings;
+var
+  DataDir, ConfigPath, EnvPath, Model, BaseUrl, Key, Phrase: String;
+  Lines: TArrayOfString;
+  Idx, StartSec, SilenceMs: Integer;
+begin
+  // Never overwrite settings of an existing user installation.
+  if ConfigExistedBefore then
+    Exit;
+  DataDir := ExpandConstant('{localappdata}\MyDive');
+  ConfigPath := AddBackslash(DataDir) + 'config.toml';
+  EnvPath := AddBackslash(DataDir) + '.env';
+  if not FileExists(ConfigPath) then
+    Exit;
+  LoadStringsFromFile(ConfigPath, Lines);
+
+  Idx := LlmProviderCombo.ItemIndex;
+  Model := Trim(ModelEdit.Text);
+  BaseUrl := Trim(BaseUrlEdit.Text);
+  Key := Trim(ApiKeyEdit.Text);
+  if Idx = 1 then
+  begin
+    ReplaceTomlValue(Lines, 'llm', 'active', '"openrouter"');
+    ReplaceTomlValue(Lines, 'llm.openrouter', 'model', TomlQuote(Model));
+    ReplaceTomlValue(Lines, 'llm.openrouter', 'base_url', TomlQuote(BaseUrl));
+    UpdateEnvFile(EnvPath, 'OPENROUTER_API_KEY', Key);
+  end
+  else if Idx = 2 then
+  begin
+    ReplaceTomlValue(Lines, 'llm', 'active', '"local"');
+    ReplaceTomlValue(Lines, 'llm.local', 'model', TomlQuote(Model));
+    ReplaceTomlValue(Lines, 'llm.local', 'base_url', TomlQuote(BaseUrl));
+    UpdateEnvFile(EnvPath, 'LOCAL_LLM_API_KEY', Key);
+  end
+  else
+  begin
+    ReplaceTomlValue(Lines, 'llm', 'active', '"opencode"');
+    ReplaceTomlValue(Lines, 'llm.opencode', 'model', TomlQuote(Model));
+    ReplaceTomlValue(Lines, 'llm.opencode', 'base_url', TomlQuote(BaseUrl));
+    UpdateEnvFile(EnvPath, 'OPENCODE_API_KEY', Key);
+  end;
+
+  case TtsCombo.ItemIndex of
+    1: begin
+      ReplaceTomlValue(Lines, 'tts', 'active', '"piper"');
+      ReplaceTomlValue(Lines, 'tts.piper', 'voice', '"ru_RU-dmitri-medium"');
+    end;
+    2: begin
+      ReplaceTomlValue(Lines, 'tts', 'active', '"macvox"');
+      ReplaceTomlValue(Lines, 'tts.macvox', 'voice', '"hazel"');
+    end;
+    3: begin
+      ReplaceTomlValue(Lines, 'tts', 'active', '"sapi"');
+    end;
+  else
+    begin
+      ReplaceTomlValue(Lines, 'tts', 'active', '"piper"');
+      ReplaceTomlValue(Lines, 'tts.piper', 'voice', '"ru_RU-irina-medium"');
+    end;
+  end;
+
+  Phrase := Lowercase(Trim(WakePhraseEdit.Text));
+  ReplaceTomlValue(Lines, 'wake.vosk', 'phrase', TomlQuote(Phrase));
+  ReplaceTomlValue(Lines, 'wake.vosk', 'aliases', '[' + TomlQuote(Phrase) + ']');
+  StartSec := StrToIntDef(Trim(StartTimeoutEdit.Text), 6);
+  SilenceMs := StrToIntDef(Trim(SilenceMsEdit.Text), 1200);
+  ReplaceTomlValue(Lines, 'audio', 'start_timeout_s', IntToStr(StartSec));
+  ReplaceTomlValue(Lines, 'audio', 'silence_ms', IntToStr(SilenceMs));
+
+  SaveStringsToUTF8File(ConfigPath, Lines, False);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    ApplyInstallerSettings;
+end;
+

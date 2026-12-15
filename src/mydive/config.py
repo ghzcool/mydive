@@ -82,7 +82,7 @@ class Config:
                 fallback = root / "config.example.toml"
                 config_path = fallback if fallback.is_file() else config_path
         if config_path.is_file():
-            data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            data = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
         else:
             data = {}
         data = _expand_env(data)

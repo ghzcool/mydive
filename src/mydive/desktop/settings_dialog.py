@@ -14,9 +14,11 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QTabWidget,
@@ -576,6 +578,36 @@ class SettingsDialog(QDialog):
         hotkey_note.setWordWrap(True)
         hotkey_note.setStyleSheet("color: #666;")
         layout.addWidget(hotkey_note)
+
+        indicator_form = QFormLayout()
+        self._indicator_width = QSpinBox(tab)
+        self._indicator_width.setRange(180, 460)
+        self._indicator_width.setSingleStep(10)
+        self._indicator_width.setSuffix(" px")
+        self._indicator_width.setValue(int(self.cfg.get("desktop.indicator_width", 240)))
+        indicator_form.addRow("Ширина индикатора:", self._indicator_width)
+
+        from PySide6.QtWidgets import QSlider
+
+        opacity_row = QWidget(tab)
+        opacity_layout = QHBoxLayout(opacity_row)
+        opacity_layout.setContentsMargins(0, 0, 0, 0)
+        self._indicator_opacity = QSlider(Qt.Orientation.Horizontal, opacity_row)
+        self._indicator_opacity.setRange(25, 100)
+        self._indicator_opacity.setValue(int(round(float(self.cfg.get("desktop.indicator_opacity", 0.85)) * 100)))
+        self._opacity_label = QLabel(f"{self._indicator_opacity.value()}%", opacity_row)
+        self._opacity_label.setMinimumWidth(42)
+        self._indicator_opacity.valueChanged.connect(lambda v: self._opacity_label.setText(f"{v}%"))
+        opacity_layout.addWidget(self._indicator_opacity, 1)
+        opacity_layout.addWidget(self._opacity_label)
+        indicator_form.addRow("Прозрачность индикатора:", opacity_row)
+
+        self._indicator_auto_hide = QCheckBox(
+            "Показывать индикатор при изменении состояния и плавно скрывать в ожидании", tab
+        )
+        self._indicator_auto_hide.setChecked(bool(self.cfg.get("desktop.indicator_auto_hide", True)))
+        indicator_form.addRow("", self._indicator_auto_hide)
+        layout.addLayout(indicator_form)
         layout.addStretch(1)
         self.tabs.addTab(tab, "Система")
 
@@ -690,7 +722,12 @@ class SettingsDialog(QDialog):
             "rms_threshold": float(self._rms_threshold.value()),
         }
         hotkey_spec = self._pause_hotkey.text().strip().lower()
-        updates["desktop"] = {"pause_hotkey": hotkey_spec}
+        updates["desktop"] = {
+            "pause_hotkey": hotkey_spec,
+            "indicator_width": int(self._indicator_width.value()),
+            "indicator_opacity": round(float(self._indicator_opacity.value()) / 100.0, 2),
+            "indicator_auto_hide": bool(self._indicator_auto_hide.isChecked()),
+        }
 
         for category, provider, env_name, edit in self._key_fields:
             text = edit.text().strip()
