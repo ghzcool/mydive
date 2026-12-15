@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import faulthandler
 import io
 import logging
+import os
+import subprocess
 import sys
 import threading
+import traceback
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +31,102 @@ from PySide6.QtWidgets import (
 )
 
 from .state import display_text, state_info
+
+
+_CRASH_LOCK = threading.Lock()
+_CRASH_STREAM: object | None = None
+_CRASH_PATH: Path | None = None
+
+
+def crash_log_path(log_dir: Path) -> Path:
+    return Path(log_dir) / "crash.log"
+
+
+def write_crash_log(text: str) -> None:
+    """Append a diagnostic line to logs/crash.log (safe to call from any thread/signal handler)."""
+    global _CRASH_STREAM
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _CRASH_LOCK:
+        stream = _CRASH_STREAM
+        if stream is not None:
+            try:
+                stream.write(f"{stamp} {text.rstrip()}\n")
+                stream.flush()
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        if _CRASH_PATH is not None:
+            try:
+                _CRASH_PATH.parent.mkdir(parents=True, exist_ok=True)
+                with _CRASH_PATH.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{stamp} {text.rstrip()}\n")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def install_crash_logging(log_dir: Path) -> Path:
+    """Enable faulthandler + global unhandled-exception hooks writing to logs/crash.log."""
+    global _CRASH_STREAM, _CRASH_PATH
+    path = crash_log_path(log_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _CRASH_PATH = path
+    stream = open(path, "a", encoding="utf-8", buffering=1)
+    _CRASH_STREAM = stream
+    try:
+        faulthandler.enable(file=stream, all_threads=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    def _excepthook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            return
+        write_crash_log("UNHANDLED EXCEPTION:\n" + "".join(traceback.format_exception(exc_type, exc, tb)))
+
+    def _threadhook(args):
+        name = getattr(getattr(args, "thread", None), "name", "thread")
+        write_crash_log(
+            f"UNHANDLED THREAD EXCEPTION ({name}):\n"
+            + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        )
+
+    sys.excepthook = _excepthook
+    threading.excepthook = _threadhook
+    return path
+
+
+def install_qt_message_handler() -> None:
+    """Route Qt warnings/critical/fatal messages to logs/crash.log."""
+    try:
+        from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+    except Exception:  # noqa: BLE001
+        return
+
+    def handler(mode, context, message):
+        try:
+            name = getattr(mode, "name", str(mode))
+            write_crash_log(f"[qt:{name}] {message}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        qInstallMessageHandler(handler)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def open_folder(path: Path) -> None:
+    """Open a folder in Windows Explorer / the default file manager."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as exc:  # noqa: BLE001
+        write_crash_log(f"failed to open folder {path}: {exc}")
 
 
 class ActivityLog(QObject):
@@ -65,6 +165,11 @@ class ActivityLog(QObject):
     def lines(self) -> list[str]:
         with self._lock:
             return list(self._lines)
+
+    def log_dir(self) -> Path:
+        if self._file_path is not None:
+            return self._file_path.parent
+        return Path("logs")
 
     def clear(self, clear_file: bool = True) -> None:
         with self._lock:
@@ -193,12 +298,18 @@ class LogWindow(QDialog):
         self._log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         mono = QFont("Consolas", 9)
         self._log_view.setFont(mono)
+        self._path_label = QLabel(f"Файлы логов: {self.activity.log_dir()}", log_tab)
+        self._path_label.setStyleSheet("color: #666;")
+        self._path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        log_layout.addWidget(self._path_label)
         log_layout.addWidget(self._log_view, 1)
         buttons = QHBoxLayout()
         clear_button = QPushButton("Очистить журнал", log_tab)
         copy_button = QPushButton("Копировать всё", log_tab)
+        folder_button = QPushButton("Открыть папку логов", log_tab)
         buttons.addWidget(clear_button)
         buttons.addWidget(copy_button)
+        buttons.addWidget(folder_button)
         buttons.addStretch(1)
         log_layout.addLayout(buttons)
         self.tabs.addTab(log_tab, "Журнал")
@@ -206,11 +317,26 @@ class LogWindow(QDialog):
         for line in activity.lines():
             self._log_view.appendPlainText(line)
         activity.line_added.connect(self._append_line)
-        clear_button.clicked.connect(self._clear)
-        copy_button.clicked.connect(self._copy)
+        clear_button.clicked.connect(self._guarded(self._clear))
+        copy_button.clicked.connect(self._guarded(self._copy))
+        folder_button.clicked.connect(self._guarded(self._open_folder))
+
+    @staticmethod
+    def _guarded(fn):
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception:  # noqa: BLE001 - Qt slots must never raise
+                write_crash_log(f"[log window] {traceback.format_exc()}")
+                return None
+
+        return wrapper
 
     def _append_line(self, line: str) -> None:
-        self._log_view.appendPlainText(line)
+        try:
+            self._log_view.appendPlainText(line)
+        except Exception:  # noqa: BLE001
+            write_crash_log(f"[log window] append failed: {traceback.format_exc()}")
 
     def _clear(self) -> None:
         self._log_view.clear()
@@ -220,6 +346,9 @@ class LogWindow(QDialog):
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self._log_view.toPlainText())
+
+    def _open_folder(self) -> None:
+        open_folder(self.activity.log_dir())
 
     def set_wake_phrase(self, phrase: str | None) -> None:
         from .state import wake_display_name

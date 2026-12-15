@@ -41,6 +41,7 @@ uv run python -m mydive voice          # console voice loop; say "Алиса" + 
 - **Persistent memory & session context**: the agent can remember your name, preferences, persona and grammar style (`memory` tool, stored in `.mydive/memory.md` and loaded at session start/after compaction). The session is summarized automatically when the context window fills up.
 - **Voice settings**: ask in voice to change the TTS voice/provider, pause timings, wake phrase, models or context limits — the agent uses the `settings` tool and the runtime reloads automatically.
 - **Global hotkey** `Ctrl+Alt+M` pauses/resumes listening.
+- **Diagnostics**: logs are written to `logs/` (`activity.log`, `crash.log`, `desktop.log`; installed app: `%LOCALAPPDATA%\MyDive\logs`), with a «Журнал…» window and «Открыть папку логов» menu item, heartbeat lines and crash/exception hooks for silent-exit troubleshooting.
 
 ## Installer
 

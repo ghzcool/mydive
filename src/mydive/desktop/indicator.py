@@ -200,6 +200,19 @@ class IndicatorWindow(QWidget):
 
     # --- painting -------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        try:
+            self._paint_indicator(event)
+        except Exception:  # noqa: BLE001 - painting errors must never abort the app
+            try:
+                import traceback
+
+                from .activity import write_crash_log
+
+                write_crash_log("[indicator paint] " + traceback.format_exc())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _paint_indicator(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 

@@ -6,7 +6,7 @@ The installer is built from two parts: a PyInstaller onedir bundle of the deskto
 
 `dist\installer\MyDiveSetup-<version>.exe` (not committed; produced locally by the build script).
 
-Release `v0.1.2` on GitHub has `MyDiveSetup-0.1.2.exe` attached as a release asset (the repository is private, so downloading requires GitHub access); `v0.1.1` and `v0.1.0` remain available.
+Release `v0.1.3` on GitHub has `MyDiveSetup-0.1.3.exe` attached as a release asset (the repository is private, so downloading requires GitHub access); `v0.1.2`, `v0.1.1` and `v0.1.0` remain available. Installed-app logs live in `%LOCALAPPDATA%\MyDive\logs` (`desktop.log`, `activity.log`, `crash.log`).
 
 ## Building
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import functools
 import io
+import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +25,15 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import Config
 from ..logging_setup import setup_logging
-from .activity import ActivityLog, LogWindow, install_activity_capture
+from .activity import (
+    ActivityLog,
+    LogWindow,
+    install_activity_capture,
+    install_crash_logging,
+    install_qt_message_handler,
+    open_folder,
+    write_crash_log,
+)
 from .hotkey import GlobalHotkeyMonitor
 from .indicator import (
     DEFAULT_INDICATOR_OPACITY,
@@ -31,6 +43,30 @@ from .indicator import (
 from .service import AssistantService
 from .settings_dialog import SettingsDialog
 from .state import display_text, state_info
+
+
+def _guard_slot(fn):
+    """Protect Qt slots/virtual callbacks: log exceptions instead of letting PySide abort the app."""
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception:  # noqa: BLE001
+            tb = traceback.format_exc()
+            try:
+                write_crash_log(f"[slot {fn.__name__}] {tb}")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                activity = getattr(self, "activity", None)
+                if activity is not None:
+                    activity.add(f"[error] {fn.__name__}: {tb.splitlines()[-1]}")
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+    return wrapper
 
 
 def make_state_icon(color_hex: str) -> QIcon:
@@ -95,6 +131,9 @@ class DesktopController(QObject):
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
         install_activity_capture(self.activity)
+        self.activity.add(
+            f"[desktop] MyDive {__version__} started (pid={os.getpid()}, config={self.config_path})"
+        )
 
         self.indicator = IndicatorWindow()
         self.tray = QSystemTrayIcon(self)
@@ -137,8 +176,23 @@ class DesktopController(QObject):
         self._start_hotkey()
         self._apply_state("waiting_wake", "", initial=True)
         self.service.start()
+        self._heartbeat_timer = QTimer(self)
+        self._heartbeat_timer.setInterval(300000)
+        self._heartbeat_timer.timeout.connect(self._heartbeat)
+        self._heartbeat_timer.start()
         if show_settings:
             QTimer.singleShot(300, self.open_settings)
+
+    @_guard_slot
+    def _heartbeat(self) -> None:
+        self.activity.add(
+            f"[heartbeat] state={self.indicator.state()} context={self._context_percent}% "
+            f"service_running={self.service.is_running} log_lines={len(self.activity.lines())}"
+        )
+
+    @_guard_slot
+    def open_logs_folder(self) -> None:
+        open_folder(self.cfg.root / "logs")
 
     def _start_hotkey(self) -> None:
         if self._hotkey_monitor is not None:
@@ -157,6 +211,7 @@ class DesktopController(QObject):
         monitor.start()
         self._hotkey_monitor = monitor
 
+    @_guard_slot
     def _on_hotkey(self) -> None:
         self.toggle_pause()
         paused = self.service.is_paused
@@ -186,6 +241,9 @@ class DesktopController(QObject):
         self.log_action = QAction("Журнал…", self)
         self.log_action.triggered.connect(self.open_log)
 
+        self.logs_folder_action = QAction("Открыть папку логов", self)
+        self.logs_folder_action.triggered.connect(self.open_logs_folder)
+
         self.toggle_indicator_action = QAction("Показать индикатор", self)
         self.toggle_indicator_action.setCheckable(True)
         self.toggle_indicator_action.toggled.connect(self._set_indicator_visible)
@@ -203,6 +261,7 @@ class DesktopController(QObject):
         self.menu.addSeparator()
         self.menu.addAction(self.settings_action)
         self.menu.addAction(self.log_action)
+        self.menu.addAction(self.logs_folder_action)
         self.menu.addAction(self.toggle_indicator_action)
         self.menu.addAction(self.pause_action)
         self.menu.addSeparator()
@@ -215,6 +274,7 @@ class DesktopController(QObject):
         menu.addSeparator()
         menu.addAction(self.settings_action)
         menu.addAction(self.log_action)
+        menu.addAction(self.logs_folder_action)
         menu.addAction(self.toggle_indicator_action)
         menu.addAction(self.pause_action)
         menu.addSeparator()
@@ -222,6 +282,7 @@ class DesktopController(QObject):
         menu.exec(global_pos)
 
     # --- state / events -------------------------------------------------
+    @_guard_slot
     def _apply_state(self, state: str, detail: str, initial: bool = False) -> None:
         label = display_text(state, detail, self._wake_phrase)
         icon = self._icon(state)
@@ -251,6 +312,7 @@ class DesktopController(QObject):
             self.indicator.cancel_fade()
             self.indicator.show_with_fade()
 
+    @_guard_slot
     def _on_context(self, used_tokens: int, limit_tokens: int, ratio: float) -> None:
         self._context_used = used_tokens
         self._context_limit = limit_tokens
@@ -265,10 +327,12 @@ class DesktopController(QObject):
         if self._log_window is not None:
             self._log_window.set_context(used_tokens, limit_tokens, ratio)
 
+    @_guard_slot
     def _on_compacted(self, message: str) -> None:
         self.activity.add(f"[context] {message}")
         self.tray.showMessage("MyDive — контекст", message, self._icon("waiting_wake"), 6000)
 
+    @_guard_slot
     def _on_state(self, state: str, detail: str) -> None:
         self._apply_state(state, detail)
         if self.pause_action.text() == "Пауза" and state == "paused":
@@ -276,29 +340,35 @@ class DesktopController(QObject):
         elif self.pause_action.text() == "Продолжить" and state != "paused":
             self.pause_action.setText("Пауза")
 
+    @_guard_slot
     def _on_transcript(self, text: str) -> None:
         self._last_transcript = text
         self.tray.setToolTip(f"MyDive — команда: {text[:60]}")
         if self._log_window is not None:
             self._log_window.set_transcript(text)
 
+    @_guard_slot
     def _on_answer(self, text: str) -> None:
         self._last_answer = text
         self.tray.setToolTip(f"MyDive — ответ: {text[:60]}")
         if self._log_window is not None:
             self._log_window.set_answer(text)
 
+    @_guard_slot
     def _on_notification(self, text: str) -> None:
         self.tray.showMessage("MyDive", text[:250], self._icon("waiting_wake"), 6000)
 
+    @_guard_slot
     def _on_error(self, text: str) -> None:
         self.tray.showMessage("MyDive — ошибка", text[:300], QSystemTrayIcon.MessageIcon.Warning, 8000)
 
+    @_guard_slot
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.open_settings()
 
     # --- windows / actions ---------------------------------------------
+    @_guard_slot
     def open_log(self) -> None:
         if self._log_window is None:
             self._log_window = LogWindow(self.activity)
@@ -313,6 +383,7 @@ class DesktopController(QObject):
         self._log_window.raise_()
         self._log_window.activateWindow()
 
+    @_guard_slot
     def open_settings(self) -> None:
         if self._dialog is not None and self._dialog.isVisible():
             self._dialog.raise_()
@@ -339,12 +410,14 @@ class DesktopController(QObject):
                 3000,
             )
 
+    @_guard_slot
     def toggle_pause(self) -> None:
         paused = self.service.toggle_pause()
         self.pause_action.setText("Продолжить" if paused else "Пауза")
         if paused:
             self._apply_state("paused", "")
 
+    @_guard_slot
     def _apply_indicator_preferences(self) -> None:
         from .state import wake_display_name
 
@@ -365,6 +438,7 @@ class DesktopController(QObject):
         if hasattr(self, "bound_indicator"):
             self._apply_state(self.indicator.state(), self.indicator.detail())
 
+    @_guard_slot
     def _set_indicator_visible(self, visible: bool) -> None:
         self._indicator_enabled = bool(visible)
         self.qsettings.setValue("indicator_visible", self._indicator_enabled)
@@ -394,11 +468,17 @@ class DesktopController(QObject):
             self.indicator.move_to_default_position()
         self.bound_indicator = True
 
+    @_guard_slot
     def _on_indicator_moved(self, x: int, y: int) -> None:
         self.qsettings.setValue("indicator_pos", QPoint(x, y))
         self.qsettings.sync()
 
+    @_guard_slot
     def quit(self) -> None:
+        try:
+            self.activity.add("[desktop] quit requested")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if self._hotkey_monitor is not None:
                 self._hotkey_monitor.stop()
@@ -447,6 +527,13 @@ def run_desktop(
     cfg = cfg or Config.load(config_path)
     root = cfg.root
     _ensure_stdio(root)
+    log_dir = root / "logs"
+    install_crash_logging(log_dir)
+    install_qt_message_handler()
+    write_crash_log(
+        f"MyDive {__version__} starting (frozen={bool(getattr(sys, 'frozen', False))}, pid={os.getpid()})"
+    )
+    atexit.register(lambda: write_crash_log("process exit (atexit)"))
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("MyDive")
     app.setApplicationDisplayName("MyDive")
@@ -466,6 +553,8 @@ def run_desktop(
 
     controller = DesktopController(app, path, show_settings=show_settings)
     controller._mutex = mutex  # type: ignore[attr-defined]  # keep the handle alive
+    app.aboutToQuit.connect(lambda: controller.activity.add("[desktop] event loop about to quit"))
+    write_crash_log("event loop starting")
     return int(app.exec())
 
 

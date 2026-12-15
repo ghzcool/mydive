@@ -418,7 +418,10 @@ class VoiceAssistant:
 
         def play_worker() -> None:
             try:
-                self.player.play_wav_bytes(wav)
+                # Serialize all sounddevice playback (answers, notifications, confirmations)
+                # so two threads never call sd.play() concurrently.
+                with self._speak_lock:
+                    self.player.play_wav_bytes(wav)
             except Exception as exc:  # noqa: BLE001
                 print(f"[voice] playback error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             finally:

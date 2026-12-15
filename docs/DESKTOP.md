@@ -18,7 +18,7 @@ Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instanc
 
 - Round colored icon with a white "M"; the color follows the current state.
 - Tooltip: state label + session context fill percentage; briefly the last transcript/answer while processing.
-- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Журнал…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
+- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Журнал…», «Открыть папку логов», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
 - Left click / double click opens settings. Tray notifications announce background OpenCode job results, context compaction, saved settings and errors.
 
 ## Activity and log window
@@ -89,6 +89,14 @@ Saving merges into `config.toml` via tomlkit (comments/unrelated sections preser
 
 - `desktop/autostart.py`: enable/disable launch at Windows sign-in for the current user (HKCU `Software\Microsoft\Windows\CurrentVersion\Run`, value `MyDive`). Command: frozen exe path, or venv `pythonw.exe -m mydive desktop --config <absolute config.toml>`.
 - `desktop/hotkey.py`: parses combos like `ctrl+alt+m`, `ctrl+shift+space`, `win+f5`; `GlobalHotkeyMonitor` polls `GetAsyncKeyState` every 60 ms and emits on the press edge; controller toggles pause/resume and shows a tray message.
+
+## Diagnostics and crash logs
+
+- Logs directory: `<root>/logs` in dev, `%LOCALAPPDATA%\MyDive\logs` in the installed app. Files: `desktop.log` (stdio redirect), `activity.log` (all terminal/activity lines), `crash.log` (start/event-loop/atexit markers, unhandled Python/thread exceptions, Qt warnings/fatal messages, faulthandler stack dumps on native crashes, slot error tracebacks).
+- `faulthandler.enable(all_threads=True)` is active from startup; `sys.excepthook` and `threading.excepthook` write full tracebacks to `crash.log`; a Qt message handler records Qt diagnostics. All controller slots and the indicator `paintEvent` are guarded so Python exceptions are logged to `crash.log`/`activity.log` instead of silently terminating the Qt application.
+- The controller writes a `[heartbeat]` activity line every 5 minutes (state, context %, service status) plus start/quit/aboutToQuit/atexit markers, so a sudden disappearance can be placed in time even if it was a native crash or external kill.
+- «Журнал…» tab «Журнал» shows the log folder path and has an «Открыть папку логов» button; the tray/indicator menu has the same action.
+- Playback from answers, notifications and confirmation prompts is serialized with one lock so two threads never call `sounddevice.play()` at the same time.
 
 ## Shutdown and data
 
