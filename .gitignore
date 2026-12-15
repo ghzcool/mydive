@@ -1,0 +1,32 @@
+# Local secrets
+.env
+.env.*
+!.env.example
+config.local.toml
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local models and runtime artifacts
+models/
+logs/
+artifacts/
+tmp/
+*.wav.tmp
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

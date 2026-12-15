@@ -1,0 +1,108 @@
+# MyDive default configuration. No secrets here: secrets come from .env / environment.
+# Any string may reference environment variables with ${VAR_NAME}.
+
+[llm]
+active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
+max_steps = 12
+
+[llm.opencode]
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = "OPENCODE_API_KEY"
+temperature = 0.2
+timeout_s = 120
+
+[llm.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key_env = "OPENROUTER_API_KEY"
+temperature = 0.2
+timeout_s = 120
+http_referer = ""
+app_title = "MyDive"
+
+[llm.local]
+base_url = "http://127.0.0.1:1234/v1"
+model = "qwen/qwen3.6-35b-a3b"
+api_key_env = "LOCAL_LLM_API_KEY"
+temperature = 0.2
+timeout_s = 180
+
+[stt]
+active = "local_whisper"   # local_whisper | openai | "pkg.module:Class"
+
+[stt.local_whisper]
+model = "small"
+device = "auto"
+compute_type = "auto"
+language = "ru"
+download_root = "models/whisper"
+
+[stt.openai]
+base_url = "https://api.openai.com/v1"
+model = "whisper-1"
+api_key_env = "OPENAI_API_KEY"
+language = "ru"
+timeout_s = 60
+
+[tts]
+active = "macvox"          # macvox | voxcpm2 | openai | sapi | "pkg.module:Class"
+
+[tts.macvox]
+base_url = "http://10.100.1.77:8080"
+voice = "hazel"
+mode = "clone"
+format = "wav"
+api_key_env = "MACVOX_API_KEY"
+timeout_s = 300
+
+[tts.voxcpm2]
+script_path = "~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1"
+mode = ""
+timeout_s = 300
+
+[tts.openai]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini-tts"
+voice = "alloy"
+api_key_env = "OPENAI_API_KEY"
+response_format = "wav"
+timeout_s = 120
+
+[tts.sapi]
+voice = ""
+
+[wake]
+active = "vosk"
+
+[wake.vosk]
+model_path = "models/vosk-model-small-ru-0.22"
+phrase = "алиса"
+aliases = ["алиса", "алис"]
+sample_rate = 16000
+
+[audio]
+sample_rate = 16000
+input_device = ""
+output_device = ""
+silence_ms = 1200
+min_command_ms = 300
+max_command_s = 20
+pre_roll_ms = 300
+rms_threshold = 0.02
+start_timeout_s = 6
+block_ms = 100
+
+[voice]
+speak_replies = true
+language = ""
+
+[tools.shell]
+timeout_s = 60
+max_output_chars = 8000
+
+[tools.opencode]
+opencode_bin = "opencode"
+model = ""
+timeout_s = 600
+default_project_dir = ""

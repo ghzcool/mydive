@@ -1,0 +1,82 @@
+# MyDive — Development Guide
+
+## Environment
+
+- OS: Windows 10/11 (assistant runtime targets Windows; some modules are cross-platform).
+- Python: 3.12 managed by `uv` (system Python may be newer; use the project virtualenv).
+- OpenCode CLI must be available on `PATH` for the `opencode` tool and OpenCode Go LLM module.
+- Git remote: `origin` → `git@github.com:ghzcool/mydive.git`.
+
+## First-time setup
+
+```powershell
+uv venv --python 3.12
+uv sync --extra stt --extra wake --extra dev
+Copy-Item .env.example .env   # fill in real keys locally; never commit .env
+```
+
+Optional local models:
+
+```powershell
+python -m mydive download-models   # downloads the Vosk Russian wake-word model into models/
+```
+
+`faster-whisper` models are downloaded on first use into `models/whisper`.
+
+## Commands
+
+```powershell
+python -m mydive doctor            # show active providers and whether required secrets are set
+python -m mydive modules           # list registered provider modules
+python -m mydive tools             # list agent tools
+python -m mydive ask "..."         # one-shot text command through the agent (add --speak to voice the answer)
+python -m mydive chat              # interactive text REPL (no microphone)
+python -m mydive say "..."         # test active TTS module
+python -m mydive voice             # full voice loop: wake word → command → agent → speech
+python -m mydive download-models   # download local wake-word model
+```
+
+Use `uv run python -m mydive ...` to run inside the managed virtualenv.
+
+## Tests
+
+```powershell
+uv run pytest -q                   # unit tests only; no network, mic, GPU or models required
+uv run pytest -m live -q           # optional live checks (LLM/TTS network calls); need real credentials
+```
+
+Tests must stay deterministic and isolated: use fakes for providers and synthetic numpy audio for the endpointer.
+
+## Development stages and definition of done
+
+Stages are listed in `docs/PROJECT.md`. A stage is done when:
+
+1. The planned code and configuration exist and are covered by unit tests where practical.
+2. `uv run pytest -q` passes.
+3. Relevant docs (`PROJECT.md`, `ARCHITECTURE.md`, `MODULES.md`, `TOOLS.md`, `README.md`) describe the new current state and the updated change plan.
+4. Changes are committed and pushed to GitHub (`git push origin main`).
+
+## Git workflow
+
+```powershell
+git status
+git add <files>
+git commit -m "<stage>: <summary>"
+git push origin main
+```
+
+Never commit `.env`, `config.local.toml`, `models/`, `.venv/`, logs or generated audio/images. If a secret is accidentally staged, remove it before committing and rotate the key.
+
+## Live credentials (local only)
+
+Create `.env` in the repository root (untracked):
+
+```dotenv
+OPENCODE_API_KEY=oc_sk_...          # OpenCode Go subscription key
+OPENROUTER_API_KEY=...              # optional, for the openrouter LLM module
+OPENAI_API_KEY=...                  # optional, cloud STT/TTS
+LOCAL_LLM_API_KEY=...               # optional, local OpenAI-compatible server
+MACVOX_API_KEY=...                  # optional, if the MacVox server requires it
+```
+
+Never write real values into `config.toml`, `.env.example`, docs, tests or commit messages.

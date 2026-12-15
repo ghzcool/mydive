@@ -1,0 +1,103 @@
+# MyDive — Modules and Configuration
+
+All providers are selected in `config.toml` (tracked, no secrets). Secrets are read from environment variables loaded from the untracked `.env` file. Any string in `config.toml` may use `${VAR_NAME}` expansion.
+
+## LLM modules
+
+Interface (`mydive.llm.base`):
+
+```python
+class LLMClient(ABC):
+    def complete(self, messages, tools=None, session_id=None) -> LLMResponse: ...
+```
+
+`LLMResponse` contains `content: str`, `tool_calls: list[ToolCall]`, and `raw`. Messages and tool schemas use OpenAI Chat Completions format. All built-in modules use the `openai` SDK against an OpenAI-compatible base URL.
+
+| Active name | Type | Config section | Default endpoint / model | Secret env |
+|---|---|---|---|---|
+| `opencode` | Cloud (OpenCode Go subscription) | `[llm.opencode]` | `https://opencode.ai/inference/go/openai/v1`, `deepseek-v4.1-flash` | `OPENCODE_API_KEY` |
+| `openrouter` | Cloud (OpenRouter) | `[llm.openrouter]` | `https://openrouter.ai/api/v1`, `deepseek/deepseek-v4.1-flash` | `OPENROUTER_API_KEY` |
+| `local` | Local OpenAI-compatible server (LM Studio, vLLM, Ollama, etc.) | `[llm.local]` | `http://127.0.0.1:1234/v1`, model from config | `LOCAL_LLM_API_KEY` (optional) |
+
+Common keys per provider section: `base_url`, `model`, `api_key_env`, optional `temperature`, `timeout_s`, `max_retries`. The `opencode` module sends the `x-opencode-session` header with a stable per-agent session id and a `mydive/0.1` User-Agent, as recommended by OpenCode Go.
+
+## STT modules
+
+Interface (`mydive.stt.base`):
+
+```python
+class STTClient(ABC):
+    def transcribe(self, clip: AudioClip, language: str | None = None) -> str: ...
+```
+
+| Active name | Type | Config section | Notes |
+|---|---|---|---|
+| `local_whisper` | Local (faster-whisper) | `[stt.local_whisper]` | `model` (e.g. `small`, `medium`, `large-v3-turbo`), `device` (`auto`/`cuda`/`cpu`), `compute_type`, `language` (`ru` or empty for auto), `download_root` (`models/whisper`). Requires optional dependency group `stt`. |
+| `openai` | Cloud or local OpenAI-compatible `/audio/transcriptions` | `[stt.openai]` | `base_url`, `model`, `api_key_env`, optional `language`. Works with OpenAI, Groq-compatible gateways or local servers exposing the same endpoint. Uses `httpx` (core dependency). |
+
+## TTS modules
+
+Interface (`mydive.tts.base`):
+
+```python
+class TTSClient(ABC):
+    def synthesize(self, text: str, voice: str | None = None) -> bytes: ...  # WAV bytes
+```
+
+| Active name | Type | Config section | Notes |
+|---|---|---|---|
+| `macvox` | Cloud/LAN HTTP API (default) | `[tts.macvox]` | `base_url` (default `http://10.100.1.77:8080`), `voice` (default `hazel`), `mode` (`clone`), `format` (`wav`), `api_key_env` (`MACVOX_API_KEY`, optional). Resolves voice name via `GET /api/voices`, falls back to the known hazel UUID; synthesizes via `POST /api/tts`. |
+| `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode`, `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
+| `openai` | Cloud or local OpenAI-compatible `/audio/speech` | `[tts.openai]` | `base_url`, `model`, `voice`, `api_key_env` (`OPENAI_API_KEY`), optional `response_format` (`wav`). |
+| `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
+
+Changing the active TTS is a one-line edit: `[tts] active = "macvox"` → `"voxcpm2"` (or any other registered name). No code changes are needed.
+
+## Wake-word modules
+
+Interface (`mydive.wake.base`):
+
+```python
+class WakeWordDetector(ABC):
+    def reset(self) -> None: ...
+    def feed(self, pcm16: bytes) -> bool: ...  # True when the phrase is detected
+```
+
+| Active name | Type | Config section | Notes |
+|---|---|---|---|
+| `vosk` | Local streaming Vosk | `[wake.vosk]` | `model_path` (default `models/vosk-model-small-ru-0.22`), `phrase` (`алиса`), `aliases` (`["алиса", "алис"]`), `sample_rate` (16000). Requires optional dependency group `wake`. Download the model with `python -m mydive download-models`. |
+
+## Audio and voice settings
+
+```toml
+[audio]
+sample_rate = 16000
+input_device = ""          # device index or name substring; empty = default
+output_device = ""         # device index or name substring; empty = default
+silence_ms = 1200          # trailing silence that ends a command
+min_command_ms = 300       # minimum speech duration to accept a command
+max_command_s = 20         # hard limit for one command
+pre_roll_ms = 300          # audio kept before speech start
+rms_threshold = 0.02       # energy VAD threshold (float32 RMS)
+start_timeout_s = 6        # give up if no speech starts within this time after wake word
+
+[voice]
+speak_replies = true       # speak final answers
+language = "ru"            # language hint for STT (empty = auto)
+```
+
+## Extending with new modules
+
+1. Create a class implementing the category's base class (e.g. `LLMClient`, `TTSClient`, `STTClient`, `WakeWordDetector`).
+2. Make it loadable in one of two ways:
+   - add it to the built-in registry in `src/mydive/<category>/__init__.py`, or
+   - ship/install a Python package exposing an entry point in the group `mydive.llm`, `mydive.stt`, `mydive.tts` or `mydive.wake`, or
+   - set `active = "my_pkg.my_module:MyClass"` in `config.toml`; the factory imports the class directly.
+3. Add a matching `[<category>.<name>]` section with its options. Modules receive an options dict (`base_url`, `model`, keys, etc.) and resolve secrets from environment variables through `api_key_env`.
+4. Document the new module in the table above.
+
+## Provider resolution order
+
+1. Built-in registry (`BUILTINS` dictionary in each category's `__init__.py`).
+2. Python entry points in the category's group (if any).
+3. Dotted path `"module:ClassName"` (class is instantiated with the options dict).
