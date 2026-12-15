@@ -47,9 +47,9 @@ class TTSClient(ABC):
 | Active name | Type | Config section | Notes |
 |---|---|---|---|
 | `macvox` | Cloud/LAN HTTP API (default) | `[tts.macvox]` | `base_url` (default `http://10.100.1.77:8080`), `voice` (default `hazel`), `mode` (`clone`), `format` (`wav`), `api_key_env` (`MACVOX_API_KEY`, optional). Resolves voice name via `GET /api/voices`, falls back to the known hazel UUID; synthesizes via `POST /api/tts`. |
-| `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode`, `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
+| `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode` (`design`/`reference`, empty = script default), `device` (`cuda`/`cpu`), `description`, `reference`, `style`, `quiet` (default true), `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
 | `openai` | Cloud or local OpenAI-compatible `/audio/speech` | `[tts.openai]` | `base_url`, `model`, `voice`, `api_key_env` (`OPENAI_API_KEY`), optional `response_format` (`wav`). |
-| `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
+| `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; when empty, a voice matching the text language is chosen automatically (Russian voice for Cyrillic text). Uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
 
 Changing the active TTS is a one-line edit: `[tts] active = "macvox"` → `"voxcpm2"` (or any other registered name). No code changes are needed.
 

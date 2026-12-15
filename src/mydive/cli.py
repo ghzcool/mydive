@@ -57,13 +57,25 @@ def _cmd_doctor(cfg: Config, _args: argparse.Namespace) -> int:
             continue
         section = f"{category}.{active}"
         env_name = str(cfg.get(f"{section}.api_key_env", "") or "")
+        optional_secret = (
+            (category == "llm" and active == "local")
+            or (category == "tts" and active == "macvox")
+            or (category == "stt" and active == "openai" and not env_name)
+        )
         if env_name:
-            status = "set" if optional_env(env_name) else "MISSING"
+            if optional_env(env_name):
+                status = "set"
+            else:
+                status = "not set (optional)" if optional_secret else "MISSING"
             print(f"{category:5s}: {active}  (secret {env_name}: {status})")
         else:
             print(f"{category:5s}: {active}")
         if category == "llm":
             print(f"       model: {cfg.get(f'{section}.model', '(unknown)')}")
+        if category == "wake" and active == "vosk":
+            model_path = cfg.resolve_path(cfg.get(f"{section}.model_path", "models/vosk-model-small-ru-0.22"))
+            state = "ok" if model_path.exists() else "MISSING (run: python -m mydive download-models)"
+            print(f"       model: {model_path} [{state}]")
     print()
     for module_name in ("openai", "httpx", "numpy", "sounddevice", "mss", "pyautogui", "pycaw", "faster_whisper", "vosk"):
         try:

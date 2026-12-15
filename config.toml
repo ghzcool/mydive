@@ -58,8 +58,13 @@ timeout_s = 300
 
 [tts.voxcpm2]
 script_path = "~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1"
-mode = ""
+mode = ""                 # "" = script default; "design" or "reference"
+device = ""               # "" = script default; "cuda" or "cpu"
+description = ""          # optional voice description for design mode
+reference = ""            # optional reference WAV path for reference mode
+style = ""                # optional style prompt
 timeout_s = 300
+quiet = true
 
 [tts.openai]
 base_url = "https://api.openai.com/v1"
@@ -96,6 +101,12 @@ block_ms = 100
 [voice]
 speak_replies = true
 language = ""
+
+[agent]
+system_prompt_extra = ""
+
+[tools]
+disabled = []
 
 [tools.shell]
 timeout_s = 60
