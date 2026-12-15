@@ -21,6 +21,7 @@ def build_agent(
     on_settings_changed: Callable[[list[str]], None] | None = None,
     on_context: Callable[[dict[str, Any]], None] | None = None,
     on_compaction: Callable[[str], None] | None = None,
+    persist_session: bool = True,
     llm=None,
     registry: ToolRegistry | None = None,
 ) -> Agent:
@@ -51,4 +52,5 @@ def build_agent(
         compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
         on_context=on_context,
         on_compaction=on_compaction,
+        session_path=cfg.resolve_path(".mydive/session.json") if persist_session else None,
     )

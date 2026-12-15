@@ -8,6 +8,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 from .context import estimate_context_tokens, render_message_for_summary
@@ -71,6 +72,7 @@ class Agent:
         compact_keep_turns: int = 2,
         on_context: Callable[[dict[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        session_path: str | Path | None = None,
     ):
         self.llm = llm
         self.registry = registry
@@ -94,8 +96,52 @@ class Agent:
         self._interrupt_event = threading.Event()
         self._inbox: list[tuple[bool, str]] = []
         self._inbox_lock = threading.Lock()
+        self.session_path = Path(session_path).expanduser() if session_path else None
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_content()}]
+        self._load_session_if_exists()
         self._update_context_usage()
+
+    # --- session persistence -------------------------------------------
+    def _load_session_if_exists(self) -> None:
+        if self.session_path is None or not self.session_path.is_file():
+            return
+        try:
+            data = json.loads(self.session_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            summary = data.get("compacted_summary")
+            if isinstance(summary, str):
+                self._compacted_summary = summary
+            raw_messages = data.get("messages")
+            if isinstance(raw_messages, list):
+                conversation = [
+                    m for m in raw_messages if isinstance(m, dict) and m.get("role") in {"user", "assistant", "tool"}
+                ]
+                self._refresh_system_prompt()
+                self.messages = [{"role": "system", "content": self._system_content()}] + conversation
+            else:
+                self._refresh_system_prompt()
+        except Exception as exc:  # noqa: BLE001 - corrupted session must not block startup
+            logger.warning("could not restore saved session: %s", exc)
+
+    def save_session(self) -> None:
+        if self.session_path is None:
+            return
+        try:
+            import os as _os
+
+            self.session_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "saved_at": datetime.now().isoformat(timespec="seconds"),
+                "compacted_summary": self._compacted_summary,
+                "messages": [m for m in self.messages if m.get("role") != "system"],
+            }
+            tmp = self.session_path.with_suffix(self.session_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            _os.replace(tmp, self.session_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not save session: %s", exc)
 
     # --- interruptible task control (stop / supplement / redirect) -----
     def request_cancel(self) -> None:
@@ -312,6 +358,7 @@ class Agent:
         self.messages = [self.messages[0]] + recent
         self._refresh_system_prompt()
         self._update_context_usage()
+        self.save_session()
         message = (
             f"Context compacted: {prev_tokens} -> {self.last_context_tokens} tokens; "
             f"{len(older)} earlier messages summarized."
@@ -331,6 +378,7 @@ class Agent:
         self.last_context_tokens = other.last_context_tokens
         self._refresh_system_prompt()
         self._update_context_usage()
+        self.save_session()
 
     def reset(self) -> None:
         self._clear_control()
@@ -381,6 +429,7 @@ class Agent:
                 self.messages.append({"role": "assistant", "content": text})
                 self._trim_history()
                 self._update_context_usage()
+                self.save_session()
                 return text
 
             self.messages.append(self._assistant_message(response))
@@ -443,6 +492,7 @@ class Agent:
             if cancelled:
                 with self._inbox_lock:
                     self._inbox.clear()
+                self.save_session()
                 raise TaskCancelled()
             if interrupted:
                 continue
@@ -450,6 +500,7 @@ class Agent:
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})
         self._update_context_usage()
+        self.save_session()
         return fallback
 
     @staticmethod

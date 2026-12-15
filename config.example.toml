@@ -13,6 +13,14 @@ compact_keep_turns = 2          # number of recent user turns kept verbatim afte
 [memory]
 path = ".mydive/memory.md"      # persistent memory (untracked), injected into the system prompt
 
+[automation]
+path = ".mydive/automations.json"  # scheduled one-time/daily/interval tasks
+
+[updates]
+repo = "ghzcool/mydive"       # GitHub repository for release checks
+auto_check = true             # check for new releases automatically
+check_interval_hours = 12
+
 [llm.opencode]
 base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "deepseek-v4.1-flash"

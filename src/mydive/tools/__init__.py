@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from ..config import Config
+from .automations import AutomationTool
 from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
 from .keyboard import KeyboardTool
@@ -28,6 +29,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "browser": BrowserTool,
     "memory": MemoryTool,
     "settings": SettingsTool,
+    "automations": AutomationTool,
 }
 
 
@@ -47,6 +49,8 @@ def build_default_registry(
             options["_notify"] = notify
         if name == "memory":
             options["path"] = str(cfg.get("memory.path", ".mydive/memory.md"))
+        if name == "automations":
+            options["path"] = str(cfg.get("automation.path", ".mydive/automations.json"))
         if name == "settings":
             options["_config_path"] = str(cfg.path if cfg.path else cfg.root / "config.toml")
             if on_settings_changed is not None:

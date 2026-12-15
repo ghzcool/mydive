@@ -6,30 +6,45 @@ import json
 import os
 import subprocess
 import urllib.request
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDateTime, Qt, QTime
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import __version__
+from ..automation import (
+    AutomationStore,
+    AutomationTask,
+    describe_next,
+    describe_schedule,
+)
 from ..config import Config
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
 from .hotkey import parse_hotkey
@@ -145,12 +160,136 @@ REASONING_CHOICES = [
 ]
 
 
+class AutomationEditDialog(QDialog):
+    """Add/edit one automation task (one-time, daily or interval)."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        task: AutomationTask | None = None,
+        *,
+        title: str = "Автоматизация",
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 430)
+        self._task = task
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self._title = QLineEdit(self)
+        self._title.setPlaceholderText("Например: Напомнить позвонить маме")
+        self._prompt = QPlainTextEdit(self)
+        self._prompt.setPlaceholderText("Что сделать/сказать, когда задача сработает")
+        self._prompt.setFixedHeight(90)
+        self._type = QComboBox(self)
+        self._type.addItem("Один раз", "once")
+        self._type.addItem("Ежедневно", "daily")
+        self._type.addItem("Каждые N минут", "interval")
+        self._stack = QStackedWidget(self)
+        once_page = QWidget(self)
+        once_form = QFormLayout(once_page)
+        once_form.setContentsMargins(0, 0, 0, 0)
+        self._run_at = QDateTimeEdit(self)
+        self._run_at.setCalendarPopup(True)
+        self._run_at.setDisplayFormat("dd.MM.yyyy HH:mm")
+        self._run_at.setDateTime(QDateTime.currentDateTime().addSecs(300))
+        once_form.addRow("Когда запустить:", self._run_at)
+        daily_page = QWidget(self)
+        daily_form = QFormLayout(daily_page)
+        daily_form.setContentsMargins(0, 0, 0, 0)
+        self._time = QTimeEdit(self)
+        self._time.setDisplayFormat("HH:mm")
+        self._time.setTime(QTime(9, 0))
+        daily_form.addRow("Время (каждый день):", self._time)
+        interval_page = QWidget(self)
+        interval_form = QFormLayout(interval_page)
+        interval_form.setContentsMargins(0, 0, 0, 0)
+        self._interval = QSpinBox(self)
+        self._interval.setRange(1, 10080)
+        self._interval.setValue(60)
+        self._interval.setSuffix(" мин")
+        interval_form.addRow("Интервал:", self._interval)
+        self._stack.addWidget(once_page)
+        self._stack.addWidget(daily_page)
+        self._stack.addWidget(interval_page)
+        self._type.currentIndexChanged.connect(self._stack.setCurrentIndex)
+        self._speak = QCheckBox("Озвучивать результат голосом", self)
+        self._speak.setChecked(True)
+        form.addRow("Название:", self._title)
+        form.addRow("Задача:", self._prompt)
+        form.addRow("Расписание:", self._type)
+        form.addRow("", self._stack)
+        form.addRow("", self._speak)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setText("Сохранить")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Отмена")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        if task is not None:
+            self._title.setText(task.title)
+            self._prompt.setPlainText(task.prompt)
+            index = self._type.findData(task.schedule_type)
+            self._type.setCurrentIndex(max(0, index))
+            if task.run_at:
+                dt = QDateTime.fromString(task.run_at, Qt.DateFormat.ISODate)
+                if dt.isValid():
+                    self._run_at.setDateTime(dt)
+            if task.time:
+                t = QTime.fromString(task.time, "HH:mm")
+                if t.isValid():
+                    self._time.setTime(t)
+            self._interval.setValue(max(1, int(task.interval_minutes or 60)))
+            self._speak.setChecked(bool(task.speak))
+
+    def collect(self) -> dict[str, Any]:
+        prompt = self._prompt.toPlainText().strip()
+        if not prompt:
+            raise ValueError("Укажите задачу (что сделать).")
+        title = self._title.text().strip() or prompt[:60]
+        schedule_type = str(self._type.currentData())
+        result: dict[str, Any] = {
+            "title": title,
+            "prompt": prompt,
+            "schedule_type": schedule_type,
+            "speak": bool(self._speak.isChecked()),
+        }
+        if schedule_type == "once":
+            result["run_at"] = self._run_at.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+        elif schedule_type == "daily":
+            result["time"] = self._time.time().toString("HH:mm")
+        else:
+            result["interval_minutes"] = int(self._interval.value())
+        return result
+
+    def accept(self) -> None:  # noqa: D401
+        try:
+            self.collect()
+        except ValueError as exc:
+            QMessageBox.warning(self, self.windowTitle(), str(exc))
+            return
+        super().accept()
+
+
 class SettingsDialog(QDialog):
-    def __init__(self, cfg: Config, config_path: Path, parent: QWidget | None = None):
+    def __init__(
+        self,
+        cfg: Config,
+        config_path: Path,
+        parent: QWidget | None = None,
+        activity: Any = None,
+    ):
         super().__init__(parent)
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
+        self.activity = activity
+        self.automation_store = AutomationStore(cfg.resolve_path(cfg.get("automation.path", ".mydive/automations.json")))
         self.setWindowTitle("Настройки MyDive")
         self.resize(700, 650)
         self._sapi_cache: list[str] | None = None
@@ -167,6 +306,8 @@ class SettingsDialog(QDialog):
         self._build_tts_tab()
         self._build_voice_tab()
         self._build_system_tab()
+        self._build_automation_tab()
+        self._build_console_tab()
         self._build_about_tab()
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
@@ -680,6 +821,201 @@ class SettingsDialog(QDialog):
         layout.addLayout(indicator_form)
         layout.addStretch(1)
         self.tabs.addTab(tab, "Система")
+
+    def _build_automation_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        hint = QLabel(
+            "Запланированные задачи выполняются автоматически (один раз, ежедневно или каждые N минут). "
+            "Их также можно создавать и менять голосом. Изменения сохраняются сразу.",
+            tab,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #666;")
+        layout.addWidget(hint)
+        self._automation_table = QTableWidget(0, 5, tab)
+        self._automation_table.setHorizontalHeaderLabels(["Название", "Расписание", "Следующий запуск", "Голос", "Вкл"])
+        self._automation_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._automation_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._automation_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._automation_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self._automation_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._automation_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self._automation_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self._automation_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self._automation_table, 1)
+        buttons = QHBoxLayout()
+        add_btn = QPushButton("Добавить…", tab)
+        edit_btn = QPushButton("Изменить…", tab)
+        delete_btn = QPushButton("Удалить", tab)
+        toggle_btn = QPushButton("Вкл/Выкл", tab)
+        refresh_btn = QPushButton("Обновить", tab)
+        add_btn.clicked.connect(self._add_automation)
+        edit_btn.clicked.connect(self._edit_automation)
+        delete_btn.clicked.connect(self._delete_automation)
+        toggle_btn.clicked.connect(self._toggle_automation)
+        refresh_btn.clicked.connect(self._refresh_automations)
+        for btn in (add_btn, edit_btn, delete_btn, toggle_btn, refresh_btn):
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.tabs.addTab(tab, "Автоматизация")
+        self._refresh_automations()
+
+    def _refresh_automations(self) -> None:
+        try:
+            tasks = self.automation_store.load()
+        except Exception:  # noqa: BLE001
+            tasks = []
+        table = self._automation_table
+        table.setRowCount(len(tasks))
+        for row, task in enumerate(tasks):
+            values = [
+                task.title,
+                describe_schedule(task),
+                describe_next(task),
+                "да" if task.speak else "нет",
+                "да" if task.enabled else "нет",
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, task.id)
+                table.setItem(row, col, item)
+
+    def _selected_automation_id(self) -> str | None:
+        row = self._automation_table.currentRow()
+        if row < 0:
+            return None
+        item = self._automation_table.item(row, 0)
+        if item is None:
+            return None
+        value = item.data(Qt.ItemDataRole.UserRole)
+        return str(value) if value else None
+
+    def _add_automation(self) -> None:
+        try:
+            dialog = AutomationEditDialog(self, None, title="Новая автоматизация")
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                data = dialog.collect()
+                task = AutomationTask(id="", **{**data, "enabled": True})
+                self.automation_store.add(task)
+                self._refresh_automations()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Автоматизация", f"Не удалось добавить задачу:\n{exc}")
+
+    def _edit_automation(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        try:
+            task = next((t for t in self.automation_store.load() if t.id == task_id), None)
+            if task is None:
+                return
+            dialog = AutomationEditDialog(self, task, title="Изменение автоматизации")
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.automation_store.update(task_id, dialog.collect())
+                self._refresh_automations()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Автоматизация", f"Не удалось изменить задачу:\n{exc}")
+
+    def _delete_automation(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        try:
+            if QMessageBox.question(self, "Автоматизация", "Удалить выбранную задачу?") != QMessageBox.StandardButton.Yes:
+                return
+            self.automation_store.delete(task_id)
+            self._refresh_automations()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Автоматизация", f"Не удалось удалить задачу:\n{exc}")
+
+    def _toggle_automation(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        try:
+            task = next((t for t in self.automation_store.load() if t.id == task_id), None)
+            if task is None:
+                return
+            self.automation_store.set_enabled(task_id, not task.enabled)
+            self._refresh_automations()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Автоматизация", f"Не удалось переключить задачу:\n{exc}")
+
+    def _build_console_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        self._console_live = QLabel("Сейчас: Жду «Алиса»", tab)
+        font = self._console_live.font()
+        font.setPointSize(font.pointSize() + 2)
+        font.setBold(True)
+        self._console_live.setFont(font)
+        self._console_live.setWordWrap(True)
+        self._console_context = QLabel("Контекст сессии: —", tab)
+        self._console_context.setStyleSheet("color: #666;")
+        layout.addWidget(self._console_live)
+        layout.addWidget(self._console_context)
+        hint = QLabel("Живой вывод того, что происходит в программе прямо сейчас (как в терминале).", tab)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #666;")
+        layout.addWidget(hint)
+        self._console_view = QPlainTextEdit(tab)
+        self._console_view.setReadOnly(True)
+        self._console_view.setMaximumBlockCount(2500)
+        self._console_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        console_font = self._console_view.font()
+        console_font.setFamily("Consolas")
+        console_font.setPointSize(9)
+        self._console_view.setFont(console_font)
+        layout.addWidget(self._console_view, 1)
+        button_row = QHBoxLayout()
+        clear_btn = QPushButton("Очистить консоль", tab)
+        copy_btn = QPushButton("Копировать", tab)
+        clear_btn.clicked.connect(self._console_view.clear)
+        copy_btn.clicked.connect(lambda: self._copy_console())
+        button_row.addWidget(clear_btn)
+        button_row.addWidget(copy_btn)
+        button_row.addStretch(1)
+        layout.addLayout(button_row)
+        if self.activity is not None:
+            try:
+                for line in self.activity.lines():
+                    self._console_view.appendPlainText(line)
+                self.activity.line_added.connect(self._append_console_line)
+            except Exception:  # noqa: BLE001
+                pass
+        self.tabs.addTab(tab, "Консоль")
+
+    def _append_console_line(self, line: str) -> None:
+        try:
+            self._console_view.appendPlainText(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _copy_console(self) -> None:
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(self._console_view.toPlainText())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_live_info(self, state_text: str, context_text: str = "") -> None:
+        try:
+            self._console_live.setText(f"Сейчас: {state_text}")
+            if context_text:
+                self._console_context.setText(context_text)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _build_about_tab(self) -> None:
         tab = QWidget(self)

@@ -8,6 +8,7 @@ import functools
 import io
 import os
 import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..automation import AutomationScheduler, AutomationTask
 from ..config import Config
 from ..logging_setup import setup_logging
+from ..updater import UpdateInfo, check_for_update, download_update, install_update, launch_installed
 from .activity import (
     ActivityLog,
     LogWindow,
@@ -103,6 +106,7 @@ class _Bridge(QObject):
     error = Signal(str)
     context_changed = Signal(int, int, float)
     compacted = Signal(str)
+    update_result = Signal(object)
 
 
 class DesktopController(QObject):
@@ -127,6 +131,10 @@ class DesktopController(QObject):
         self._indicator_hide_delay_ms = 1200
         self._indicator_fade_ms = 450
         self._wake_phrase = "Алиса"
+        self._available_update: UpdateInfo | None = None
+        self._update_busy = False
+        self._update_notified_version = ""
+        self._automation_scheduler: AutomationScheduler | None = None
         self.bridge = _Bridge(self)
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
@@ -153,6 +161,7 @@ class DesktopController(QObject):
         self.bridge.error.connect(self._on_error)
         self.bridge.context_changed.connect(self._on_context)
         self.bridge.compacted.connect(self._on_compacted)
+        self.bridge.update_result.connect(self._on_update_result)
 
         self.service = AssistantService(
             self.cfg,
@@ -180,8 +189,175 @@ class DesktopController(QObject):
         self._heartbeat_timer.setInterval(300000)
         self._heartbeat_timer.timeout.connect(self._heartbeat)
         self._heartbeat_timer.start()
+        self._start_automations()
+        if bool(self.cfg.get("updates.auto_check", True)):
+            QTimer.singleShot(15000, lambda: self._auto_check_updates())
+            check_ms = int(float(self.cfg.get("updates.check_interval_hours", 12)) * 3600 * 1000)
+            self._update_timer = QTimer(self)
+            self._update_timer.setInterval(max(300000, check_ms))
+            self._update_timer.timeout.connect(self._auto_check_updates)
+            self._update_timer.start()
         if show_settings:
             QTimer.singleShot(300, self.open_settings)
+
+    # --- automation scheduler ------------------------------------------
+    @_guard_slot
+    def _start_automations(self) -> None:
+        if self._automation_scheduler is not None:
+            self._automation_scheduler.stop()
+        path = self.cfg.resolve_path(self.cfg.get("automation.path", ".mydive/automations.json"))
+        self._automation_scheduler = AutomationScheduler(path, self._on_automation_due, interval_s=5.0)
+        self._automation_scheduler.start()
+
+    def _on_automation_due(self, task: AutomationTask) -> None:
+        threading.Thread(
+            target=self._execute_automation,
+            args=(task,),
+            daemon=True,
+            name=f"mydive-automation-run-{task.id}",
+        ).start()
+
+    def _execute_automation(self, task: AutomationTask) -> None:
+        try:
+            cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
+            print(f"[automation] running {task.id} «{task.title}»: {task.prompt}", flush=True)
+            from ..app import build_agent
+
+            agent = build_agent(
+                cfg,
+                persist_session=False,
+                notify=lambda text: print(f"[notification] {text}", flush=True),
+            )
+            try:
+                answer = agent.run(task.prompt)
+            finally:
+                try:
+                    agent.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            print(f"[automation] {task.title}: {answer}", flush=True)
+            self.bridge.notification.emit(f"{task.title}: {answer}"[:300])
+            if task.speak and answer:
+                try:
+                    from ..audio.player import AudioPlayer
+                    from ..tts import create_tts
+
+                    wav = create_tts(cfg).synthesize(answer)
+                    AudioPlayer(cfg.section("audio")).play_wav_bytes(wav)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[automation] TTS error: {exc}", flush=True)
+        except Exception:  # noqa: BLE001
+            tb = traceback.format_exc()
+            write_crash_log(f"[automation {task.id}] {tb}")
+            print(f"[automation] failed: {tb.splitlines()[-1]}", flush=True)
+
+    # --- GitHub updates -------------------------------------------------
+    def _auto_check_updates(self) -> None:
+        self.check_updates(silent=True)
+
+    def _on_update_action(self) -> None:
+        if self._available_update is not None:
+            self._prompt_install_update(self._available_update)
+        else:
+            self.check_updates(silent=False)
+
+    @_guard_slot
+    def check_updates(self, silent: bool = False) -> None:
+        if self._update_busy:
+            if not silent:
+                QMessageBox.information(None, "Обновление", "Проверка обновлений уже выполняется.")
+            return
+        self._update_busy = True
+        repo = str(self.cfg.get("updates.repo", "ghzcool/mydive") or "ghzcool/mydive")
+
+        def worker() -> None:
+            payload: dict[str, Any]
+            try:
+                info = check_for_update(__version__, repo)
+                payload = {"info": info, "silent": silent, "error": ""}
+            except Exception as exc:  # noqa: BLE001
+                payload = {"info": None, "silent": silent, "error": str(exc)}
+            self.bridge.update_result.emit(payload)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-update-check").start()
+
+    @_guard_slot
+    def _on_update_result(self, payload: Any) -> None:
+        self._update_busy = False
+        if not isinstance(payload, dict):
+            return
+        info = payload.get("info")
+        silent = bool(payload.get("silent", False))
+        error = str(payload.get("error") or "")
+        if error:
+            self.activity.add(f"[update] check failed: {error}")
+            if not silent:
+                QMessageBox.warning(None, "Обновление", f"Не удалось проверить обновления:\n{error}")
+            return
+        if info is None:
+            self.activity.add(f"[update] no newer release (current v{__version__})")
+            if not silent:
+                QMessageBox.information(None, "Обновление", f"У вас установлена последняя версия MyDive v{__version__}.")
+            return
+        self._available_update = info
+        self.update_action.setText(f"Установить обновление v{info.version}…")
+        self.activity.add(f"[update] available v{info.version} ({info.asset_name})")
+        if self._update_notified_version != info.version:
+            self._update_notified_version = info.version
+            self.tray.showMessage(
+                "MyDive — обновление",
+                f"Доступна версия {info.version}. Меню трея → «Установить обновление v{info.version}…».",
+                self._icon("waiting_wake"),
+                8000,
+            )
+        if not silent:
+            self._prompt_install_update(info)
+
+    @_guard_slot
+    def _prompt_install_update(self, info: UpdateInfo) -> None:
+        answer = QMessageBox.question(
+            self._dialog if self._dialog is not None else None,
+            "Обновление MyDive",
+            f"Доступна версия {info.version} (у вас {__version__}).\n\n"
+            "Установить сейчас? Настройки, память, автоматизации и сессия сохранятся.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._install_update(info)
+
+    @_guard_slot
+    def _install_update(self, info: UpdateInfo) -> None:
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                None,
+                "Обновление MyDive",
+                f"Доступна версия {info.version}.\nАвтоматическая установка доступна в установленной версии.\n\n{info.html_url}",
+            )
+            return
+        try:
+            self.service.stop(timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self.activity.add(f"[update] installing v{info.version} from {info.asset_url}; app will restart")
+        write_crash_log(f"[update] install requested: v{info.version} {info.asset_url}")
+        import tempfile
+
+        tmpdir = tempfile.mkdtemp(prefix="mydive-update-")
+
+        def worker() -> None:
+            try:
+                path = download_update(info, tmpdir)
+                write_crash_log(f"[update] downloaded {path} ({path.stat().st_size} bytes)")
+                rc = install_update(path)
+                write_crash_log(f"[update] installer exit code {rc}")
+                if rc == 0:
+                    launch_installed()
+                    write_crash_log("[update] new version launched")
+            except Exception:  # noqa: BLE001
+                write_crash_log("[update] failed: " + traceback.format_exc())
+
+        # Non-daemon thread: survives Qt app.quit() so installation finishes after UI closes.
+        threading.Thread(target=worker, name="mydive-update-worker").start()
+        QTimer.singleShot(200, self.quit)
 
     @_guard_slot
     def _heartbeat(self) -> None:
@@ -244,6 +420,9 @@ class DesktopController(QObject):
         self.logs_folder_action = QAction("Открыть папку логов", self)
         self.logs_folder_action.triggered.connect(self.open_logs_folder)
 
+        self.update_action = QAction("Проверить обновления…", self)
+        self.update_action.triggered.connect(self._on_update_action)
+
         self.toggle_indicator_action = QAction("Показать индикатор", self)
         self.toggle_indicator_action.setCheckable(True)
         self.toggle_indicator_action.toggled.connect(self._set_indicator_visible)
@@ -262,6 +441,7 @@ class DesktopController(QObject):
         self.menu.addAction(self.settings_action)
         self.menu.addAction(self.log_action)
         self.menu.addAction(self.logs_folder_action)
+        self.menu.addAction(self.update_action)
         self.menu.addAction(self.toggle_indicator_action)
         self.menu.addAction(self.pause_action)
         self.menu.addSeparator()
@@ -275,6 +455,7 @@ class DesktopController(QObject):
         menu.addAction(self.settings_action)
         menu.addAction(self.log_action)
         menu.addAction(self.logs_folder_action)
+        menu.addAction(self.update_action)
         menu.addAction(self.toggle_indicator_action)
         menu.addAction(self.pause_action)
         menu.addSeparator()
@@ -296,7 +477,17 @@ class DesktopController(QObject):
         if self._log_window is not None:
             self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(state, detail)
+        if self._dialog is not None:
+            self._dialog.set_live_info(label, self._context_text())
         self._sync_indicator(state, initial=initial)
+
+    def _context_text(self) -> str:
+        if self._context_limit:
+            return (
+                f"Контекст сессии: {self._context_percent}% "
+                f"({self._context_used} / {self._context_limit} токенов)"
+            )
+        return "Контекст сессии: —"
 
     def _sync_indicator(self, state: str, initial: bool = False) -> None:
         if not self._indicator_enabled:
@@ -326,6 +517,11 @@ class DesktopController(QObject):
         self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
         if self._log_window is not None:
             self._log_window.set_context(used_tokens, limit_tokens, ratio)
+        if self._dialog is not None:
+            self._dialog.set_live_info(
+                display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase),
+                self._context_text(),
+            )
 
     @_guard_slot
     def _on_compacted(self, message: str) -> None:
@@ -390,8 +586,12 @@ class DesktopController(QObject):
             self._dialog.activateWindow()
             return
         self.cfg = Config.load(self.config_path)
-        dialog = SettingsDialog(self.cfg, self.config_path)
+        dialog = SettingsDialog(self.cfg, self.config_path, activity=self.activity)
         dialog.setWindowIcon(self._icon(self.indicator.state()))
+        dialog.set_live_info(
+            display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase),
+            self._context_text(),
+        )
         self._dialog = dialog
         try:
             result = dialog.exec()
@@ -480,6 +680,8 @@ class DesktopController(QObject):
         except Exception:  # noqa: BLE001
             pass
         try:
+            if self._automation_scheduler is not None:
+                self._automation_scheduler.stop()
             if self._hotkey_monitor is not None:
                 self._hotkey_monitor.stop()
             self.service.stop(timeout=3.0)

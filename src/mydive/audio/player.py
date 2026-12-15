@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from .capture import resolve_device
@@ -10,6 +11,9 @@ from .wav import AudioClip
 
 class AudioPlayer:
     """Plays 16-bit PCM WAV bytes (any sample rate) on the selected output device."""
+
+    # sounddevice playback is process-global; serialize every player instance.
+    _play_lock = threading.Lock()
 
     def __init__(self, options: dict[str, Any] | None = None):
         options = options or {}
@@ -28,9 +32,10 @@ class AudioPlayer:
 
         clip = AudioClip.from_wav_bytes(wav_bytes)
         device = self._get_device()
-        sd.play(clip.pcm, samplerate=clip.sample_rate, device=device)
-        if blocking:
-            sd.wait()
+        with AudioPlayer._play_lock:
+            sd.play(clip.pcm, samplerate=clip.sample_rate, device=device)
+            if blocking:
+                sd.wait()
 
     def stop(self) -> None:
         import sounddevice as sd

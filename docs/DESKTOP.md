@@ -18,7 +18,7 @@ Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instanc
 
 - Round colored icon with a white "M"; the color follows the current state.
 - Tooltip: state label + session context fill percentage; briefly the last transcript/answer while processing.
-- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Журнал…», «Открыть папку логов», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
+- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Журнал…», «Открыть папку логов», «Проверить обновления…» / «Установить обновление vX…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
 - Left click / double click opens settings. Tray notifications announce background OpenCode job results, context compaction, saved settings and errors.
 
 ## Activity and log window
@@ -79,7 +79,11 @@ While the answer is spoken, TTS playback runs in a worker thread and the microph
 3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `piper` (voice, model dir, CPU/CUDA, speed), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice). Piper is the fast local CPU option (~2× real time, ~60 MB voice, noticeably better than SAPI and far lighter than VoxCPM2).
 4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
 5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated), indicator width (180–460 px), indicator opacity slider (25–100 %), checkbox «Показывать индикатор при изменении состояния и плавно скрывать в ожидании».
-6. **О программе** — version and hints.
+6. **Автоматизация** — table of scheduled tasks (title, schedule, next run, speak, enabled) with «Добавить…», «Изменить…», «Удалить», «Вкл/Выкл», «Обновить»; edit dialog supports one-time (date/time), daily (HH:MM) and interval (every N minutes), prompt text and voice playback. Tasks are stored in `.mydive/automations.json`, also editable by voice via the `automations` tool. A background scheduler checks due tasks every 5 seconds, marks the run, executes the prompt through a fresh agent (memory injected) and shows/speaks the result.
+7. **Консоль** — live console inside settings: current state/context label plus a read-only auto-updating log of everything happening right now (same stream as «Журнал…»).
+8. **О программе** — version and hints.
+
+**GitHub updates:** check `/repos/<updates.repo>/releases/latest`; if newer version and an `.exe` asset exist, tray notification + menu action «Установить обновление vX…». Installing (frozen build) stops the service, downloads the installer in a background non-daemon thread, runs it silently without wizard pages, relaunches `%LOCALAPPDATA%\Programs\MyDive\MyDive.exe`; existing config, keys, memory and session are preserved. Automatic checks run 15 s after start and every `updates.check_interval_hours` (default 12). Dev builds only show the release URL.
 
 Enumerable options are selects (`QComboBox`) with valid choices: Whisper models/devices/compute types/languages, MacVox voices fetched from the server's `/api/voices`, Piper voices with installed markers, installed Windows SAPI voices, OpenAI TTS voices/models, VoxCPM2 modes/devices, reasoning efforts; model IDs/Base URL use editable combos with presets and hints. Free-text fields remain only for genuinely free-form values (wake phrase, aliases, description, paths). The current wake phrase drives the indicator/tray/log waiting label.
 
