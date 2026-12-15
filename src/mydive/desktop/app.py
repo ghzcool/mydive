@@ -27,6 +27,7 @@ from .. import __version__
 from ..automation import AutomationScheduler, AutomationTask
 from ..config import Config
 from ..logging_setup import setup_logging
+from ..resources import DEFAULT_MANIFEST_URL, fetch_manifest, resource_status, sync_resources
 from ..updater import (
     UpdateInfo,
     check_for_update,
@@ -114,6 +115,7 @@ class _Bridge(QObject):
     compacted = Signal(str)
     update_result = Signal(object)
     update_downloaded = Signal(object)
+    resources_result = Signal(object)
 
 
 class DesktopController(QObject):
@@ -140,6 +142,7 @@ class DesktopController(QObject):
         self._wake_phrase = "Алиса"
         self._available_update: UpdateInfo | None = None
         self._update_busy = False
+        self._resources_busy = False
         self._update_notified_version = ""
         self._automation_scheduler: AutomationScheduler | None = None
         self.bridge = _Bridge(self)
@@ -170,6 +173,7 @@ class DesktopController(QObject):
         self.bridge.compacted.connect(self._on_compacted)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
+        self.bridge.resources_result.connect(self._on_resources_result)
 
         self.service = AssistantService(
             self.cfg,
@@ -205,8 +209,88 @@ class DesktopController(QObject):
             self._update_timer.setInterval(max(300000, check_ms))
             self._update_timer.timeout.connect(self._auto_check_updates)
             self._update_timer.start()
+        if bool(self.cfg.get("resources.auto_update", True)):
+            QTimer.singleShot(20000, lambda: self.update_resources(manual=False))
+            res_ms = int(float(self.cfg.get("resources.check_interval_hours", 24)) * 3600 * 1000)
+            self._resources_timer = QTimer(self)
+            self._resources_timer.setInterval(max(600000, res_ms))
+            self._resources_timer.timeout.connect(lambda: self.update_resources(manual=False))
+            self._resources_timer.start()
         if show_settings:
             QTimer.singleShot(300, self.open_settings)
+
+    # --- resources (models) update, separate from app updates ----------
+    @_guard_slot
+    def update_resources(self, manual: bool = True) -> None:
+        if self._resources_busy:
+            if manual:
+                QMessageBox.information(None, "Ресурсы MyDive", "Проверка/загрузка ресурсов уже выполняется.")
+            return
+        self._resources_busy = True
+        manifest_url = str(self.cfg.get("resources.manifest_url", DEFAULT_MANIFEST_URL) or DEFAULT_MANIFEST_URL)
+        root = self.cfg.root
+        auto_update = bool(self.cfg.get("resources.auto_update", True))
+        self.activity.add(f"[resources] checking manifest {manifest_url}")
+        if manual:
+            self.resources_action.setEnabled(False)
+            self.resources_action.setText("Проверка ресурсов…")
+
+        def worker() -> None:
+            payload: dict[str, Any] = {"manual": manual, "error": "", "status": None, "result": None}
+            try:
+                manifest = fetch_manifest(manifest_url)
+                status = resource_status(manifest, root)
+                payload["status"] = status
+                if int(status.get("update_count", 0)) == 0:
+                    payload["result"] = {"downloaded_files": 0, "downloaded_bytes": 0, "total_files": status.get("total_files", 0)}
+                elif manual or auto_update:
+                    def on_file(item, index, total, size):
+                        print(f"[resources] {index}/{total} {item.path} ({size} bytes)", flush=True)
+
+                    result = sync_resources(manifest, root, on_file=on_file)
+                    payload["result"] = result
+            except Exception as exc:  # noqa: BLE001
+                payload["error"] = str(exc)
+                write_crash_log("[resources] update failed: " + traceback.format_exc())
+            self.bridge.resources_result.emit(payload)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-resources-update").start()
+
+    @_guard_slot
+    def _on_resources_result(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        self._resources_busy = False
+        manual = bool(payload.get("manual", False))
+        if manual:
+            self.resources_action.setEnabled(True)
+            self.resources_action.setText("Обновить ресурсы…")
+        error = str(payload.get("error") or "")
+        if error:
+            self.activity.add(f"[resources] error: {error}")
+            self.tray.showMessage("MyDive — ресурсы", f"Ошибка обновления ресурсов: {error}"[:250], self._icon("error"), 8000)
+            if manual:
+                QMessageBox.warning(None, "Ресурсы MyDive", f"Не удалось обновить ресурсы:\n{error}")
+            return
+        result = payload.get("result") or {}
+        downloaded = int(result.get("downloaded_files", 0) or 0)
+        downloaded_bytes = int(result.get("downloaded_bytes", 0) or 0)
+        total = int(result.get("total_files", 0) or 0)
+        if downloaded > 0:
+            mb = downloaded_bytes / (1024 * 1024)
+            message = f"Ресурсы обновлены: скачано {downloaded} файл(ов), {mb:.1f} МБ (всего ресурсов: {total})."
+            self.activity.add("[resources] " + message)
+            self.tray.showMessage("MyDive — ресурсы", message[:250], self._icon("waiting_wake"), 6000)
+            try:
+                self.service.restart(self.cfg)
+            except Exception:  # noqa: BLE001
+                pass
+            if manual:
+                QMessageBox.information(None, "Ресурсы MyDive", message)
+        else:
+            self.activity.add(f"[resources] up to date ({total} files)")
+            if manual:
+                QMessageBox.information(None, "Ресурсы MyDive", f"Все ресурсы актуальны ({total} файлов).")
 
     # --- automation scheduler ------------------------------------------
     @_guard_slot
@@ -478,6 +562,9 @@ class DesktopController(QObject):
         self.update_action = QAction("Проверить обновления…", self)
         self.update_action.triggered.connect(self._on_update_action)
 
+        self.resources_action = QAction("Обновить ресурсы…", self)
+        self.resources_action.triggered.connect(lambda: self.update_resources(manual=True))
+
         self.toggle_indicator_action = QAction("Показать индикатор", self)
         self.toggle_indicator_action.setCheckable(True)
         self.toggle_indicator_action.toggled.connect(self._set_indicator_visible)
@@ -497,6 +584,7 @@ class DesktopController(QObject):
         self.menu.addAction(self.log_action)
         self.menu.addAction(self.logs_folder_action)
         self.menu.addAction(self.update_action)
+        self.menu.addAction(self.resources_action)
         self.menu.addAction(self.toggle_indicator_action)
         self.menu.addAction(self.pause_action)
         self.menu.addSeparator()
@@ -511,6 +599,7 @@ class DesktopController(QObject):
         menu.addAction(self.log_action)
         menu.addAction(self.logs_folder_action)
         menu.addAction(self.update_action)
+        menu.addAction(self.resources_action)
         menu.addAction(self.toggle_indicator_action)
         menu.addAction(self.pause_action)
         menu.addSeparator()

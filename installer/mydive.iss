@@ -45,12 +45,8 @@ Name: "autostart"; Description: "Запускать MyDive при входе в 
 [Files]
 ; Application bundle (PyInstaller onedir build)
 Source: "..\dist\MyDive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Offline wake-word model and fast Piper voices in per-user writable data dir
-Source: "..\models\vosk-model-small-ru-0.22\*"; DestDir: "{localappdata}\MyDive\models\vosk-model-small-ru-0.22"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\models\piper\ru_RU-irina-medium.onnx"; DestDir: "{localappdata}\MyDive\models\piper"; Flags: ignoreversion
-Source: "..\models\piper\ru_RU-irina-medium.onnx.json"; DestDir: "{localappdata}\MyDive\models\piper"; Flags: ignoreversion
-Source: "..\models\piper\ru_RU-dmitri-medium.onnx"; DestDir: "{localappdata}\MyDive\models\piper"; Flags: ignoreversion
-Source: "..\models\piper\ru_RU-dmitri-medium.onnx.json"; DestDir: "{localappdata}\MyDive\models\piper"; Flags: ignoreversion
+; Resources (Vosk/Piper models) are NOT bundled: install_resources.ps1 downloads only missing/changed files during setup.
+Source: "install_resources.ps1"; DestDir: "{tmp}"; DestName: "mydive-install-resources.ps1"; Flags: deleteafterinstall
 ; Default config seed (never overwrites an existing user config; kept on uninstall)
 Source: "..\config.example.toml"; DestDir: "{localappdata}\MyDive"; DestName: "config.toml"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "..\.env.example"; DestDir: "{localappdata}\MyDive"; DestName: ".env.example"; Flags: ignoreversion
@@ -388,9 +384,42 @@ begin
   SaveStringsToUTF8File(ConfigPath, Lines, False);
 end;
 
+const
+  ResourceManifestUrl = 'https://github.com/ghzcool/mydive/releases/download/resources-v1/resources-manifest.json';
+
+procedure InstallResources;
+var
+  ResultCode: Integer;
+  ScriptPath, DataDir, LogPath, Params: String;
+  Skip: String;
+begin
+  Skip := ExpandConstant('{param:SKIPRESOURCES|0}');
+  if Skip = '1' then
+    Exit;
+  DataDir := ExpandConstant('{localappdata}\MyDive');
+  LogPath := AddBackslash(DataDir) + 'logs\install-resources.log';
+  ScriptPath := ExpandConstant('{tmp}\mydive-install-resources.ps1');
+  if not FileExists(ScriptPath) then
+    Exit;
+  Params := '/NoProfile /ExecutionPolicy Bypass -File "' + ScriptPath + '" -DataDir "' + DataDir + '" -ManifestUrl "' + ResourceManifestUrl + '" -Log "' + LogPath + '"';
+  if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if not WizardSilent then
+      MsgBox('Не удалось запустить загрузку ресурсов. Подробности: ' + LogPath, mbError, MB_OK);
+  end
+  else if ResultCode <> 0 then
+  begin
+    if not WizardSilent then
+      MsgBox('Ресурсы не загружены (код ' + IntToStr(ResultCode) + '). Приложение попробует догрузить их при запуске. Лог: ' + LogPath, mbError, MB_OK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
+  begin
     ApplyInstallerSettings;
+    InstallResources;
+  end;
 end;
 

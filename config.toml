@@ -21,6 +21,12 @@ repo = "ghzcool/mydive"       # GitHub repository for release checks
 auto_check = true             # check for new releases automatically
 check_interval_hours = 12
 
+[resources]
+# Models (Vosk wake model, Piper voices, etc.) are downloaded separately from the app during install and updated incrementally.
+manifest_url = "https://github.com/ghzcool/mydive/releases/download/resources-v1/resources-manifest.json"
+auto_update = true
+check_interval_hours = 24
+
 [llm.opencode]
 base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "deepseek-v4.1-flash"
