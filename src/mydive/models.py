@@ -53,6 +53,32 @@ def install_wake_model_from_zip(cfg: Config, zip_path: Path, url: str = VOSK_RU_
     return destination
 
 
+def download_piper_voices(cfg: Config, voices: list[str] | None = None) -> int:
+    """Download Piper ONNX voice models into the configured model directory."""
+    try:
+        from piper.download_voices import download_voice
+    except ImportError as exc:
+        raise RuntimeError("piper-tts is not installed. Run: uv sync --extra piper") from exc
+
+    model_dir = cfg.resolve_path(cfg.get("tts.piper.model_dir", "models/piper"))
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if voices is None:
+        voices = [str(cfg.get("tts.piper.voice", "ru_RU-irina-medium") or "ru_RU-irina-medium")]
+    for voice in voices:
+        onnx_path = model_dir / f"{voice}.onnx"
+        json_path = model_dir / f"{voice}.onnx.json"
+        if onnx_path.is_file() and json_path.is_file():
+            print(f"Piper voice already installed: {voice} ({model_dir})")
+            continue
+        print(f"Downloading Piper voice {voice} ...")
+        download_voice(voice, model_dir)
+        if not onnx_path.is_file():
+            print(f"Piper voice download failed for {voice}")
+            return 1
+        print(f"Piper voice installed: {voice}")
+    return 0
+
+
 def download_wake_model(cfg: Config, target: str = "all", force: bool = False) -> int:
     if target not in {"all", "wake"}:
         print(f"Unknown model target: {target}")

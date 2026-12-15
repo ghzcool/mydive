@@ -4,6 +4,13 @@
 [llm]
 active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
 max_steps = 12
+max_history_messages = 60
+context_window_tokens = 32000   # session context budget used for the fill indicator and compaction
+compact_at_ratio = 0.7          # compact the session when this share of the window is used
+compact_keep_turns = 2          # number of recent user turns kept verbatim after compaction
+
+[memory]
+path = ".mydive/memory.md"      # persistent memory (untracked), injected into the system prompt
 
 [llm.opencode]
 base_url = "https://opencode.ai/inference/go/openai/v1"
@@ -77,6 +84,14 @@ timeout_s = 120
 [tts.sapi]
 voice = ""
 
+[tts.piper]
+voice = "ru_RU-irina-medium"   # fast local neural voice; e.g. ru_RU-dmitri-medium, ru_RU-denis-medium, ru_RU-ruslan-medium
+model_dir = "models/piper"
+device = "cpu"                 # cpu = fast and low-resource; cuda optional
+length_scale = 1.0             # 0.85-1.0 = a bit faster speech
+noise_scale = 0.667
+noise_w_scale = 0.8
+
 [wake]
 active = "vosk"
 
@@ -96,7 +111,7 @@ max_command_s = 20
 pre_roll_ms = 300
 rms_threshold = 0.02
 start_timeout_s = 6
-block_ms = 100
+block_ms = 50
 
 [voice]
 speak_replies = true
@@ -108,9 +123,19 @@ system_prompt_extra = ""
 [tools]
 disabled = []
 
+[desktop]
+pause_hotkey = "ctrl+alt+m"   # global hotkey to pause/resume listening; empty disables it
+
 [tools.shell]
 timeout_s = 60
 max_output_chars = 8000
+
+[tools.browser]
+headless = false
+channel = ""               # "" = auto (Chrome, then Edge); or "chrome"/"msedge"
+profile_dir = ".mydive/browser-profile"
+timeout_ms = 30000
+slow_mo_ms = 0
 
 [tools.opencode]
 opencode_bin = "opencode"

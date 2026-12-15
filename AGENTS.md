@@ -40,6 +40,13 @@ Do not rely on memory of an earlier session: the files in `docs/` are the source
 - Never print full secret values in logs, docs, tests or commit messages.
 - The real `OPENCODE_API_KEY` belongs to the user's OpenCode Go subscription. Read it from the environment (`OPENCODE_API_KEY`); never hardcode it.
 
+## Packaging and installer
+
+- `packaging/desktop_entry.py`, `packaging/mydive.spec`, `installer/mydive.iss`, `assets/mydive.ico` and `scripts/build_installer.ps1` are tracked source.
+- Build outputs (`dist/`, `build/`), downloaded models (`models/`), `.env`, and local runtime state (`.mydive/`) are ignored and must never be committed.
+- When adding a module/tool/dependency that must work in the installed desktop app, update `packaging/mydive.spec` (collect packages/hidden imports), `src/mydive/selfcheck.py` checks, and the model/data files in `installer/mydive.iss`; then rebuild and verify the frozen app (`MyDive.exe --selfcheck`) and installer as described in `docs/INSTALLER.md`.
+- `settings` tool/reload and frozen data-dir behavior (`%LOCALAPPDATA%\MyDive`) must keep working in both dev and frozen builds.
+
 ## Code conventions
 
 - Language: Python 3.12 (managed by `uv`).

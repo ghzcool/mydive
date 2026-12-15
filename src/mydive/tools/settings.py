@@ -1,0 +1,339 @@
+"""Agent tool for reading and changing MyDive settings by voice."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import Config
+from ..desktop.settings_store import save_settings
+from .base import Tool, ToolResult
+
+
+def _nonempty_str(value: Any) -> str:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("value must not be empty")
+    return text
+
+
+def _string(value: Any) -> str:
+    return str(value).strip()
+
+
+def _bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    low = str(value).strip().lower()
+    if low in {"true", "1", "yes", "on", "да", "вкл", "включить"}:
+        return True
+    if low in {"false", "0", "no", "off", "нет", "выкл", "выключить"}:
+        return False
+    raise ValueError(f"expected a boolean, got {value!r}")
+
+
+def _int_range(minimum: int, maximum: int):
+    def convert(value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("expected an integer, got boolean")
+        try:
+            number = int(float(str(value).replace(",", ".")))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"expected an integer, got {value!r}") from exc
+        if not minimum <= number <= maximum:
+            raise ValueError(f"value must be between {minimum} and {maximum}")
+        return number
+
+    return convert
+
+
+def _float_range(minimum: float, maximum: float):
+    def convert(value: Any) -> float:
+        try:
+            number = float(str(value).replace(",", "."))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"expected a number, got {value!r}") from exc
+        if not minimum <= number <= maximum:
+            raise ValueError(f"value must be between {minimum} and {maximum}")
+        return number
+
+    return convert
+
+
+def _enum(*values: str):
+    allowed = set(values)
+
+    def convert(value: Any) -> str:
+        text = str(value).strip()
+        if text not in allowed:
+            raise ValueError(f"value must be one of: {', '.join(values)}")
+        return text
+
+    return convert
+
+
+def _aliases(value: Any) -> list[str]:
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part).strip() for part in value]
+    else:
+        raise ValueError("expected a list of strings or a comma-separated string")
+    return [item for item in items if item]
+
+
+def _hotkey(value: Any) -> str:
+    text = str(value).strip().lower()
+    if not text:
+        return ""
+    parts = [p.strip() for p in text.split("+") if p.strip()]
+    modifiers = {"ctrl", "control", "alt", "shift", "win", "super", "cmd", "windows"}
+    if len(parts) < 2 or not any(p in modifiers for p in parts):
+        raise ValueError("hotkey must look like 'ctrl+alt+m' (at least one modifier and a key)")
+    return text
+
+
+# path -> converter
+SPECS: dict[str, Callable[[Any], Any]] = {
+    # LLM
+    "llm.active": _enum("opencode", "openrouter", "local"),
+    "llm.opencode.model": _nonempty_str,
+    "llm.opencode.base_url": _nonempty_str,
+    "llm.openrouter.model": _nonempty_str,
+    "llm.openrouter.base_url": _nonempty_str,
+    "llm.local.model": _nonempty_str,
+    "llm.local.base_url": _nonempty_str,
+    "llm.max_steps": _int_range(1, 50),
+    "llm.max_history_messages": _int_range(10, 500),
+    "llm.context_window_tokens": _int_range(2000, 2000000),
+    "llm.compact_at_ratio": _float_range(0.3, 0.95),
+    "llm.compact_keep_turns": _int_range(0, 10),
+    # STT
+    "stt.active": _enum("local_whisper", "openai"),
+    "stt.local_whisper.model": _nonempty_str,
+    "stt.local_whisper.device": _enum("auto", "cuda", "cpu"),
+    "stt.local_whisper.compute_type": _enum("auto", "float16", "int8"),
+    "stt.local_whisper.language": _string,
+    "stt.openai.base_url": _nonempty_str,
+    "stt.openai.model": _nonempty_str,
+    "stt.openai.language": _string,
+    # TTS
+    "tts.active": _enum("macvox", "voxcpm2", "openai", "sapi", "piper"),
+    "tts.macvox.base_url": _nonempty_str,
+    "tts.macvox.voice": _nonempty_str,
+    "tts.macvox.mode": _nonempty_str,
+    "tts.macvox.format": _enum("wav", "mp3", "flac", "ogg", "opus", "m4a"),
+    "tts.voxcpm2.script_path": _nonempty_str,
+    "tts.voxcpm2.mode": _enum("", "design", "reference"),
+    "tts.voxcpm2.device": _enum("", "cuda", "cpu"),
+    "tts.voxcpm2.description": _string,
+    "tts.openai.base_url": _nonempty_str,
+    "tts.openai.model": _nonempty_str,
+    "tts.openai.voice": _nonempty_str,
+    "tts.sapi.voice": _string,
+    "tts.piper.voice": _nonempty_str,
+    "tts.piper.model_dir": _nonempty_str,
+    "tts.piper.device": _enum("cpu", "cuda"),
+    "tts.piper.speaker_id": _int_range(0, 1000),
+    "tts.piper.length_scale": _float_range(0.5, 2.0),
+    # Wake word and voice behaviour
+    "wake.vosk.phrase": _nonempty_str,
+    "wake.vosk.aliases": _aliases,
+    "wake.vosk.model_path": _nonempty_str,
+    "voice.speak_replies": _bool,
+    "voice.language": _string,
+    # Audio / pauses
+    "audio.silence_ms": _int_range(300, 10000),
+    "audio.start_timeout_s": _float_range(1.0, 30.0),
+    "audio.max_command_s": _int_range(5, 120),
+    "audio.rms_threshold": _float_range(0.005, 0.5),
+    "audio.block_ms": _int_range(20, 500),
+    "audio.pre_roll_ms": _int_range(0, 2000),
+    # Desktop
+    "desktop.pause_hotkey": _hotkey,
+}
+
+ALIASES = {
+    "wake.phrase": "wake.vosk.phrase",
+    "wake.aliases": "wake.vosk.aliases",
+    "audio.pause": "audio.silence_ms",
+    "audio.pause_ms": "audio.silence_ms",
+    "voice.pause": "audio.silence_ms",
+    "audio.pause_after_wake": "audio.start_timeout_s",
+    "audio.wait_command_s": "audio.start_timeout_s",
+    "context.window": "llm.context_window_tokens",
+    "context.window_tokens": "llm.context_window_tokens",
+    "context.compact_at": "llm.compact_at_ratio",
+}
+
+_ACTIVE_VOICE_PATH = {
+    "macvox": "tts.macvox.voice",
+    "openai": "tts.openai.voice",
+    "sapi": "tts.sapi.voice",
+    "voxcpm2": "tts.voxcpm2.description",
+}
+
+
+class SettingsTool(Tool):
+    name = "settings"
+    description = (
+        "Read and change MyDive program settings. Use action='get' to inspect current settings, "
+        "or action='set' with 'path' and 'value' (or 'changes' as an object of path->value) to change them. "
+        "Use this for voice requests like changing the TTS voice/provider, pause after the wake word, "
+        "wake phrase/aliases, STT or LLM provider/model, context window or compaction threshold. "
+        "Useful paths: tts.active (macvox|voxcpm2|openai|sapi|piper); tts.voice (friendly alias for the "
+        "active provider's voice, e.g. tts.macvox.voice='bob', tts.sapi.voice='Irina', tts.piper.voice); "
+        "tts.macvox.voice; tts.macvox.base_url; tts.voxcpm2.description; tts.piper.voice; "
+        "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
+        "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
+        "voice.speak_replies (bool); voice.language; llm.active; llm.opencode.model; llm.openrouter.model; "
+        "llm.local.model; llm.local.base_url; llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
+        "stt.active; stt.local_whisper.model; desktop.pause_hotkey. "
+        "Changes are saved to config.toml and take effect automatically after the current reply."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["get", "set"], "description": "Operation."},
+            "path": {"type": "string", "description": "Setting path for get/set."},
+            "value": {
+                "description": "New value for action='set' with 'path' (string, number, boolean or list).",
+            },
+            "changes": {
+                "type": "object",
+                "description": "For action='set': object mapping setting paths to new values.",
+                "additionalProperties": True,
+            },
+        },
+        "required": ["action"],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        root = Path(str(self.options.get("_root", "."))).expanduser()
+        config_path = Path(str(self.options.get("_config_path", "") or "config.toml")).expanduser()
+        if not config_path.is_absolute():
+            config_path = root / config_path
+        self.config_path = config_path
+        self._on_changed = self.options.get("_on_changed")
+        if not callable(self._on_changed):
+            self._on_changed = None
+
+    def _load_cfg(self) -> Config:
+        if self.config_path.is_file():
+            return Config.load(self.config_path)
+        return Config.load()
+
+    def _resolve(self, path: str, cfg: Config) -> str:
+        raw = str(path or "").strip()
+        if raw == "tts.voice":
+            active = str(cfg.get("tts.active", "macvox"))
+            if active not in _ACTIVE_VOICE_PATH:
+                raise ValueError(f"TTS provider '{active}' has no simple voice setting")
+            return _ACTIVE_VOICE_PATH[active]
+        return ALIASES.get(raw, raw)
+
+    def _summary(self, cfg: Config) -> str:
+        llm_active = str(cfg.get("llm.active", "opencode"))
+        stt_active = str(cfg.get("stt.active", "local_whisper"))
+        tts_active = str(cfg.get("tts.active", "macvox"))
+        data: dict[str, Any] = {
+            "llm": {
+                "active": llm_active,
+                "model": cfg.get(f"llm.{llm_active}.model", ""),
+                "base_url": cfg.get(f"llm.{llm_active}.base_url", ""),
+                "context_window_tokens": cfg.get("llm.context_window_tokens", 32000),
+                "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.7),
+                "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),
+            },
+            "stt": {"active": stt_active, "model": cfg.get(f"stt.{stt_active}.model", "")},
+            "tts": {
+                "active": tts_active,
+                "macvox.voice": cfg.get("tts.macvox.voice", ""),
+                "macvox.base_url": cfg.get("tts.macvox.base_url", ""),
+                "voxcpm2.description": cfg.get("tts.voxcpm2.description", ""),
+                "openai.voice": cfg.get("tts.openai.voice", ""),
+                "sapi.voice": cfg.get("tts.sapi.voice", ""),
+                "piper.voice": cfg.get("tts.piper.voice", ""),
+            },
+            "wake": {
+                "phrase": cfg.get("wake.vosk.phrase", ""),
+                "aliases": cfg.get("wake.vosk.aliases", []),
+            },
+            "voice": {
+                "speak_replies": cfg.get("voice.speak_replies", True),
+                "language": cfg.get("voice.language", ""),
+            },
+            "audio": {
+                "silence_ms": cfg.get("audio.silence_ms", 1200),
+                "start_timeout_s": cfg.get("audio.start_timeout_s", 6),
+                "max_command_s": cfg.get("audio.max_command_s", 20),
+                "rms_threshold": cfg.get("audio.rms_threshold", 0.02),
+            },
+            "desktop": {"pause_hotkey": cfg.get("desktop.pause_hotkey", "")},
+        }
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    def _apply_changes(self, raw_changes: dict[str, Any], cfg: Config) -> list[str]:
+        if not raw_changes:
+            raise ValueError("no changes provided")
+        nested: dict[str, Any] = {}
+        messages: list[str] = []
+        changed_paths: list[str] = []
+        for raw_path, raw_value in raw_changes.items():
+            path = self._resolve(str(raw_path), cfg)
+            if path not in SPECS:
+                allowed = ", ".join(sorted(SPECS))
+                raise ValueError(f"unknown or read-only setting '{raw_path}'. Allowed paths: {allowed}")
+            try:
+                value = SPECS[path](raw_value)
+            except ValueError as exc:
+                raise ValueError(f"invalid value for {path}: {exc}") from exc
+            node = nested
+            parts = path.split(".")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+            changed_paths.append(path)
+            shown = ", ".join(value) if isinstance(value, list) else repr(value)
+            messages.append(f"{path} = {shown}")
+        save_settings(self.config_path, nested)
+        if self._on_changed is not None:
+            try:
+                self._on_changed(changed_paths)
+            except Exception:  # noqa: BLE001 - saving already succeeded
+                pass
+        return messages
+
+    def run(self, action: str, **kwargs: Any) -> ToolResult:
+        action = str(action).lower()
+        cfg = self._load_cfg()
+        if action == "get":
+            path = kwargs.get("path")
+            if path:
+                resolved = self._resolve(str(path), cfg)
+                if resolved not in SPECS:
+                    allowed = ", ".join(sorted(SPECS))
+                    raise ValueError(f"unknown setting '{path}'. Allowed paths: {allowed}")
+                value = cfg.get(resolved)
+                return ToolResult(text=f"{resolved} = {value!r}")
+            return ToolResult(text="Current MyDive settings:\n" + self._summary(cfg))
+        if action == "set":
+            changes: dict[str, Any] = {}
+            if isinstance(kwargs.get("changes"), dict):
+                changes.update(kwargs["changes"])
+            if kwargs.get("path"):
+                if "value" not in kwargs:
+                    raise ValueError("'value' is required when 'path' is given")
+                changes[str(kwargs["path"])] = kwargs["value"]
+            messages = self._apply_changes(changes, cfg)
+            return ToolResult(
+                text="Settings updated: "
+                + "; ".join(messages)
+                + ". Changes will be applied right after this reply."
+            )
+        raise ValueError(f"Unsupported settings action: {action}")

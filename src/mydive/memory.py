@@ -1,0 +1,85 @@
+"""Persistent user memory stored as a small markdown list."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+HEADER = "# MyDive persistent memory"
+
+
+class MemoryStore:
+    """Read/write important facts and preferences that survive sessions and compaction."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser()
+
+    def load(self) -> list[str]:
+        if not self.path.is_file():
+            return []
+        items: list[str] = []
+        for raw in self.path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith(("- ", "* ")):
+                line = line[2:].strip()
+            if line:
+                items.append(line)
+        return items
+
+    def _write(self, items: list[str]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [HEADER, ""]
+        lines.extend(f"- {item}" for item in items)
+        self.path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+    def save(self, text: str) -> int:
+        item = " ".join(str(text or "").split()).strip()
+        if not item:
+            raise ValueError("memory content must not be empty")
+        items = self.load()
+        if item in items:
+            return items.index(item) + 1
+        items.append(item)
+        self._write(items)
+        return len(items)
+
+    def delete(self, index: int | None = None, content: str | None = None) -> str:
+        items = self.load()
+        if not items:
+            raise ValueError("memory is empty")
+        removed: str | None = None
+        if index is not None:
+            idx = int(index)
+            if idx < 1 or idx > len(items):
+                raise ValueError(f"memory index {idx} is out of range (1..{len(items)})")
+            removed = items.pop(idx - 1)
+        elif content:
+            needle = " ".join(str(content).split()).strip().lower()
+            for i, item in enumerate(items):
+                if needle and (needle in item.lower() or item.lower() in needle):
+                    removed = items.pop(i)
+                    break
+            if removed is None:
+                raise ValueError(f"no memory entry matches {content!r}")
+        else:
+            raise ValueError("index or content is required for delete")
+        self._write(items)
+        return removed
+
+    def clear(self) -> int:
+        count = len(self.load())
+        self._write([])
+        return count
+
+    def as_prompt(self) -> str:
+        items = self.load()
+        if not items:
+            return ""
+        lines = [
+            "## Saved memory (persistent across sessions)",
+            "The user saved the following facts and preferences. Remember and follow them in every reply "
+            "(including name, persona, speaking style and grammatical gender/endings):",
+        ]
+        lines.extend(f"- {item}" for item in items)
+        return "\n".join(lines)

@@ -38,6 +38,43 @@ def test_live_macvox_tts():
 
 
 @skip_unless_live
+def test_live_piper_tts():
+    from mydive.tts import create_tts
+
+    cfg = Config.load()
+    model_dir = cfg.resolve_path(cfg.get("tts.piper.model_dir", "models/piper"))
+    voice = str(cfg.get("tts.piper.voice", "ru_RU-irina-medium"))
+    if not (model_dir / f"{voice}.onnx").is_file():
+        pytest.skip(f"Piper voice {voice} is not downloaded")
+    wav = create_tts(cfg, "piper").synthesize("Привет. Это быстрый локальный голос.")
+    assert wav[:4] == b"RIFF"
+    clip = AudioClip.from_wav_bytes(wav)
+    assert clip.duration_s > 0.3
+
+
+@skip_unless_live
+def test_live_browser_open(tmp_path: Path):
+    from mydive.tools.browser import BrowserTool
+
+    Config.load()  # load .env for consistency
+    tool = BrowserTool(
+        {
+            "_root": str(tmp_path),
+            "profile_dir": "profile",
+            "headless": True,
+            "channel": "",
+            "timeout_ms": 30000,
+        }
+    )
+    try:
+        result = tool.run(action="open", url="https://example.com")
+        assert not result.is_error
+        assert "Example Domain" in result.text
+    finally:
+        tool.close()
+
+
+@skip_unless_live
 def test_live_opencode_tool(tmp_path: Path):
     from mydive.tools.opencode import OpenCodeTool
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 from typing import Any, Callable
@@ -41,6 +42,8 @@ class VoiceAssistant:
         on_answer: Callable[[str], None] | None = None,
         on_notification: Callable[[str], None] | None = None,
         should_continue: Callable[[], bool] | None = None,
+        on_context: Callable[[dict[str, Any]], None] | None = None,
+        on_compaction: Callable[[str], None] | None = None,
     ):
         self.mic = mic
         self.wake = wake
@@ -56,6 +59,9 @@ class VoiceAssistant:
         self.on_answer = on_answer
         self.on_notification = on_notification
         self.should_continue = should_continue
+        self.on_context = on_context
+        self.on_compaction = on_compaction
+        self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
 
@@ -83,6 +89,21 @@ class VoiceAssistant:
         except Exception as exc:  # noqa: BLE001
             print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
+    def close(self) -> None:
+        """Release tool resources and stop any playback."""
+        try:
+            agent = getattr(self, "agent", None)
+            if agent is not None and hasattr(agent, "close"):
+                agent.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            stop = getattr(self.player, "stop", None)
+            if callable(stop):
+                stop()
+        except Exception:  # noqa: BLE001
+            pass
+
     def notify(self, text: str) -> None:
         """Speak/write an asynchronous notification (e.g. background OpenCode job finished)."""
         print(f"[notification] {text}", flush=True)
@@ -106,11 +127,200 @@ class VoiceAssistant:
             start_timeout_s=float(opts.get("start_timeout_s", 6)),
         )
 
-    # --- main loop ------------------------------------------------------
-    def run_once(self) -> bool:
-        """Wait for the wake word, process one command. Returns True if processed."""
+    def confirm(self, reason: str) -> bool:
+        """Ask the user to confirm a dangerous action by voice (or console if speech is off)."""
+        question = f"Опасное действие: {reason}. Подтверди: скажи да или нет."
+        print(f"[confirm] {reason}", flush=True)
         if not self._continue():
             return False
+        self._set_state("speaking")
+        if self.speak_replies:
+            self._speak(question)
+        else:
+            print(question, flush=True)
+        if not self._continue():
+            return False
+
+        opts = self.audio_options
+        endpointer = Endpointer(
+            sample_rate=self.sample_rate,
+            rms_threshold=float(opts.get("rms_threshold", 0.02)),
+            silence_ms=int(opts.get("confirm_silence_ms", 800)),
+            min_speech_ms=150,
+            max_duration_s=float(opts.get("confirm_max_duration_s", 6.0)),
+            pre_roll_ms=200,
+            start_timeout_s=float(opts.get("confirm_start_timeout_s", 6.0)),
+        )
+        self._set_state("listening")
+        self.mic.start()
+        try:
+            while not endpointer.finished:
+                if not self._continue():
+                    return False
+                chunk = self.mic.read_chunk()
+                endpointer.feed(pcm16_to_float32(chunk))
+        finally:
+            self.mic.stop()
+        clip = endpointer.clip()
+        if clip is None:
+            print("[confirm] no answer; action cancelled.", flush=True)
+            return False
+        try:
+            answer = self.stt.transcribe(clip, language=self.language).strip().lower()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[confirm] recognition error: {type(exc).__name__}: {exc}", flush=True)
+            return False
+        print(f"[confirm] answer: {answer!r}", flush=True)
+        words = set(re.findall(r"\w+", answer, flags=re.UNICODE))
+        yes = {"да", "yes", "подтверждаю", "разрешаю", "ага", "конечно", "давай", "ок", "okay", "ok", "выполняй", "подтвердить"}
+        no = {"нет", "no", "отмена", "отмени", "не", "нельзя", "стоп", "cancel"}
+        return bool(words & yes) and not bool(words & no)
+
+    # --- barge-in helpers ----------------------------------------------
+    def _stop_playback(self) -> None:
+        try:
+            stop = getattr(self.player, "stop", None)
+            if callable(stop):
+                stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _is_stop_command(text: str) -> bool:
+        words = re.sub(r"[^\w\s]", " ", (text or "").lower(), flags=re.UNICODE).split()
+        if not words:
+            return False
+        stop_words = {
+            "стоп",
+            "stop",
+            "остановись",
+            "останови",
+            "замолчи",
+            "замолкни",
+            "хватит",
+            "отмена",
+            "отменить",
+            "cancel",
+            "прекрати",
+        }
+        return words[0] in stop_words
+
+    def _strip_wake_prefix(self, text: str) -> str:
+        """Remove a leading wake word/alias from a transcript (e.g. 'алиса стоп' -> 'стоп')."""
+        aliases = []
+        for alias in getattr(self.wake, "aliases", None) or []:
+            norm = str(alias).strip().lower()
+            if len(norm) >= 3:
+                aliases.append(norm)
+        if not aliases:
+            return str(text or "").strip()
+        tokens = str(text or "").strip().split()
+        while tokens:
+            first = re.sub(r"[^\w]", "", tokens[0].lower())
+            if first and any(first.startswith(alias) or alias.startswith(first) for alias in aliases):
+                tokens.pop(0)
+                continue
+            break
+        return " ".join(tokens).strip()
+
+    def _transcribe(self, clip: Any) -> str:
+        return self.stt.transcribe(clip, language=self.language).strip()
+
+    def _emit_transcript(self, text: str) -> None:
+        if self.on_transcript is not None:
+            try:
+                self.on_transcript(text)
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"you> {text}", flush=True)
+
+    def _emit_answer(self, answer: str) -> None:
+        print(f"mydive> {answer}", flush=True)
+        if self.on_answer is not None:
+            try:
+                self.on_answer(answer)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _record_command_open_mic(self, endpointer: Endpointer) -> Any:
+        """Read chunks from a started microphone until the endpointer finishes."""
+        while not endpointer.finished:
+            if not self._continue():
+                return None
+            endpointer.feed(pcm16_to_float32(self.mic.read_chunk()))
+        if endpointer.state == "timeout":
+            print("[voice] no speech detected.", flush=True)
+            return None
+        clip = endpointer.clip()
+        if clip is None:
+            print("[voice] command too short or silent.", flush=True)
+        return clip
+
+    def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
+        """Play synthesized speech while listening for the wake word (barge-in).
+
+        Returns (outcome, transcript):
+          - ("finished", None): playback completed normally
+          - ("command", text): wake word interrupted playback and a follow-up command was recorded
+          - ("empty", None): wake word interrupted playback, but no command followed
+          - ("abort", None): the runtime is stopping/pausing
+        """
+        try:
+            wav = self.tts.synthesize(text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return ("finished", None)
+
+        done = threading.Event()
+
+        def play_worker() -> None:
+            try:
+                self.player.play_wav_bytes(wav)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[voice] playback error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            finally:
+                done.set()
+
+        self.mic.start()
+        self.wake.reset()
+        worker = threading.Thread(target=play_worker, daemon=True, name="mydive-tts-playback")
+        worker.start()
+        try:
+            while True:
+                if not self._continue():
+                    self._stop_playback()
+                    done.wait(0.5)
+                    return ("abort", None)
+                if done.is_set():
+                    return ("finished", None)
+                chunk = self.mic.read_chunk()
+                if self.wake.feed(chunk):
+                    # The wake word interrupts speech immediately; then record the new command.
+                    self._stop_playback()
+                    done.wait(0.5)
+                    print("[voice] playback interrupted by wake word.", flush=True)
+                    self._set_state("listening")
+                    endpointer = self._make_endpointer()
+                    clip = self._record_command_open_mic(endpointer)
+                    if clip is None:
+                        return ("empty", None)
+                    self._set_state("thinking")
+                    next_text = self._transcribe(clip)
+                    if not next_text:
+                        print("[voice] speech was not recognized.", flush=True)
+                        return ("empty", None)
+                    return ("command", next_text)
+                if done.is_set():
+                    return ("finished", None)
+        finally:
+            if not done.is_set():
+                self._stop_playback()
+                done.wait(0.5)
+            self.mic.stop()
+
+    # --- main loop ------------------------------------------------------
+    def _listen_command(self) -> str:
+        """Wait for the wake word and record/transcribe the following command."""
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
         endpointer = self._make_endpointer()
@@ -119,65 +329,77 @@ class VoiceAssistant:
             self.wake.reset()
             while True:
                 if not self._continue():
-                    return False
+                    return ""
                 chunk = self.mic.read_chunk()
                 if self.wake.feed(chunk):
+                    # Interrupt background notification speech if it was playing.
+                    self._stop_playback()
                     break
             self._set_state("listening")
             print("[voice] wake word detected; listening for command...", flush=True)
-            while not endpointer.finished:
-                if not self._continue():
-                    return False
-                chunk = self.mic.read_chunk()
-                endpointer.feed(pcm16_to_float32(chunk))
+            clip = self._record_command_open_mic(endpointer)
         finally:
             self.mic.stop()
-
-        if not self._continue():
-            return False
-        if endpointer.state == "timeout":
-            print("[voice] no speech detected.", flush=True)
-            self._set_state("waiting_wake")
-            return False
-        clip = endpointer.clip()
         if clip is None:
-            print("[voice] command too short or silent.", flush=True)
             self._set_state("waiting_wake")
-            return False
-
+            return ""
         self._set_state("thinking")
-        text = self.stt.transcribe(clip, language=self.language).strip()
+        text = self._transcribe(clip)
         if not text:
             print("[voice] speech was not recognized.", flush=True)
             self._set_state("waiting_wake")
-            return False
-        if self.on_transcript is not None:
-            try:
-                self.on_transcript(text)
-            except Exception:  # noqa: BLE001
-                pass
-        print(f"you> {text}", flush=True)
+            return ""
+        return text
 
+    def run_once(self) -> bool:
+        """Listen for a wake word / command, process it and speak the answer.
+
+        While the answer is being spoken the microphone keeps listening: saying the
+        wake word stops playback and either a new command is processed immediately or
+        a stop word (e.g. "Алиса, стоп") simply returns to waiting.
+        """
         if not self._continue():
-            self._set_state("waiting_wake")
             return False
-        try:
-            answer = self.agent.run(text)
-        except Exception as exc:  # noqa: BLE001 - keep the voice loop alive
-            print(f"[voice] agent error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            answer = ERROR_SPEECH
-        if answer:
-            print(f"mydive> {answer}", flush=True)
-            if self.on_answer is not None:
-                try:
-                    self.on_answer(answer)
-                except Exception:  # noqa: BLE001
-                    pass
-            if self.speak_replies and self._continue():
-                self._set_state("speaking")
-                self._speak(answer)
-        self._set_state("waiting_wake")
-        return True
+        text = self._listen_command()
+        if not text:
+            return False
+        processed = False
+        while True:
+            if not self._continue():
+                self._set_state("waiting_wake")
+                return processed
+            cleaned = self._strip_wake_prefix(text) or text.strip()
+            self._emit_transcript(cleaned)
+            if self._is_stop_command(cleaned):
+                print("[voice] stop command.", flush=True)
+                self._set_state("waiting_wake")
+                return True
+            processed = True
+            try:
+                answer = self.agent.run(cleaned)
+            except Exception as exc:  # noqa: BLE001 - keep the voice loop alive
+                print(f"[voice] agent error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                answer = ERROR_SPEECH
+            if answer:
+                self._emit_answer(answer)
+                if self.speak_replies and self._continue():
+                    self._set_state("speaking")
+                    outcome, next_text = self._speak_interruptible(answer)
+                    if outcome == "command" and next_text:
+                        cleaned_next = self._strip_wake_prefix(next_text)
+                        if not cleaned_next:
+                            self._set_state("waiting_wake")
+                            return processed
+                        text = cleaned_next
+                        continue
+                    if outcome == "empty":
+                        self._set_state("waiting_wake")
+                        return processed
+                    if outcome == "abort":
+                        self._set_state("waiting_wake")
+                        return processed
+            self._set_state("waiting_wake")
+            return processed
 
     def run_forever(self) -> None:
         while True:
@@ -198,8 +420,29 @@ def build_voice_assistant(
     on_answer: Callable[[str], None] | None = None,
     on_notification: Callable[[str], None] | None = None,
     should_continue: Callable[[], bool] | None = None,
+    on_context: Callable[[dict[str, Any]], None] | None = None,
+    on_compaction: Callable[[str], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
+
+    def settings_changed(_paths: list[str]) -> None:
+        assistant = holder.get("assistant")
+        if assistant is not None:
+            assistant.reload_requested = True
+
+    def context_changed(info: dict[str, Any]) -> None:
+        if on_context is not None:
+            try:
+                on_context(info)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def context_compacted(message: str) -> None:
+        if on_compaction is not None:
+            try:
+                on_compaction(message)
+            except Exception:  # noqa: BLE001
+                pass
 
     def state(state_name: str, detail: str = "") -> None:
         if on_state is not None:
@@ -222,13 +465,22 @@ def build_voice_assistant(
         if assistant is not None:
             assistant.notify(text)
 
+    def confirm(reason: str) -> bool:
+        assistant = holder.get("assistant")
+        if assistant is None:
+            return False
+        return assistant.confirm(reason)
+
     audio_options = cfg.section("audio")
     agent = build_agent(
         cfg,
-        confirm=None,
+        confirm=confirm,
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
         notify=notify or default_notify,
+        on_settings_changed=settings_changed,
+        on_context=context_changed,
+        on_compaction=context_compacted,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),
@@ -245,20 +497,42 @@ def build_voice_assistant(
         on_answer=on_answer,
         on_notification=on_notification,
         should_continue=should_continue,
+        on_context=on_context,
+        on_compaction=on_compaction,
     )
     holder["assistant"] = assistant
     return assistant
 
 
 def run_voice(cfg: Config) -> int:
-    assistant = build_voice_assistant(cfg)
     print(
         "MyDive voice assistant is running. Say the wake word and a command. Press Ctrl+C to stop.",
         flush=True,
     )
+    assistant = None
+    previous_agent = None
     try:
-        assistant.run_forever()
+        while True:
+            if assistant is not None:
+                assistant.close()
+            assistant = build_voice_assistant(cfg)
+            if previous_agent is not None and hasattr(assistant, "agent"):
+                try:
+                    assistant.agent.adopt_session(previous_agent)
+                except Exception:  # noqa: BLE001
+                    pass
+            previous_agent = None
+            while True:
+                assistant.run_once()
+                if getattr(assistant, "reload_requested", False):
+                    print("[voice] settings changed; reloading...", flush=True)
+                    previous_agent = getattr(assistant, "agent", None)
+                    try:
+                        if cfg.path:
+                            cfg = Config.load(cfg.path)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[voice] config reload failed: {exc}", flush=True)
+                    break
     except KeyboardInterrupt:
         print("\n[voice] stopped.", flush=True)
         return 0
-    return 0

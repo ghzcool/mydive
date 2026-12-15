@@ -49,6 +49,7 @@ class TTSClient(ABC):
 | `macvox` | Cloud/LAN HTTP API (default) | `[tts.macvox]` | `base_url` (default `http://10.100.1.77:8080`), `voice` (default `hazel`), `mode` (`clone`), `format` (`wav`), `api_key_env` (`MACVOX_API_KEY`, optional). Resolves voice name via `GET /api/voices`, falls back to the known hazel UUID; synthesizes via `POST /api/tts`. |
 | `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode` (`design`/`reference`, empty = script default), `device` (`cuda`/`cpu`), `description`, `reference`, `style`, `quiet` (default true), `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
 | `openai` | Cloud or local OpenAI-compatible `/audio/speech` | `[tts.openai]` | `base_url`, `model`, `voice`, `api_key_env` (`OPENAI_API_KEY`), optional `response_format` (`wav`). |
+| `piper` | Fast local neural TTS (ONNX, CPU) | `[tts.piper]` | `voice` (default `ru_RU-irina-medium`; `ru_RU-dmitri-medium` also bundled), `model_dir` (`models/piper`), `device` (`cpu` default / `cuda`), optional `length_scale` (0.5–2.0, default 1.0), `noise_scale`, `noise_w_scale`, `speaker_id`. Uses optional group `piper` (`piper-tts`). Models are downloaded by `python -m mydive download-models piper` and installed with the Windows installer. Cold load ~2–3 s once, then warm synthesis ~0.7 s for a short phrase on CPU (~2× real time) with ~60 MB per voice. |
 | `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; when empty, a voice matching the text language is chosen automatically (Russian voice for Cyrillic text). Uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
 
 Changing the active TTS is a one-line edit: `[tts] active = "macvox"` → `"voxcpm2"` (or any other registered name). No code changes are needed.
@@ -84,7 +85,37 @@ start_timeout_s = 6        # how long to wait for speech to start after the wake
 [voice]
 speak_replies = true       # speak final answers
 language = "ru"            # language hint for STT (empty = auto)
+
+[llm]
+max_steps = 12
+max_history_messages = 60
+context_window_tokens = 32000 # session budget for fill percentage and compaction
+compact_at_ratio = 0.7        # compact when estimated tokens reach this share
+compact_keep_turns = 2        # recent user turns kept verbatim after compaction
+
+[memory]
+path = ".mydive/memory.md"    # persistent memory list (untracked), injected into the prompt
+
+[desktop]
+pause_hotkey = "ctrl+alt+m"   # global pause/resume hotkey; empty disables it
+
+[tools.browser]
+headless = false
+channel = ""                  # "" auto (Chrome then Edge); or "chrome"/"msedge"
+profile_dir = ".mydive/browser-profile"
+timeout_ms = 30000
+slow_mo_ms = 0
+
+[tts.piper]
+voice = "ru_RU-irina-medium"
+model_dir = "models/piper"
+device = "cpu"
+length_scale = 1.0
+noise_scale = 0.667
+noise_w_scale = 0.8
 ```
+
+`audio.block_ms` default is 50 ms for responsive wake/barge-in detection. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command.
 
 ## Extending with new modules
 
@@ -96,9 +127,9 @@ language = "ru"            # language hint for STT (empty = auto)
 3. Add a matching `[<category>.<name>]` section with its options. Modules receive an options dict (`base_url`, `model`, keys, etc.) and resolve secrets from environment variables through `api_key_env`.
 4. Document the new module in the table above.
 
-## Desktop settings persistence
+## Desktop settings persistence and voice changes
 
-The desktop settings dialog saves provider choices and options into `config.toml` with `tomlkit` (comments preserved). API keys entered in the dialog are written only to the local git-ignored `.env` and applied to the running process; empty key fields never erase existing secrets. The wake phrase, aliases, `audio.start_timeout_s` (wait for speech after the wake word), `audio.silence_ms` (pause that ends the command) and related voice options are editable there. See `docs/DESKTOP.md`.
+Both the desktop settings dialog and the agent's `settings` tool save choices into `config.toml` with `tomlkit` (comments preserved). API keys entered in the dialog are written only to the local git-ignored `.env` and applied to the running process; empty key fields never erase existing secrets. The wake phrase, aliases, `audio.start_timeout_s` (wait for speech after the wake word), `audio.silence_ms` (pause that ends the command), TTS voice/provider, context limits and related options are editable in the dialog and via the `settings` tool. Tool-driven changes trigger an automatic runtime reload (providers + wake detector rebuilt, session history and memory preserved); the current reply is completed with the old components. See `docs/DESKTOP.md` and `docs/TOOLS.md`.
 
 ## Provider resolution order
 

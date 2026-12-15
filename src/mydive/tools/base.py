@@ -52,6 +52,9 @@ class Tool(ABC):
     def run(self, **kwargs: Any) -> ToolResult:
         """Execute the tool."""
 
+    def close(self) -> None:
+        """Release external resources held by the tool (no-op by default)."""
+
 
 class ToolRegistry:
     """Holds tools, produces LLM schemas and dispatches calls."""
@@ -75,6 +78,13 @@ class ToolRegistry:
 
     def schemas(self) -> list[dict[str, Any]]:
         return [tool.schema() for tool in self.all()]
+
+    def close(self) -> None:
+        for tool in self.all():
+            try:
+                tool.close()
+            except Exception:  # noqa: BLE001 - cleanup must not raise
+                logger.exception("failed to close tool %s", tool.name)
 
     def execute(self, name: str, args: dict[str, Any]) -> ToolResult:
         tool = self._tools.get(name)

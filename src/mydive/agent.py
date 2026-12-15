@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Callable
 
+from .context import estimate_context_tokens, render_message_for_summary
 from .llm.base import LLMClient, LLMResponse, ToolCall
 from .tools.base import ToolRegistry, ToolResult
 
@@ -20,7 +21,13 @@ You decide which tools to call to accomplish the task and then give a short fina
 
 Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
-- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work. Use mouse/keyboard only when the task needs the GUI.
+- The microphone stays open for barge-in while the answer is spoken: never say the wake word ("Алиса" or the configured wake phrase/aliases) in a final answer, or playback would interrupt itself.
+- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks in Chrome/Edge.
+- For YouTube requests: for "open the latest/last video from <channel>" use `browser` with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` then `youtube_play` with the matching index. For "like and close", call `like` then `close`. The `like` action requires the user to be signed in inside the persistent browser profile; report clearly if confirmation fails.
+- Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
+- Persistent memory: when the user asks you to remember something (their name, preferences, persona or speaking style, how to address them, grammar/gender preferences), call the `memory` tool with action="save" right away. Use action="list"/"delete"/"clear" to manage entries when asked.
+- Follow the "Saved memory" section in this prompt exactly in every reply. If the user asks to speak as a female character or use feminine grammatical forms, consistently use the matching gender/endings (in Russian, e.g. «я запомнила», «я рада», «готова»), even if earlier messages used other forms.
+- You can inspect and change MyDive program settings with the `settings` tool (TTS provider/voice, pause timings after the wake word and at the end of a command, wake phrase, models, context limits, etc.). Use it immediately for voice requests like changing the voice, pause or wake word, then confirm briefly what changed.
 - Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
 - Screenshot tool results report a scale factor. Mouse coordinates are original screen pixels: convert image coordinates using that factor and origin.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
@@ -53,20 +60,177 @@ class Agent:
         confirm: Callable[[str], bool] | None = None,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_tool_result: Callable[[ToolCall, ToolResult], None] | None = None,
+        memory_store: Any = None,
+        context_window_tokens: int = 32000,
+        compact_at_ratio: float = 0.7,
+        compact_keep_turns: int = 2,
+        on_context: Callable[[dict[str, Any]], None] | None = None,
+        on_compaction: Callable[[str], None] | None = None,
     ):
         self.llm = llm
         self.registry = registry
         self.max_steps = int(max_steps)
         self.max_history_messages = int(max_history_messages)
-        self.system_prompt = system_prompt or default_system_prompt()
+        self.base_system_prompt = system_prompt or default_system_prompt()
+        self.system_prompt = self.base_system_prompt
         self.session_id = session_id or uuid.uuid4().hex
         self.confirm = confirm
         self.on_tool_call = on_tool_call
         self.on_tool_result = on_tool_result
-        self.messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        self.memory_store = memory_store
+        self.context_window_tokens = max(1000, int(context_window_tokens))
+        self.compact_at_ratio = float(compact_at_ratio)
+        self.compact_keep_turns = max(0, int(compact_keep_turns))
+        self.on_context = on_context
+        self.on_compaction = on_compaction
+        self._compacted_summary = ""
+        self.last_context_tokens = 0
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_content()}]
+        self._update_context_usage()
+
+    # --- memory / context ----------------------------------------------
+    def _system_content(self) -> str:
+        parts = [self.base_system_prompt.rstrip()]
+        if self.memory_store is not None:
+            try:
+                memory_block = self.memory_store.as_prompt()
+            except Exception:  # noqa: BLE001 - memory must never break the agent
+                memory_block = ""
+            if memory_block:
+                parts.append(memory_block)
+        if self._compacted_summary:
+            parts.append("## Earlier conversation summary (compacted)\n" + self._compacted_summary)
+        return "\n\n".join(parts)
+
+    def _refresh_system_prompt(self) -> None:
+        content = self._system_content()
+        self.system_prompt = content
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0]["content"] = content
+        else:
+            self.messages.insert(0, {"role": "system", "content": content})
+
+    def _update_context_usage(self) -> int:
+        try:
+            tools = self.registry.schemas()
+        except Exception:  # noqa: BLE001
+            tools = []
+        tokens = estimate_context_tokens(self.messages, tools)
+        self.last_context_tokens = tokens
+        limit = max(1, self.context_window_tokens)
+        ratio = tokens / float(limit)
+        info = {
+            "used_tokens": tokens,
+            "limit_tokens": limit,
+            "ratio": ratio,
+            "percent": round(min(ratio, 1.0) * 100.0, 1),
+            "messages": len(self.messages),
+        }
+        if self.on_context is not None:
+            try:
+                self.on_context(info)
+            except Exception:  # noqa: BLE001 - UI callbacks must not break the agent
+                pass
+        return tokens
+
+    def context_usage(self) -> dict[str, Any]:
+        self._update_context_usage()
+        limit = max(1, self.context_window_tokens)
+        return {
+            "used_tokens": self.last_context_tokens,
+            "limit_tokens": limit,
+            "ratio": self.last_context_tokens / float(limit),
+            "messages": len(self.messages),
+        }
+
+    def _compact(self) -> None:
+        """Summarize older turns with the LLM, keep recent turns, and re-inject memory."""
+        starts = [
+            i
+            for i in range(1, len(self.messages))
+            if self.messages[i].get("role") == "user"
+            and isinstance(self.messages[i].get("content"), str)
+        ]
+        keep_turns = max(0, self.compact_keep_turns)
+        if not starts:
+            split = len(self.messages)
+        elif keep_turns == 0:
+            split = len(self.messages)
+        elif len(starts) > keep_turns:
+            split = starts[-keep_turns]
+        else:
+            split = starts[0]
+        older = self.messages[1:split]
+        recent = self.messages[split:]
+        if not older:
+            # Not enough older context to summarize; trim middle tool noise as a fallback.
+            if len(self.messages) <= 4:
+                return
+            older = self.messages[1:-2]
+            recent = self.messages[-2:]
+        prev_tokens = self.last_context_tokens
+        parts: list[str] = []
+        if self._compacted_summary:
+            parts.append("Previous summary:\n" + self._compacted_summary)
+        parts.extend(render_message_for_summary(m) for m in older)
+        transcript = "\n".join(parts)
+        max_chars = max(2000, int(self.context_window_tokens * 0.45 * 2.5))
+        if len(transcript) > max_chars:
+            head = int(max_chars * 0.6)
+            tail = int(max_chars * 0.35)
+            transcript = transcript[:head] + "\n...[truncated]...\n" + transcript[-tail:]
+
+        summary = ""
+        try:
+            prompt = (
+                "You compress conversation history for a voice assistant's long-term working context. "
+                "Preserve user identity (name), preferences, persona/role-play instructions and "
+                "grammar/gender requirements, decisions, current tasks and their state, important facts, "
+                "settings changed, and open questions. Be concise but complete. Output plain text bullet points."
+            )
+            response = self.llm.complete(
+                [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": "Summarize the earlier conversation:\n\n" + transcript},
+                ]
+            )
+            summary = (response.content or "").strip()
+        except Exception as exc:  # noqa: BLE001 - compaction must never crash a session
+            logger.warning("context compaction summarization failed: %s", exc)
+        if not summary:
+            summary = "(Automatic summary unavailable; earlier messages were dropped.)\n" + transcript[:2000]
+        self._compacted_summary = summary
+        self.messages = [self.messages[0]] + recent
+        self._refresh_system_prompt()
+        self._update_context_usage()
+        message = (
+            f"Context compacted: {prev_tokens} -> {self.last_context_tokens} tokens; "
+            f"{len(older)} earlier messages summarized."
+        )
+        logger.info(message)
+        print(f"[context] {message}", flush=True)
+        if self.on_compaction is not None:
+            try:
+                self.on_compaction(message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def adopt_session(self, other: "Agent") -> None:
+        """Copy conversation state from another agent (e.g. after a settings reload)."""
+        self.messages = [self.messages[0]] + list(other.messages[1:])
+        self._compacted_summary = other._compacted_summary
+        self.last_context_tokens = other.last_context_tokens
+        self._refresh_system_prompt()
+        self._update_context_usage()
 
     def reset(self) -> None:
-        self.messages = [{"role": "system", "content": self.system_prompt}]
+        self._compacted_summary = ""
+        self.messages = [{"role": "system", "content": self._system_content()}]
+        self._update_context_usage()
+
+    def close(self) -> None:
+        """Release resources held by registered tools."""
+        self.registry.close()
 
     def run(self, user_text: str) -> str:
         """Process one user command and return the final assistant text."""
@@ -74,6 +238,12 @@ class Agent:
         self._trim_history()
 
         for _step in range(self.max_steps):
+            self._refresh_system_prompt()
+            tokens = self._update_context_usage()
+            if tokens >= int(self.context_window_tokens * self.compact_at_ratio):
+                self._compact()
+                self._refresh_system_prompt()
+                self._update_context_usage()
             response = self.llm.complete(
                 self.messages,
                 tools=self.registry.schemas(),
@@ -83,6 +253,7 @@ class Agent:
                 text = (response.content or "").strip()
                 self.messages.append({"role": "assistant", "content": text})
                 self._trim_history()
+                self._update_context_usage()
                 return text
 
             self.messages.append(self._assistant_message(response))
@@ -102,9 +273,11 @@ class Agent:
                 if result.images:
                     self.messages.append(self._image_message(call, result))
             self._trim_history()
+            self._update_context_usage()
 
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})
+        self._update_context_usage()
         return fallback
 
     @staticmethod

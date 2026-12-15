@@ -176,6 +176,40 @@ def test_service_start_error_reports_state_and_error(tmp_path: Path):
     assert not service.is_running
 
 
+def test_service_reloads_when_settings_change_requested(tmp_path: Path):
+    created: list[Path] = []
+
+    class ReloadingAssistant(FakeAssistant):
+        def __init__(self, cfg, kwargs):
+            super().__init__(kwargs["should_continue"], kwargs["on_state"], [])
+            self.reload_requested = False
+            self.cfg = cfg
+            self.closed = False
+
+        def run_once(self):
+            self.reload_requested = True
+            return True
+
+        def close(self):
+            self.closed = True
+
+    instances: list[ReloadingAssistant] = []
+
+    def factory(cfg, **kwargs):
+        created.append(cfg.root)
+        inst = ReloadingAssistant(cfg, kwargs)
+        instances.append(inst)
+        return inst
+
+    service = AssistantService(Config({}, tmp_path), assistant_factory=factory)
+    service.start()
+    try:
+        assert _wait_until(lambda: len(created) >= 2)
+        assert instances[0].closed is True
+    finally:
+        service.stop()
+
+
 def test_service_restart_uses_new_config(tmp_path: Path):
     created: list[Path] = []
 

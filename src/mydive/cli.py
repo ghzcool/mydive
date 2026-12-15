@@ -153,9 +153,18 @@ def _cmd_voice(cfg: Config, _args: argparse.Namespace) -> int:
 
 
 def _cmd_download_models(cfg: Config, args: argparse.Namespace) -> int:
-    from .models import download_wake_model
+    from .models import download_piper_voices, download_wake_model
 
-    return download_wake_model(cfg, target=args.what)
+    what = args.what
+    if what in {"all", "wake"}:
+        code = download_wake_model(cfg, target="wake")
+        if code:
+            return code
+        if what == "wake":
+            return 0
+    if what in {"all", "piper"}:
+        return download_piper_voices(cfg)
+    return 0
 
 
 def _cmd_desktop(cfg: Config, args: argparse.Namespace) -> int:
@@ -174,6 +183,12 @@ def _cmd_desktop(cfg: Config, args: argparse.Namespace) -> int:
     else:
         config_path = str(cfg.path) if cfg.path else str(cfg.root / "config.toml")
     return run_desktop(cfg, config_path=config_path, show_settings=bool(getattr(args, "settings", False)))
+
+
+def _cmd_selfcheck(_cfg: Config, _args: argparse.Namespace) -> int:
+    from .selfcheck import run_selfcheck
+
+    return run_selfcheck()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -208,21 +223,39 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("voice", help="Run the full voice assistant loop")
     p.set_defaults(func=_cmd_voice)
 
-    p = sub.add_parser("download-models", help="Download local models (wake word)")
-    p.add_argument("what", nargs="?", default="all", choices=["all", "wake"])
+    p = sub.add_parser("download-models", help="Download local models (wake word, fast Piper TTS voice)")
+    p.add_argument("what", nargs="?", default="all", choices=["all", "wake", "piper"])
     p.set_defaults(func=_cmd_download_models)
 
     p = sub.add_parser("desktop", help="Run the Windows desktop app (tray icon, indicator, settings)")
     p.add_argument("--settings", action="store_true", help="Open the settings dialog on startup")
     p.set_defaults(func=_cmd_desktop)
+
+    p = sub.add_parser("selfcheck", help="Check bundled modules/resources (used by the frozen build)")
+    p.set_defaults(func=_cmd_selfcheck)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     _fix_console_encoding()
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        try:
+            from .frozen import ensure_frozen_stdio
+
+            ensure_frozen_stdio()
+        except Exception:  # noqa: BLE001
+            pass
     parser = build_parser()
     args = parser.parse_args(argv)
     setup_logging(args.log_level)
+    if frozen and not args.config:
+        try:
+            from .frozen import prepare_user_data
+
+            args.config = str(prepare_user_data() / "config.toml")
+        except Exception:  # noqa: BLE001
+            pass
     try:
         cfg = Config.load(args.config)
     except Exception as exc:  # noqa: BLE001

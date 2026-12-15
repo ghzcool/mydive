@@ -1,41 +1,41 @@
 # MyDive — Windows Desktop App
 
-The desktop app wraps the voice assistant into a tray application with an on-screen state indicator and a settings dialog. It is implemented with PySide6 (Qt6) in `src/mydive/desktop/`.
+The desktop app wraps the voice assistant into a tray application with an on-screen state/context indicator and a settings dialog. Implemented with PySide6 (Qt6) in `src/mydive/desktop/`.
 
 ## Launch
 
 ```powershell
-uv sync --extra stt --extra wake --extra desktop --extra dev
+uv sync --extra stt --extra wake --extra desktop --extra browser --extra piper --extra dev
 uv run python -m mydive desktop              # tray + indicator + voice service
 uv run python -m mydive desktop --settings   # also open settings on startup
-# Console-less launch:
+# Console-less dev launch:
 .venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw
 ```
 
-Only one instance is allowed (Windows named mutex `Local\MyDiveDesktopSingleton`). If stdio is not attached (`pythonw`), logs go to `logs/desktop.log`.
+Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instance is allowed (Windows mutex `Local\MyDiveDesktopSingleton`). If stdio is absent (`pythonw`), logs go to `logs/desktop.log` (or `%LOCALAPPDATA%\MyDive\logs\desktop.log` in the frozen build).
 
 ## Tray icon and menu
 
 - Round colored icon with a white "M"; the color follows the current state.
-- Tooltip shows the current state (and briefly the last transcript/answer).
-- Context menu: state header, «Настройки…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
-- Left click / double click opens the settings dialog.
+- Tooltip: state label + session context fill percentage; briefly the last transcript/answer while processing.
+- Context menu: state header, «Контекст сессии: N% (used / limit токенов)», «Настройки…», «Показать индикатор» (checkable), «Пауза/Продолжить», «Выход».
+- Left click / double click opens settings. Tray notifications announce background OpenCode job results, context compaction, saved settings and errors.
 
 ## On-screen indicator
 
-`IndicatorWindow` is a frameless, translucent, always-on-top 300×46 pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Its position and visibility are remembered with `QSettings("MyDive", "MyDive")` (Windows registry).
+`IndicatorWindow` is a frameless, translucent, always-on-top 300×46 pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Position and visibility are stored with `QSettings("MyDive", "MyDive")`. The bottom of the pill has a thin context-fill bar (green < 50 %, orange < 75 %, red ≥ 75 %) that always reflects the current session context usage.
 
-States (`desktop/state.py`) come from the voice runtime and agent tool events:
+States (`desktop/state.py`):
 
 | State | Russian label | Color | Meaning |
 |---|---|---|---|
-| `waiting_wake` | Жду «Алиса» | blue `#4a90d9` | Microphone listening for the wake phrase |
-| `listening` | Слушаю… | green `#2ecc71` | Wake phrase heard, recording the command until the pause |
-| `thinking` | Думаю… | orange `#f39c12` | Speech recognition / LLM request / waiting after a tool result |
-| `acting` | Выполняю: <tool> | purple `#9b59b6` | A tool is executing (tool names are mapped to Russian labels) |
-| `speaking` | Говорю… | teal `#1abc9c` | Synthesizing/speaking the answer |
-| `paused` | Пауза | grey `#7f8c8d` | Voice service paused from tray/menu/hotkey |
-| `error` | Ошибка: <detail> | red `#e74c3c` | Startup or runtime error |
+| `waiting_wake` | Жду «Алиса» | blue `#4a90d9` | Listening for the wake phrase |
+| `listening` | Слушаю… | green `#2ecc71` | Recording the command, or a barge-in/confirmation answer |
+| `thinking` | Думаю… | orange `#f39c12` | Speech recognition / LLM request / after a tool result |
+| `acting` | Выполняю: <tool> | purple `#9b59b6` | Tool executing (Russian labels for known tools) |
+| `speaking` | Говорю… | teal `#1abc9c` | Synthesizing/speaking the answer (microphone is open for barge-in) |
+| `paused` | Пауза | grey `#7f8c8d` | Voice service paused |
+| `error` | Ошибка: <detail> | red `#e74c3c` | Startup/runtime error |
 
 Pulsing halo animation is enabled for `listening`, `thinking`, `acting`, `speaking`.
 
@@ -44,25 +44,39 @@ Pulsing halo animation is enabled for `listening`, `thinking`, `acting`, `speaki
 `AssistantService` (`desktop/service.py`) runs `build_voice_assistant(...).run_once()` in a daemon worker thread:
 
 - `start()`, `pause()`, `resume()`, `toggle_pause()`, `stop()`, `restart(cfg)`.
-- Pause and stop are cooperative: the voice runtime checks `should_continue` between 100 ms microphone blocks and clamps the mic before aborting.
-- In `paused` state the worker sleeps in 100 ms steps and emits no other states.
-- Startup errors (missing model, bad provider config) are emitted as `error` state and passed to `on_error` for a tray warning.
-- Restart builds fresh providers and the wake detector from the updated config, so changing the provider or wake phrase applies immediately.
+- Pause/stop are cooperative: checked between microphone blocks (~50 ms configured block, at most one block of latency). In `paused` state no other states are emitted.
+- On startup errors (missing model, bad provider config) emit `error` state and pass the message to `on_error` for a tray warning.
+- When the agent's `settings` tool changes config, `assistant.reload_requested` makes the worker rebuild the assistant from the reloaded `config.toml` inside the same thread, adopting the previous session history and memory; settings changes therefore apply without losing the conversation.
+- Forwards `on_context` (tokens used/limit/ratio) and `on_compaction` (summary message) callbacks to the UI.
+
+## Barge-in during speech
+
+While the answer is spoken, TTS playback runs in a worker thread and the microphone remains open feeding Vosk:
+
+- The user says the wake phrase → playback stops immediately via `player.stop()` (sounddevice stop).
+- The user then says either a stop word («стоп», «остановись», «замолчи», «хватит», «отмена», …) → handled locally, no LLM call, back to «Жду «Алиса»», or a new command → recorded and processed immediately in the same session without waiting for the previous answer to finish.
+- Saying only the wake phrase and then silence stops playback and returns to waiting.
+- Background notifications played from other threads are also stopped when the wake phrase is detected in the listening loop.
+- The system prompt instructs the model never to say the wake word in answers to avoid self-interruption.
 
 ## Settings dialog
 
-`SettingsDialog` (`desktop/settings_dialog.py`) has tabs:
+`SettingsDialog` (`desktop/settings_dialog.py`) tabs:
 
-1. **LLM** — active provider combo (`opencode`, `openrouter`, `local`), model, Base URL, API key per provider.
-2. **Распознавание речи** — `local_whisper` (model, device, compute type, language) or `openai` (Base URL, model, language, API key).
-3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice).
-4. **Пробуждение и голос** — wake phrase («Кодовое слово»), extra aliases, Vosk model path with availability status, speak-replies checkbox, command language, wait-for-speech after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration (`audio.max_command_s`), microphone RMS threshold (`audio.rms_threshold`).
-5. **О программе** — version and quick hints.
+1. **LLM** — provider (`opencode`, `openrouter`, `local`), model, Base URL, API key (password field) per provider; session context window in tokens; compaction threshold %.
+2. **Распознавание речи** — `local_whisper` (model, device, compute type, language) or `openai` (Base URL, model, language, key).
+3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `piper` (voice, model dir, CPU/CUDA, speed), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice). Piper is the fast local CPU option (~2× real time, ~60 MB voice, noticeably better than SAPI and far lighter than VoxCPM2).
+4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
+5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated).
+6. **О программе** — version and hints.
 
-Saving merges changes into `config.toml` with `tomlkit` (comments and unrelated sections are preserved). Filled API-key fields are written only to the local untracked `.env` (`desktop/settings_store.py`) and applied to `os.environ` for the current process; empty key fields never erase existing secrets. On save the controller reloads the config, restarts the voice service and shows a tray notification. The settings dialog itself is modal; while it is open the indicator stays on top.
+Saving merges into `config.toml` via tomlkit (comments/unrelated sections preserved); non-empty key fields are written only to local `.env` and applied to `os.environ`; empty key fields never erase secrets. The controller reloads config, restarts hotkey monitoring and the voice service, and shows a tray notification.
 
-## Error handling and shutdown
+## Autostart and hotkey
 
-- Tray/indicator callbacks are marshalled from the worker thread through Qt signals (`_Bridge`).
-- On quit: service stopped (mic closed), QSettings synced, tray hidden, indicator closed, Qt event loop exits.
-- The desktop package is optional (`uv sync --extra desktop`); CLI commands that do not use Qt work without it.
+- `desktop/autostart.py`: enable/disable launch at Windows sign-in for the current user (HKCU `Software\Microsoft\Windows\CurrentVersion\Run`, value `MyDive`). Command: frozen exe path, or venv `pythonw.exe -m mydive desktop --config <absolute config.toml>`.
+- `desktop/hotkey.py`: parses combos like `ctrl+alt+m`, `ctrl+shift+space`, `win+f5`; `GlobalHotkeyMonitor` polls `GetAsyncKeyState` every 60 ms and emits on the press edge; controller toggles pause/resume and shows a tray message.
+
+## Shutdown and data
+
+On quit: hotkey timer stopped, service stopped (mic closed, tools closed), QSettings synced, tray hidden, indicator closed, event loop exits. Local runtime state lives in `.mydive/` (memory, OpenCode session map, browser profile) and `logs/`; in the frozen build everything user-writable lives under `%LOCALAPPDATA%\MyDive`.

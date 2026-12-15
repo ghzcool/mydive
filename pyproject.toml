@@ -19,12 +19,16 @@ dependencies = [
   "pygetwindow>=0.0.9",
   "pycaw>=20240210; sys_platform == 'win32'",
   "sounddevice>=0.4.6",
+  "tomlkit>=0.12",
 ]
 
 [project.optional-dependencies]
 stt = ["faster-whisper>=1.0"]
 wake = ["vosk>=0.3.45"]
-desktop = ["PySide6-Essentials>=6.6", "tomlkit>=0.12"]
+desktop = ["PySide6-Essentials>=6.6"]
+browser = ["playwright>=1.45"]
+piper = ["piper-tts>=1.2"]
+build = ["pyinstaller>=6.0"]
 dev = ["pytest>=8.0"]
 
 [tool.hatch.build.targets.wheel]

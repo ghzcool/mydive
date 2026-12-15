@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..config import Config
+from .autostart import autostart_command, is_autostart_enabled, set_autostart
+from .hotkey import parse_hotkey
 from .settings_store import save_settings
 
 DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
@@ -76,6 +78,12 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "api_key_env": "OPENAI_API_KEY",
     },
     ("tts", "sapi"): {"voice": ""},
+    ("tts", "piper"): {
+        "voice": "ru_RU-irina-medium",
+        "model_dir": "models/piper",
+        "device": "cpu",
+        "length_scale": 1.0,
+    },
 }
 
 LLM_CHOICES = [
@@ -89,6 +97,7 @@ STT_CHOICES = [
 ]
 TTS_CHOICES = [
     ("macvox", "MacVox (HTTP API)"),
+    ("piper", "Piper (локальный, быстрый, CPU)"),
     ("voxcpm2", "VoxCPM2 (локальный скрипт)"),
     ("openai", "OpenAI-совместимый API (облако / сервер)"),
     ("sapi", "Windows SAPI (офлайн)"),
@@ -123,6 +132,7 @@ class SettingsDialog(QDialog):
         self._build_stt_tab()
         self._build_tts_tab()
         self._build_voice_tab()
+        self._build_system_tab()
         self._build_about_tab()
 
         buttons = QDialogButtonBox(
@@ -262,6 +272,29 @@ class SettingsDialog(QDialog):
         )
         self._llm_combo = self._llm_pages["__combo__"]  # type: ignore[assignment]
         self._llm_stack = self._llm_pages["__stack__"]  # type: ignore[assignment]
+        context_form = QFormLayout()
+        context_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._context_window = QSpinBox(tab)
+        self._context_window.setRange(2000, 2000000)
+        self._context_window.setSingleStep(1000)
+        self._context_window.setSuffix(" токенов")
+        self._context_window.setValue(int(self.cfg.get("llm.context_window_tokens", 32000)))
+        self._compact_ratio = QSpinBox(tab)
+        self._compact_ratio.setRange(30, 95)
+        self._compact_ratio.setSingleStep(5)
+        self._compact_ratio.setSuffix(" %")
+        self._compact_ratio.setValue(int(round(float(self.cfg.get("llm.compact_at_ratio", 0.7)) * 100)))
+        context_form.addRow("Окно контекста сессии:", self._context_window)
+        context_form.addRow("Сжимать сессию при заполнении:", self._compact_ratio)
+        tab.layout().addLayout(context_form)
+        context_note = QLabel(
+            "Заполнение сессии показывается полосой в индикаторе и в меню трея. "
+            "При достижении порога старые сообщения автоматически суммируются, а сохранённая память подставляется заново.",
+            tab,
+        )
+        context_note.setWordWrap(True)
+        context_note.setStyleSheet("color: #666;")
+        tab.layout().addWidget(context_note)
         self.tabs.addTab(tab, "LLM")
 
     def _build_stt_tab(self) -> None:
@@ -365,6 +398,37 @@ class SettingsDialog(QDialog):
                 form.addRow("Голос:", voice)
                 form.addRow("API-ключ:", api_key)
                 return {"base_url": base_url, "model": model, "voice": voice, "api_key": api_key}
+            if value == "piper":
+                voice = self._line(self._val("tts", value, "voice"))
+                voice.setPlaceholderText("ru_RU-irina-medium / ru_RU-dmitri-medium")
+                model_dir = self._line(self._val("tts", value, "model_dir"))
+                device = self._combo(
+                    [("cpu", "CPU (быстро, минимум ресурсов)"), ("cuda", "CUDA (если доступна)")],
+                    self._val("tts", value, "device"),
+                )
+                length_scale = QDoubleSpinBox(page)
+                length_scale.setRange(0.5, 2.0)
+                length_scale.setDecimals(2)
+                length_scale.setSingleStep(0.05)
+                length_scale.setValue(float(self._val("tts", value, "length_scale")))
+                form.addRow("Голос:", voice)
+                form.addRow("Папка моделей:", model_dir)
+                form.addRow("Устройство:", device)
+                form.addRow("Скорость речи (length_scale):", length_scale)
+                note = QLabel(
+                    "Piper — быстрый локальный нейросетевой синтез (ONNX) на CPU: заметно лучше SAPI и намного легче VoxCPM2. "
+                    "Модели скачиваются: python -m mydive download-models piper.",
+                    page,
+                )
+                note.setWordWrap(True)
+                note.setStyleSheet("color: #666;")
+                form.addRow("", note)
+                return {
+                    "voice": voice,
+                    "model_dir": model_dir,
+                    "device": device,
+                    "length_scale": length_scale,
+                }
             # sapi
             voice = self._line(self._val("tts", value, "voice"))
             form.addRow("Голос (пусто = авто):", voice)
@@ -472,6 +536,49 @@ class SettingsDialog(QDialog):
         layout.addStretch(1)
         self.tabs.addTab(tab, "Пробуждение и голос")
 
+    def _build_system_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(16, 16, 16, 16)
+        self._autostart = QCheckBox("Запускать MyDive при входе в Windows", tab)
+        try:
+            self._autostart.setChecked(is_autostart_enabled())
+        except Exception:  # noqa: BLE001
+            self._autostart.setChecked(False)
+        layout.addWidget(self._autostart)
+
+        note = QLabel(
+            "При включении параметр добавляется в автозагрузку текущего пользователя "
+            "(реестр Windows: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run). "
+            "Настройка применяется сразу при сохранении.",
+            tab,
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #666;")
+        layout.addWidget(note)
+
+        cmd_label = QLabel(f"Команда запуска:\n{autostart_command(self.config_path)}", tab)
+        cmd_label.setWordWrap(True)
+        cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        cmd_label.setStyleSheet("color: #666;")
+        layout.addWidget(cmd_label)
+
+        hotkey_form = QFormLayout()
+        self._pause_hotkey = self._line(self.cfg.get("desktop.pause_hotkey", "ctrl+alt+m"))
+        self._pause_hotkey.setPlaceholderText("ctrl+alt+m (пусто = выключено)")
+        hotkey_form.addRow("Глобальная горячая клавиша паузы:", self._pause_hotkey)
+        layout.addLayout(hotkey_form)
+        hotkey_note = QLabel(
+            "Например: ctrl+alt+m, ctrl+shift+space. Клавиша работает из любого приложения. "
+            "Пустое значение отключает горячую клавишу.",
+            tab,
+        )
+        hotkey_note.setWordWrap(True)
+        hotkey_note.setStyleSheet("color: #666;")
+        layout.addWidget(hotkey_note)
+        layout.addStretch(1)
+        self.tabs.addTab(tab, "Система")
+
     def _build_about_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -501,7 +608,11 @@ class SettingsDialog(QDialog):
         env_updates: dict[str, str] = {}
 
         llm_active = str(self._llm_combo.currentData())
-        llm_sections: dict[str, Any] = {"active": llm_active}
+        llm_sections: dict[str, Any] = {
+            "active": llm_active,
+            "context_window_tokens": int(self._context_window.value()),
+            "compact_at_ratio": round(float(self._compact_ratio.value()) / 100.0, 3),
+        }
         for name in ("opencode", "openrouter", "local"):
             page = self._llm_pages[name]
             llm_sections[name] = {
@@ -551,6 +662,13 @@ class SettingsDialog(QDialog):
         }
         sapi = self._tts_pages["sapi"]
         tts_sections["sapi"] = {"voice": sapi["voice"].text().strip()}
+        piper = self._tts_pages["piper"]
+        tts_sections["piper"] = {
+            "voice": piper["voice"].text().strip(),
+            "model_dir": piper["model_dir"].text().strip(),
+            "device": str(piper["device"].currentData()),
+            "length_scale": round(float(piper["length_scale"].value()), 3),
+        }
         updates["tts"] = tts_sections
 
         aliases = [a.strip() for a in self._wake_aliases.text().split(",") if a.strip()]
@@ -571,6 +689,8 @@ class SettingsDialog(QDialog):
             "max_command_s": int(self._max_command_s.value()),
             "rms_threshold": float(self._rms_threshold.value()),
         }
+        hotkey_spec = self._pause_hotkey.text().strip().lower()
+        updates["desktop"] = {"pause_hotkey": hotkey_spec}
 
         for category, provider, env_name, edit in self._key_fields:
             text = edit.text().strip()
@@ -602,8 +722,16 @@ class SettingsDialog(QDialog):
             return "Укажите путь к скрипту VoxCPM2."
         if active == "openai" and (not tts[active].get("model") or not tts[active].get("base_url")):
             return "Укажите модель и Base URL для выбранного провайдера синтеза речи."
+        if active == "piper" and (not tts[active].get("voice") or not tts[active].get("model_dir")):
+            return "Укажите голос Piper и папку моделей."
         if not updates["wake"]["vosk"].get("phrase"):
             return "Укажите кодовое слово для пробуждения."
+        hotkey_spec = str(updates.get("desktop", {}).get("pause_hotkey", "") or "").strip()
+        if hotkey_spec:
+            try:
+                parse_hotkey(hotkey_spec)
+            except ValueError as exc:
+                return f"Некорректная горячая клавиша: {exc}"
         phrase_norm = str(updates["wake"]["vosk"].get("phrase", "")).strip().lower()
         aliases = [str(a).strip().lower() for a in updates["wake"]["vosk"].get("aliases", []) if str(a).strip()]
         if aliases and phrase_norm not in aliases:
@@ -627,4 +755,12 @@ class SettingsDialog(QDialog):
         for key, value in env_updates.items():
             if str(value).strip():
                 os.environ[key] = str(value)
+        try:
+            set_autostart(bool(self._autostart.isChecked()), self.config_path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                "Настройки MyDive",
+                f"Настройки сохранены, но не удалось изменить автозапуск:\n{exc}",
+            )
         super().accept()

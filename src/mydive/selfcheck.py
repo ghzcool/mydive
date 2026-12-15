@@ -1,0 +1,101 @@
+"""Self-check for the frozen Windows build: verifies bundled modules and resources."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sys
+import traceback
+from pathlib import Path
+
+
+def run_selfcheck() -> int:
+    from .config import Config
+    from .frozen import is_frozen, prepare_user_data, user_data_dir
+
+    results: dict[str, object] = {"frozen": is_frozen(), "python": sys.version, "checks": {}}
+    checks: dict[str, object] = results["checks"]  # type: ignore[assignment]
+    ok = True
+
+    modules = [
+        "PySide6.QtCore",
+        "PySide6.QtGui",
+        "PySide6.QtWidgets",
+        "tomlkit",
+        "sounddevice",
+        "numpy",
+        "mss",
+        "PIL",
+        "pyautogui",
+        "pyperclip",
+        "pygetwindow",
+        "pycaw",
+        "comtypes",
+        "openai",
+        "httpx",
+        "vosk",
+        "faster_whisper",
+        "ctranslate2",
+        "playwright",
+        "piper_tts",
+        "mydive.desktop.app",
+        "mydive.desktop.indicator",
+        "mydive.desktop.settings_dialog",
+        "mydive.desktop.service",
+        "mydive.desktop.hotkey",
+        "mydive.desktop.autostart",
+        "mydive.tools.browser",
+        "mydive.tools.opencode",
+        "mydive.tools.screenshot",
+        "mydive.wake.vosk_wake",
+        "mydive.stt.local_whisper",
+        "mydive.tts.macvox",
+        "mydive.tts.voxcpm2",
+        "mydive.tts.sapi",
+        "mydive.tts.openai_speech",
+        "mydive.tts.piper",
+        "mydive.memory",
+        "mydive.tools.memory",
+        "mydive.tools.settings",
+    ]
+    for name in modules:
+        try:
+            importlib.import_module(name)
+            checks[name] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            checks[name] = f"FAIL: {type(exc).__name__}: {exc}"
+            ok = False
+
+    try:
+        if is_frozen():
+            data_dir = prepare_user_data()
+        else:
+            cfg = Config.load()
+            data_dir = cfg.root
+        results["data_dir"] = str(data_dir)
+        model = data_dir / "models" / "vosk-model-small-ru-0.22"
+        checks["vosk_model"] = "ok" if model.exists() else f"MISSING: {model}"
+        if not model.exists():
+            ok = False
+        piper_model = data_dir / "models" / "piper" / "ru_RU-irina-medium.onnx"
+        checks["piper_model"] = "ok" if piper_model.exists() else f"MISSING: {piper_model}"
+        if not piper_model.exists():
+            ok = False
+        cfg_path = data_dir / "config.toml"
+        checks["config_toml"] = "ok" if cfg_path.is_file() else f"MISSING: {cfg_path}"
+        if not cfg_path.is_file():
+            ok = False
+    except Exception:  # noqa: BLE001
+        checks["setup"] = traceback.format_exc()[-1000:]
+        ok = False
+
+    results["ok"] = ok
+    try:
+        data_dir = prepare_user_data() if is_frozen() else Path(results.get("data_dir", "."))  # type: ignore[arg-type]
+        out_dir = data_dir / "logs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / "selfcheck.json"
+        out.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    return 0 if ok else 1

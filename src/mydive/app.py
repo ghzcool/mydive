@@ -7,6 +7,7 @@ from typing import Any, Callable
 from .agent import Agent
 from .config import Config
 from .llm import create_llm
+from .memory import MemoryStore
 from .tools import ToolRegistry, build_default_registry
 
 
@@ -17,18 +18,24 @@ def build_agent(
     on_tool_call: Callable[[Any], None] | None = None,
     on_tool_result: Callable[[Any, Any], None] | None = None,
     notify: Callable[[str], None] | None = None,
+    on_settings_changed: Callable[[list[str]], None] | None = None,
+    on_context: Callable[[dict[str, Any]], None] | None = None,
+    on_compaction: Callable[[str], None] | None = None,
     llm=None,
     registry: ToolRegistry | None = None,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
-    registry = registry or build_default_registry(cfg, notify=notify)
+    registry = registry or build_default_registry(
+        cfg, notify=notify, on_settings_changed=on_settings_changed
+    )
     extra_prompt = str(cfg.get("agent.system_prompt_extra", "") or "").strip()
     system_prompt = None
     if extra_prompt:
         from .agent import default_system_prompt
 
         system_prompt = default_system_prompt() + "\nAdditional user instructions:\n" + extra_prompt + "\n"
+    memory_path = cfg.resolve_path(cfg.get("memory.path", ".mydive/memory.md"))
     return Agent(
         llm,
         registry,
@@ -38,4 +45,10 @@ def build_agent(
         confirm=confirm,
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
+        memory_store=MemoryStore(memory_path),
+        context_window_tokens=int(cfg.get("llm.context_window_tokens", 32000)),
+        compact_at_ratio=float(cfg.get("llm.compact_at_ratio", 0.7)),
+        compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
+        on_context=on_context,
+        on_compaction=on_compaction,
     )

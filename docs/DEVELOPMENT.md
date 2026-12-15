@@ -11,9 +11,11 @@
 
 ```powershell
 uv venv --python 3.12
-uv sync --extra stt --extra wake --extra desktop --extra dev
+uv sync --extra stt --extra wake --extra desktop --extra browser --extra piper --extra dev
 Copy-Item .env.example .env   # fill in real keys locally; never commit .env
 ```
+
+`--extra build` adds PyInstaller for building the Windows installer; Inno Setup 6 (`ISCC.exe`) must be installed to compile `installer/mydive.iss`.
 
 Optional local models:
 
@@ -35,7 +37,11 @@ python -m mydive say "..."         # test active TTS module
 python -m mydive voice             # full voice loop: wake word → command → agent → speech
 python -m mydive desktop           # Windows tray app: indicator + settings + voice service
 python -m mydive desktop --settings  # same, opening the settings dialog on startup
-python -m mydive download-models   # download local wake-word model
+python -m mydive download-models   # download Vosk wake-word model + configured Piper voice
+python -m mydive download-models wake
+python -m mydive download-models piper
+python -m mydive selfcheck         # verify bundled modules/resources
+powershell -File scripts\build_installer.ps1   # build PyInstaller bundle + Windows installer
 ```
 
 Console-less desktop launch: `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` (logs go to `logs/desktop.log`).

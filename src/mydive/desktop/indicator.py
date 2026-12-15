@@ -34,6 +34,7 @@ class IndicatorWindow(QWidget):
 
         self._state = "waiting_wake"
         self._detail = ""
+        self._context_ratio: float | None = None
         self._phase = 0.0
         self._drag_offset: QPoint | None = None
         self._timer = QTimer(self)
@@ -46,6 +47,18 @@ class IndicatorWindow(QWidget):
 
     def detail(self) -> str:
         return self._detail
+
+    def context_ratio(self) -> float | None:
+        return self._context_ratio
+
+    def set_context(self, ratio: float) -> None:
+        """Set session context fill ratio (0..1) shown as a thin bar at the bottom."""
+        try:
+            value = float(ratio)
+        except (TypeError, ValueError):
+            value = 0.0
+        self._context_ratio = max(0.0, min(1.0, value))
+        self.update()
 
     def set_state(self, state: str, detail: str = "") -> None:
         self._state = state
@@ -77,7 +90,7 @@ class IndicatorWindow(QWidget):
         info = state_info(self._state)
         color = QColor(str(info["color"]))
         cx = 24.0
-        cy = self.height() / 2.0
+        cy = (self.height() - 6.0) / 2.0
 
         if info.get("pulse"):
             wave = 0.5 + 0.5 * math.sin(self._phase * 2.0 * math.pi)
@@ -99,7 +112,7 @@ class IndicatorWindow(QWidget):
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.setPen(QColor("#F3F6FA"))
-        text_rect = QRectF(44.0, 0.0, self.width() - 44.0 - 14.0, float(self.height()))
+        text_rect = QRectF(44.0, -3.0, self.width() - 44.0 - 14.0, float(self.height()) - 3.0)
         metrics = QFontMetrics(font)
         elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.drawText(
@@ -107,6 +120,27 @@ class IndicatorWindow(QWidget):
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
             elided,
         )
+
+        # Session context fill bar
+        if self._context_ratio is not None:
+            ratio = max(0.0, min(1.0, self._context_ratio))
+            bar_x = 18.0
+            bar_w = self.width() - 36.0
+            bar_h = 3.5
+            bar_y = self.height() - 8.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 35))
+            painter.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 1.7, 1.7)
+            if ratio > 0.0:
+                if ratio < 0.5:
+                    bar_color = QColor("#2ecc71")
+                elif ratio < 0.75:
+                    bar_color = QColor("#f39c12")
+                else:
+                    bar_color = QColor("#e74c3c")
+                painter.setBrush(bar_color)
+                fill_w = max(bar_h, bar_w * ratio)
+                painter.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 1.7, 1.7)
         painter.end()
 
     # --- mouse interaction ----------------------------------------------

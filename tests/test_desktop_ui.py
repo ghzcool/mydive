@@ -23,6 +23,20 @@ def qapp():
     return app
 
 
+AUTOSTART_CALLS: list[tuple[bool, object]] = []
+
+
+@pytest.fixture(autouse=True)
+def _stub_autostart(monkeypatch):
+    AUTOSTART_CALLS.clear()
+    monkeypatch.setattr("mydive.desktop.settings_dialog.is_autostart_enabled", lambda: False)
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.set_autostart",
+        lambda enabled, config_path=None: AUTOSTART_CALLS.append((enabled, config_path)),
+    )
+    yield
+
+
 def test_indicator_renders_all_states(qapp):
     window = IndicatorWindow()
     for state in STATES:
@@ -38,6 +52,11 @@ def test_indicator_renders_all_states(qapp):
         window.hide()
     window.set_state("acting", "opencode")
     assert window.detail() == "opencode"
+    window.set_context(0.65)
+    assert window.context_ratio() == pytest.approx(0.65)
+    assert not window.grab().isNull()
+    window.set_context(1.5)
+    assert window.context_ratio() == pytest.approx(1.0)
     window.close()
 
 
@@ -79,6 +98,10 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     dialog._start_timeout_s.setValue(4.5)
     dialog._wake_phrase.setText("Джарвис")
     dialog._wake_aliases.setText("джарвис, jarvis")
+    dialog._autostart.setChecked(True)
+    dialog._pause_hotkey.setText("Ctrl+Shift+Space")
+    dialog._context_window.setValue(64000)
+    dialog._compact_ratio.setValue(80)
 
     keys = {(cat, prov, env): edit for cat, prov, env, edit in dialog._key_fields}
     keys[("llm", "local", "LOCAL_LLM_API_KEY")].setText("local-secret")
@@ -104,6 +127,9 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert saved.get("audio.start_timeout_s") == 4.5
     assert saved.get("wake.vosk.phrase") == "Джарвис"
     assert saved.get("wake.vosk.aliases") == ["джарвис", "jarvis"]
+    assert saved.get("desktop.pause_hotkey") == "ctrl+shift+space"
+    assert saved.get("llm.context_window_tokens") == 64000
+    assert saved.get("llm.compact_at_ratio") == 0.8
 
     env_text = (project / ".env").read_text(encoding="utf-8")
     assert "LOCAL_LLM_API_KEY=local-secret" in env_text
@@ -112,6 +138,7 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert env_updates["LOCAL_LLM_API_KEY"] == "local-secret"
     # New keys are applied to the process environment too.
     assert os.environ["LOCAL_LLM_API_KEY"] == "local-secret"
+    assert AUTOSTART_CALLS == [(True, config_path)]
     dialog.close()
 
 
@@ -129,6 +156,20 @@ def test_settings_dialog_validation_and_tts_pages(qapp, tmp_path: Path):
     assert saved_tts["active"] == "sapi"
     assert saved_tts["sapi"]["voice"] == "Irina"
 
+    # Piper fast local TTS page.
+    dialog._tts_combo.setCurrentIndex(dialog._tts_combo.findData("piper"))
+    dialog._tts_pages["piper"]["voice"].setText("ru_RU-dmitri-medium")
+    dialog._tts_pages["piper"]["model_dir"].setText("models/piper")
+    updates, _env = dialog._collect()
+    assert dialog._validate(updates) is None
+    assert updates["tts"]["active"] == "piper"
+    assert updates["tts"]["piper"]["voice"] == "ru_RU-dmitri-medium"
+    dialog._tts_pages["piper"]["voice"].setText("")
+    updates, _env = dialog._collect()
+    assert dialog._validate(updates) is not None
+    dialog._tts_pages["piper"]["voice"].setText("ru_RU-irina-medium")
+    dialog._tts_combo.setCurrentIndex(dialog._tts_combo.findData("sapi"))
+
     # Invalid active provider is rejected by validation.
     dialog._llm_pages["local"]["base_url"].setText("")
     dialog._llm_combo.setCurrentIndex(dialog._llm_combo.findData("local"))
@@ -140,4 +181,14 @@ def test_settings_dialog_validation_and_tts_pages(qapp, tmp_path: Path):
     dialog._llm_pages["local"]["base_url"].setText("http://x/v1")
     updates, _env = dialog._collect()
     assert dialog._validate(updates) is not None
+
+    # Invalid hotkey is rejected; empty disables the hotkey and is valid.
+    dialog._wake_phrase.setText("алиса")
+    dialog._pause_hotkey.setText("ctrl+alt+")
+    updates, _env = dialog._collect()
+    assert "горячая" in (dialog._validate(updates) or "").lower()
+    dialog._pause_hotkey.setText("")
+    updates, _env = dialog._collect()
+    assert dialog._validate(updates) is None
+    assert updates["desktop"]["pause_hotkey"] == ""
     dialog.close()

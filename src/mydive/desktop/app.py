@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import Config
 from ..logging_setup import setup_logging
+from .hotkey import GlobalHotkeyMonitor
 from .indicator import IndicatorWindow
 from .service import AssistantService
 from .settings_dialog import SettingsDialog
@@ -59,6 +60,8 @@ class _Bridge(QObject):
     answer = Signal(str)
     notification = Signal(str)
     error = Signal(str)
+    context_changed = Signal(int, int, float)
+    compacted = Signal(str)
 
 
 class DesktopController(QObject):
@@ -70,6 +73,7 @@ class DesktopController(QObject):
         self.cfg = Config.load(self.config_path)
         self._icons: dict[str, QIcon] = {}
         self._dialog: SettingsDialog | None = None
+        self._context_percent = 0
         self.bridge = _Bridge(self)
 
         self.indicator = IndicatorWindow()
@@ -88,6 +92,8 @@ class DesktopController(QObject):
         self.bridge.answer.connect(self._on_answer)
         self.bridge.notification.connect(self._on_notification)
         self.bridge.error.connect(self._on_error)
+        self.bridge.context_changed.connect(self._on_context)
+        self.bridge.compacted.connect(self._on_compacted)
 
         self.service = AssistantService(
             self.cfg,
@@ -96,15 +102,50 @@ class DesktopController(QObject):
             on_answer=self.bridge.answer.emit,
             on_notification=self.bridge.notification.emit,
             on_error=self.bridge.error.emit,
+            on_context=lambda info: self.bridge.context_changed.emit(
+                int(info.get("used_tokens", 0)),
+                int(info.get("limit_tokens", 1)),
+                float(info.get("ratio", 0.0)),
+            ),
+            on_compaction=self.bridge.compacted.emit,
         )
 
         self._restore_indicator()
         self._apply_state("waiting_wake", "")
         self.indicator.show()
         self.tray.show()
+        self._hotkey_monitor: GlobalHotkeyMonitor | None = None
+        self._start_hotkey()
         self.service.start()
         if show_settings:
             QTimer.singleShot(300, self.open_settings)
+
+    def _start_hotkey(self) -> None:
+        if self._hotkey_monitor is not None:
+            self._hotkey_monitor.stop()
+            self._hotkey_monitor.deleteLater()
+            self._hotkey_monitor = None
+        spec = str(self.cfg.get("desktop.pause_hotkey", "ctrl+alt+m") or "").strip()
+        if not spec:
+            return
+        try:
+            monitor = GlobalHotkeyMonitor(spec, self)
+        except ValueError as exc:
+            print(f"[desktop] invalid pause_hotkey {spec!r}: {exc}", file=sys.stderr, flush=True)
+            return
+        monitor.activated.connect(self._on_hotkey)
+        monitor.start()
+        self._hotkey_monitor = monitor
+
+    def _on_hotkey(self) -> None:
+        self.toggle_pause()
+        paused = self.service.is_paused
+        self.tray.showMessage(
+            "MyDive",
+            "Пауза" if paused else "Продолжаю слушать",
+            self._icon("paused" if paused else "waiting_wake"),
+            2000,
+        )
 
     # --- icons / actions / menu ----------------------------------------
     def _icon(self, state: str) -> QIcon:
@@ -116,6 +157,8 @@ class DesktopController(QObject):
     def _build_actions(self) -> None:
         self.header_action = QAction("MyDive — Жду «Алиса»", self)
         self.header_action.setEnabled(False)
+        self.context_action = QAction("Контекст сессии: 0%", self)
+        self.context_action.setEnabled(False)
 
         self.settings_action = QAction("Настройки…", self)
         self.settings_action.triggered.connect(self.open_settings)
@@ -133,6 +176,7 @@ class DesktopController(QObject):
     def _build_menu(self) -> None:
         self.menu = QMenu()
         self.menu.addAction(self.header_action)
+        self.menu.addAction(self.context_action)
         self.menu.addSeparator()
         self.menu.addAction(self.settings_action)
         self.menu.addAction(self.toggle_indicator_action)
@@ -143,6 +187,7 @@ class DesktopController(QObject):
     def _show_indicator_menu(self, global_pos: QPoint) -> None:
         menu = QMenu()
         menu.addAction(self.header_action)
+        menu.addAction(self.context_action)
         menu.addSeparator()
         menu.addAction(self.settings_action)
         menu.addAction(self.toggle_indicator_action)
@@ -156,9 +201,21 @@ class DesktopController(QObject):
         label = display_text(state, detail)
         icon = self._icon(state)
         self.tray.setIcon(icon)
-        self.tray.setToolTip(f"MyDive — {label}")
+        self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
         self.header_action.setText(f"MyDive — {label}")
         self.indicator.set_state(state, detail)
+
+    def _on_context(self, used_tokens: int, limit_tokens: int, ratio: float) -> None:
+        self._context_percent = int(round(max(0.0, min(1.0, ratio)) * 100))
+        self.indicator.set_context(ratio)
+        self.context_action.setText(
+            f"Контекст сессии: {self._context_percent}% ({used_tokens} / {limit_tokens} токенов)"
+        )
+        label = display_text(self.indicator.state(), self.indicator.detail())
+        self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
+
+    def _on_compacted(self, message: str) -> None:
+        self.tray.showMessage("MyDive — контекст", message, self._icon("waiting_wake"), 6000)
 
     def _on_state(self, state: str, detail: str) -> None:
         self._apply_state(state, detail)
@@ -200,6 +257,7 @@ class DesktopController(QObject):
             self._dialog = None
         if result == QDialog.DialogCode.Accepted:
             self.cfg = Config.load(self.config_path)
+            self._start_hotkey()
             self.service.restart(self.cfg)
             self.pause_action.setText("Пауза")
             self.tray.showMessage(
@@ -241,6 +299,8 @@ class DesktopController(QObject):
 
     def quit(self) -> None:
         try:
+            if self._hotkey_monitor is not None:
+                self._hotkey_monitor.stop()
             self.service.stop(timeout=3.0)
         finally:
             self.qsettings.sync()

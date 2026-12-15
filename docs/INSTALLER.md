@@ -1,0 +1,51 @@
+# MyDive — Windows Installer
+
+The installer is built from two parts: a PyInstaller onedir bundle of the desktop app and an Inno Setup wrapper that installs it per-user and seeds local models/data.
+
+## Output
+
+`dist\installer\MyDiveSetup-<version>.exe` (not committed; produced locally by the build script).
+
+## Building
+
+Prerequisites: Windows x64, `uv`, Inno Setup 6 (`ISCC.exe`, auto-detected in standard locations or pass `-IsccPath`), local project environment synced with extras `stt wake desktop browser piper build dev`.
+
+```powershell
+uv sync --extra stt --extra wake --extra desktop --extra browser --extra piper --extra build --extra dev
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+```
+
+The script:
+
+1. Reads the version from `pyproject.toml` (or `-Version`).
+2. Downloads the Vosk Russian model and the two bundled Piper voices (`ru_RU-irina-medium`, `ru_RU-dmitri-medium`) if missing.
+3. Generates `assets/mydive.ico` if missing.
+4. Runs PyInstaller with `packaging/mydive.spec` → `dist\MyDive\MyDive.exe` (windowed, onedir, ~550 MB unpacked).
+5. Compiles `installer/mydive.iss` with Inno Setup → `dist\installer\MyDiveSetup-<version>.exe`.
+
+## What the installer does
+
+- Installs the app into `{localappdata}\Programs\MyDive` (no admin rights required).
+- Installs `models/vosk-model-small-ru-0.22` and the two Piper voices into `{localappdata}\MyDive\models`.
+- Copies `config.example.toml` to `{localappdata}\MyDive\config.toml` only if no config exists yet (`config.toml` and `.env` are never overwritten and survive uninstall).
+- Copies `.env.example` for reference; API keys are entered in the app's settings dialog and saved only to `{localappdata}\MyDive\.env`.
+- Creates Start Menu shortcuts (MyDive, uninstall) and an optional desktop shortcut (unchecked task).
+- Offers optional autostart task (unchecked by default): writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `MyDive` = `"<app>\MyDive.exe"`. The app's own Система → «Запускать MyDive при входе в Windows» checkbox controls the same value.
+- Optional launch after install.
+- Uninstall removes the app and `{localappdata}\MyDive\models`; user settings, keys and memory (`config.toml`, `.env`, `.mydive`) stay.
+
+## Frozen runtime layout
+
+- Executable: `{app}\MyDive.exe`; bundle internals in `{app}\_internal`.
+- User data root: `%LOCALAPPDATA%\MyDive` (`config.toml`, `.env`, `models/`, `logs/`, `.mydive/` for OpenCode session map, browser profile, persistent memory `memory.md`).
+- Logs: `%LOCALAPPDATA%\MyDive\logs\desktop.log`.
+- `MyDive.exe --selfcheck` verifies bundled imports/resources (Qt, LLM/STT/TTS modules, Playwright, Piper, Vosk, memory/settings tools, models present) and writes `%LOCALAPPDATA%\MyDive\logs\selfcheck.json`; exit code 0 means all checks passed.
+- First launch without an OpenCode key shows an error state; open settings from the tray (or double-click the indicator) and enter the API key, then save (the service reloads automatically).
+
+## Silent install/uninstall (for testing/automation)
+
+```powershell
+MyDiveSetup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=russian /TASKS="" /DIR="C:\path\to\MyDive"
+# uninstall
+& "C:\path\to\MyDive\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```

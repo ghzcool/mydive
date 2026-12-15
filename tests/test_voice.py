@@ -1,10 +1,12 @@
+import threading
+
 import numpy as np
 
 from mydive.agent import Agent
 from mydive.audio.wav import AudioClip
-from mydive.llm.base import LLMClient, LLMResponse
+from mydive.llm.base import LLMClient, LLMResponse, ToolCall
 from mydive.runtime.voice import VoiceAssistant, ERROR_SPEECH
-from mydive.tools.base import ToolRegistry
+from mydive.tools.base import ToolRegistry, ToolResult
 
 
 def chunk_bytes(amplitude: float, ms: int = 100, sr: int = 16000) -> bytes:
@@ -35,11 +37,18 @@ class FakeMic:
 
 
 class FakeWake:
+    def __init__(self, triggers=1):
+        self.triggers = triggers
+        self.aliases = ["алиса", "алис"]
+
     def reset(self):
         pass
 
     def feed(self, pcm16):
-        return True
+        if self.triggers > 0:
+            self.triggers -= 1
+            return True
+        return False
 
 
 class FakeSTT:
@@ -125,7 +134,8 @@ def test_voice_run_once_full_flow():
     assert tts.texts == ["Готово, громкость 40%."]
     assert len(player.played) == 1
     assert player.played[0][:4] == b"RIFF"
-    assert mic.start_calls == 1 and mic.stop_calls == 1
+    # Microphone is opened once for the command and once more for barge-in while speaking.
+    assert mic.start_calls == 2 and mic.stop_calls == 2
     assert mic.active is False
 
 
@@ -249,6 +259,159 @@ def test_voice_state_callbacks_flow():
     assert tts.texts[-1] == "Фоновая задача завершена"
 
 
+class BlockingPlayer:
+    """Fake player that blocks on the first playback until stop() is called."""
+
+    def __init__(self):
+        self.released = threading.Event()
+        self.started = False
+        self.stopped = False
+        self.playing = False
+        self.block_next = True
+        self.played: list[bytes] = []
+
+    def play_wav_bytes(self, wav, blocking=True):
+        self.started = True
+        self.played.append(wav)
+        self.playing = True
+        try:
+            if self.block_next:
+                self.block_next = False
+                self.released.clear()
+                self.released.wait(timeout=5.0)
+        finally:
+            self.playing = False
+
+    def stop(self):
+        self.stopped = True
+        if self.playing:
+            self.released.set()
+
+
+class SequenceSTT:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def transcribe(self, clip, language=None):
+        self.calls += 1
+        return self.answers.pop(0)
+
+
+def _barge_in_chunks():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    # initial wake chunk + command speech + trailing silence
+    initial = [zero] + [speech] * 4 + [zero] * 4
+    # during playback: one chunk triggers the wake word, then command speech + silence
+    barge = [zero] + [speech] * 3 + [zero] * 4
+    return initial, barge
+
+
+def test_voice_barge_in_stop_command():
+    initial, barge = _barge_in_chunks()
+    mic = FakeMic(initial + barge)
+    player = BlockingPlayer()
+    llm = FakeLLM([LLMResponse(content="Длинный ответ, который сейчас прервётся.")])
+    transcripts: list[str] = []
+    states: list[str] = []
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(triggers=2),
+        stt=SequenceSTT(["открой сайт", "стоп"]),
+        tts=FakeTTS(),
+        player=player,
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        on_transcript=transcripts.append,
+        on_state=lambda s, d="": states.append(s),
+    )
+    assert assistant.run_once() is True
+    assert player.started is True and player.stopped is True
+    assert llm.prompts == ["открой сайт"]  # "стоп" is handled locally, not by the LLM
+    assert transcripts == ["открой сайт", "стоп"]
+    assert states[-1] == "waiting_wake"
+    assert "speaking" in states and "listening" in states
+
+
+def test_voice_barge_in_next_command_without_waiting():
+    initial, barge = _barge_in_chunks()
+    mic = FakeMic(initial + barge)
+    player = BlockingPlayer()
+    llm = FakeLLM([LLMResponse(content="Первый ответ."), LLMResponse(content="Второй ответ.")])
+    transcripts: list[str] = []
+    tts = FakeTTS()
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(triggers=2),
+        stt=SequenceSTT(["открой сайт", "сделай потише"]),
+        tts=tts,
+        player=player,
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        on_transcript=transcripts.append,
+    )
+    assert assistant.run_once() is True
+    assert player.stopped is True
+    assert llm.prompts == ["открой сайт", "сделай потише"]
+    assert transcripts == ["открой сайт", "сделай потише"]
+    assert tts.texts == ["Первый ответ.", "Второй ответ."]
+
+
+def test_voice_barge_in_wake_word_alone_stops_playback():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    chunks = [zero] + [speech] * 4 + [zero] * 4 + [zero] + [zero] * 10
+    mic = FakeMic(chunks)
+    player = BlockingPlayer()
+    llm = FakeLLM([LLMResponse(content="Длинный ответ.")])
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(triggers=2),
+        stt=SequenceSTT(["скажи что-нибудь"]),
+        tts=FakeTTS(),
+        player=player,
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 0.3},
+    )
+    assert assistant.run_once() is True
+    assert player.stopped is True
+    assert llm.prompts == ["скажи что-нибудь"]
+
+
+def test_voice_stop_command_while_idle():
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    chunks = [zero] + [speech] * 4 + [zero] * 4
+    llm = FakeLLM([])
+    transcripts: list[str] = []
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(triggers=1),
+        stt=SequenceSTT(["Алиса, стоп"]),
+        tts=FakeTTS(),
+        player=BlockingPlayer(),
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200},
+        on_transcript=transcripts.append,
+    )
+    assert assistant.run_once() is True
+    assert llm.prompts == []
+    assert transcripts == ["стоп"]
+
+
+def test_voice_strip_wake_prefix():
+    helper = object.__new__(VoiceAssistant)
+    helper.wake = FakeWake(triggers=0)
+    assert helper._strip_wake_prefix("Алиса, стоп") == "стоп"
+    assert helper._strip_wake_prefix("алис открой ютуб") == "открой ютуб"
+    assert helper._strip_wake_prefix("стоп") == "стоп"
+    assert helper._strip_wake_prefix("Алиса") == ""
+    assert helper._is_stop_command("Стоп!") is True
+    assert helper._is_stop_command("остановись") is True
+    assert helper._is_stop_command("сделай потише") is False
+
+
 def test_voice_should_continue_stops_listening():
     mic = FakeMic([chunk_bytes(0.0)] * 100)
     assistant = VoiceAssistant(
@@ -264,6 +427,113 @@ def test_voice_should_continue_stops_listening():
     assert assistant.run_once() is False
     assert mic.start_calls == 0
     assert mic.active is False
+
+
+def test_voice_confirm_yes_no_timeout():
+    # "да" confirms, "нет" rejects, silence cancels.
+    for transcript, expected in [("да", True), ("Нет, не надо", False), ("yes", True), ("конечно, выполняй", True)]:
+        chunks = [chunk_bytes(0.0)] + [chunk_bytes(0.3)] * 3 + [chunk_bytes(0.0)] * 3
+        mic = FakeMic(chunks)
+        tts = FakeTTS()
+        assistant = VoiceAssistant(
+            mic=mic,
+            wake=FakeWake(),
+            stt=FakeSTT(transcript),
+            tts=tts,
+            player=FakePlayer(),
+            agent=Agent(FakeLLM([]), ToolRegistry()),
+            audio_options={"confirm_silence_ms": 200, "confirm_start_timeout_s": 1},
+            on_state=lambda s, d="": None,
+        )
+        assert assistant.confirm("удалить файл") is expected
+        assert tts.texts and "Подтверди" in tts.texts[0]
+        assert mic.start_calls == 1 and mic.stop_calls == 1
+
+    # Silence -> cancelled without calling STT meaningfully.
+    mic = FakeMic([chunk_bytes(0.0)] * 20)
+    stt = FakeSTT("да", mic=mic)
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(),
+        stt=stt,
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+        audio_options={"confirm_silence_ms": 200, "confirm_start_timeout_s": 0.3},
+    )
+    assert assistant.confirm("опасно") is False
+    assert stt.calls == 0
+
+
+def test_voice_dangerous_tool_confirmed_by_voice():
+    from mydive.tools.base import Tool
+
+    class DangerTool(Tool):
+        name = "danger"
+        description = "danger"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            super().__init__()
+            self.ran = False
+
+        def requires_confirmation(self, args):
+            return "удалить важный файл"
+
+        def run(self):
+            self.ran = True
+            return ToolResult(text="deleted")
+
+    from mydive.tools.base import ToolRegistry
+
+    danger = DangerTool()
+    registry = ToolRegistry()
+    registry.register(danger)  # type: ignore[arg-type]
+
+    class TwoAnswerSTT:
+        def __init__(self):
+            self.answers = ["удали файл", "да"]
+
+        def transcribe(self, clip, language=None):
+            return self.answers.pop(0)
+
+    class ScriptedLLM(LLMClient):
+        def __init__(self):
+            self.responses = [
+                LLMResponse(tool_calls=[ToolCall(id="c1", name="danger", arguments={})]),
+                LLMResponse(content="Готово."),
+            ]
+
+        def complete(self, messages, tools=None, session_id=None):
+            return self.responses.pop(0)
+
+    # First command: wake -> speech -> silence. Then confirmation question -> "да" -> silence.
+    chunks = (
+        [chunk_bytes(0.0)] + [chunk_bytes(0.3)] * 4 + [chunk_bytes(0.0)] * 5
+        + [chunk_bytes(0.3)] * 3 + [chunk_bytes(0.0)] * 3
+    )
+    holder = {}
+    tts = FakeTTS()
+    player = FakePlayer()
+
+    def confirm(reason):
+        return holder["assistant"].confirm(reason)
+
+    agent = Agent(ScriptedLLM(), registry, confirm=confirm)
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(),
+        stt=TwoAnswerSTT(),
+        tts=tts,
+        player=player,
+        agent=agent,
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "confirm_silence_ms": 200},
+    )
+    holder["assistant"] = assistant
+    assert assistant.run_once() is True
+    assert danger.ran is True
+    assert tts.texts[0].startswith("Опасное действие:")
+    assert tts.texts[-1] == "Готово."
 
 
 def test_voice_tool_states_acting_and_thinking():

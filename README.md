@@ -1,6 +1,6 @@
 # MyDive
 
-Voice-first desktop assistant with swappable local/cloud modules: wake-word listening ("Алиса"), speech-to-text, an LLM agent with computer-control tools, and text-to-speech.
+Voice-first desktop assistant for Windows with swappable local/cloud modules: wake-word listening ("Алиса"), interruptible speech (barge-in: «Алиса, стоп» or a new command while answering), speech-to-text, an LLM agent with computer-control tools, persistent memory, session context compaction/indicator, and text-to-speech (cloud, SAPI, Piper, VoxCPM2).
 
 > Documentation for developers and agents lives in [`docs/`](docs/); start with [`docs/PROJECT.md`](docs/PROJECT.md). Agent workflow rules are in [`AGENTS.md`](AGENTS.md).
 
@@ -18,9 +18,9 @@ Example voice commands: «Алиса, открой на ютубе послед�
 
 ```powershell
 uv venv --python 3.12
-uv sync --extra stt --extra wake --extra desktop --extra dev
+uv sync --extra stt --extra wake --extra desktop --extra browser --extra piper --extra dev
 Copy-Item .env.example .env    # put real keys in .env; it is git-ignored
-uv run python -m mydive download-models
+uv run python -m mydive download-models   # Vosk wake model + configured Piper voice
 uv run python -m mydive doctor
 uv run python -m mydive desktop        # Windows tray app + on-screen indicator + settings
 # or text-only:
@@ -33,10 +33,18 @@ uv run python -m mydive voice          # console voice loop; say "Алиса" + 
 `uv run python -m mydive desktop` (or `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` without a console) starts a tray application:
 
 - **Tray icon/menu**: open settings, show/hide the indicator, pause/resume, quit.
-- **On-screen indicator** (draggable, always on top, double-click opens settings): shows «Жду «Алиса»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка».
-- **Settings dialog**: choose LLM (OpenCode / OpenRouter / local), STT (local faster-whisper / OpenAI-compatible) and TTS (MacVox / VoxCPM2 / OpenAI-compatible / SAPI), edit models, URLs and keys (keys stay in local `.env`), change the wake phrase and aliases, wait-for-command timeout after the wake word, end-of-command pause, and other voice options.
+- **On-screen indicator** (draggable, always on top, double-click opens settings): shows «Жду «Алиса»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка», plus a thin bottom bar showing how full the session context is.
+- **Settings dialog**: choose LLM (OpenCode / OpenRouter / local) and context window/compaction threshold, STT (local faster-whisper / OpenAI-compatible), TTS (MacVox / fast local Piper / VoxCPM2 / OpenAI-compatible / SAPI), edit models, URLs and keys (keys stay in local `.env`), change the wake phrase and aliases, wait-for-command timeout after the wake word, end-of-command pause, autostart with Windows, and the global pause hotkey.
+- **Barge-in**: while MyDive is speaking the microphone stays open; say «Алиса, стоп» to stop the answer, or «Алиса, <new command>» to interrupt and give the next task immediately.
+- **Persistent memory & session context**: the agent can remember your name, preferences, persona and grammar style (`memory` tool, stored in `.mydive/memory.md` and loaded at session start/after compaction). The session is summarized automatically when the context window fills up.
+- **Voice settings**: ask in voice to change the TTS voice/provider, pause timings, wake phrase, models or context limits — the agent uses the `settings` tool and the runtime reloads automatically.
+- **Global hotkey** `Ctrl+Alt+M` pauses/resumes listening.
 
-See [`docs/DESKTOP.md`](docs/DESKTOP.md) for details.
+## Installer
+
+Build a per-user Windows installer (`dist\installer\MyDiveSetup-0.1.0.exe`) with `scripts\build_installer.ps1` (PyInstaller + Inno Setup 6). The installer bundles the app, Vosk model and two fast Piper voices. See [`docs/INSTALLER.md`](docs/INSTALLER.md).
+
+See [`docs/DESKTOP.md`](docs/DESKTOP.md) for desktop details.
 
 Other text/voice commands:
 

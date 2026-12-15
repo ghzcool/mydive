@@ -6,10 +6,13 @@ from typing import Callable
 
 from ..config import Config
 from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
+from .browser import BrowserTool
 from .keyboard import KeyboardTool
+from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
 from .screenshot import ScreenshotTool
+from .settings import SettingsTool
 from .shell import ShellTool
 from .system import SystemTool
 from .windows import WindowsTool
@@ -22,12 +25,16 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "system": SystemTool,
     "shell": ShellTool,
     "opencode": OpenCodeTool,
+    "browser": BrowserTool,
+    "memory": MemoryTool,
+    "settings": SettingsTool,
 }
 
 
 def build_default_registry(
     cfg: Config,
     notify: Callable[[str], None] | None = None,
+    on_settings_changed: Callable[[list[str]], None] | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
@@ -38,6 +45,12 @@ def build_default_registry(
         options.setdefault("_root", str(cfg.root))
         if name == "opencode" and notify is not None:
             options["_notify"] = notify
+        if name == "memory":
+            options["path"] = str(cfg.get("memory.path", ".mydive/memory.md"))
+        if name == "settings":
+            options["_config_path"] = str(cfg.path if cfg.path else cfg.root / "config.toml")
+            if on_settings_changed is not None:
+                options["_on_changed"] = on_settings_changed
         registry.register(cls(options))
     return registry
 
