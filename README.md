@@ -9,8 +9,10 @@ Voice-first desktop assistant with swappable local/cloud modules: wake-word list
 - Continuous microphone listening with a local Vosk wake word ("Алиса") and silence-based command end detection.
 - LLM providers as modules: OpenCode Go (default `deepseek-v4.1-flash`), OpenRouter, local OpenAI-compatible server.
 - Speech providers as modules: local faster-whisper STT or OpenAI-compatible STT; MacVox, local VoxCPM2, OpenAI-compatible TTS or Windows SAPI.
-- Agent tools: on-demand screenshots, mouse/keyboard, window management, direct system actions (volume, media, clipboard, lock), shell commands.
+- Agent tools: on-demand screenshots, mouse/keyboard, window management, direct system actions (volume, media, clipboard, lock), shell commands, and OpenCode sessions (blocking or background with completion notifications and per-project session reuse).
 - Text mode (`ask` / `chat`) for testing without audio.
+
+Example voice commands: «Алиса, открой на ютубе последнее видео Linus Tech Tips», «Алиса, поставь лайк и закрой», «Алиса, сделай звук потише», «Алиса, сделай андроид приложение в опенкод», «Алиса, поддержим более старые версии Android».
 
 ## Quickstart
 

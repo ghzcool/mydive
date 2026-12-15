@@ -38,15 +38,31 @@ def console_confirm(reason: str) -> bool:
     return answer.strip().lower() in {"y", "yes", "да", "д"}
 
 
+def console_notify(text: str) -> None:
+    print(f"\n[notification] {text}", flush=True)
+
+
 def run_ask(cfg: Config, text: str) -> str:
     on_call, on_result = console_events()
-    agent = build_agent(cfg, confirm=console_confirm, on_tool_call=on_call, on_tool_result=on_result)
+    agent = build_agent(
+        cfg,
+        confirm=console_confirm,
+        on_tool_call=on_call,
+        on_tool_result=on_result,
+        notify=console_notify,
+    )
     return agent.run(text)
 
 
 def run_chat(cfg: Config) -> int:
     on_call, on_result = console_events()
-    agent = build_agent(cfg, confirm=console_confirm, on_tool_call=on_call, on_tool_result=on_result)
+    agent = build_agent(
+        cfg,
+        confirm=console_confirm,
+        on_tool_call=on_call,
+        on_tool_result=on_result,
+        notify=console_notify,
+    )
     print("MyDive text chat. Type a command, or 'exit' / Ctrl+C to quit.")
     while True:
         try:

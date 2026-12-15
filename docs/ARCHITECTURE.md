@@ -46,6 +46,7 @@ Text mode (`mydive chat`, `mydive ask`) bypasses steps 1–4 and the player: the
 - Screenshots returned by a tool are attached as a follow-up `user` message containing an `image_url` data URL (broad compatibility with OpenAI-compatible vision models, including tool-message restrictions).
 - The loop ends when the model returns a final answer without tool calls, or when `llm.max_steps` is reached.
 - Dangerous shell commands go through an optional confirmation callback; without a callback they are refused.
+- `build_agent(..., notify=callback)` forwards the callback to `build_default_registry`, which passes it to the `opencode` tool. Background OpenCode jobs call `notify(text)` on completion: the text runtime prints `[notification] ...`; the voice runtime prints and speaks it via `VoiceAssistant.notify()` (serialized with a speech lock). The `opencode` tool keeps a per-project session map in `<root>/.mydive/opencode_sessions.json` (untracked) and creates missing project directories under `tools.opencode.projects_root`.
 
 ## Provider modules
 
@@ -77,8 +78,9 @@ config.example.toml        Reference copy of configuration
 .env                       Local secrets (untracked)
 .env.example               Secret names with placeholders
 docs/                      Project documentation (source of truth)
-scripts/                   Helper scripts (e.g. wake-word model download)
+scripts/                   Helper scripts (none yet; wake model download is built into the CLI)
 models/                    Downloaded local models (untracked)
+.mydive/                   Local runtime state such as OpenCode session map (untracked)
 src/mydive/
   __main__.py              python -m mydive entry
   cli.py                   Subcommands: chat, ask, voice, say, doctor, modules, tools, download-models

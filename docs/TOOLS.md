@@ -45,8 +45,20 @@ Run a terminal command with a timeout and return exit code, stdout and stderr.
 - Output is truncated to a safe size. Long-running commands should use a timeout.
 - Dangerous patterns (e.g. recursive deletes, disk formatting, force-push, registry deletion, piping downloads into a shell) require confirmation via the agent's confirmation callback. In voice mode without a confirmation flow they are refused with an explanatory error.
 
-### `opencode` (planned, stage 3 — not implemented yet)
-Delegating software tasks to OpenCode sessions (`run`, `start`, `status`, `result`) is part of the stage 3 change plan in `docs/PROJECT.md`.
+### `opencode`
+Delegate a software/coding task to the OpenCode CLI (`opencode run --format json`) in a project directory.
+
+- Args:
+  - `action`: `run` (blocking, returns session id, tools used and final text), `start` (background job, returns `job_id` immediately), `status` / `result` (inspect a background job by `job_id`), `sessions` (list remembered project sessions).
+  - `prompt`: task description (required for `run`/`start`).
+  - `project_dir`: absolute path, or a name/path relative to `tools.opencode.projects_root`; missing directories are created automatically. Defaults to `default_project_dir`, then `projects_root`.
+  - `session_id`: explicit OpenCode session to continue.
+  - `new_session`: start a fresh session instead of the stored one for the project.
+  - `continue_last`: pass OpenCode's `-c` flag when no stored session exists for the project.
+  - `timeout_s`: per-call timeout (default `tools.opencode.timeout_s`, 600 s).
+- Session behavior: the first run in a project stores the returned `sessionID` in `.mydive/opencode_sessions.json` (untracked); later runs with the same `project_dir` automatically pass `-s <session_id>`, so follow-up requests continue the conversation.
+- Completion notifications: `start` jobs run in a daemon thread; when finished, the configured `notify` callback prints `[notification] ...` and, in voice mode, speaks the result. In voice mode the notification is played without closing the microphone stream.
+- Config (`[tools.opencode]`): `opencode_bin` (default `opencode`), `model` (empty = OpenCode default; can be e.g. `opencode-go/deepseek-v4.1-flash`), `timeout_s`, `default_project_dir`, `projects_root` (this repo's default: `C:/fun`), `auto_approve` (passes `--auto`; off by default). The `OPENCODE_API_KEY` from `.env` is inherited by the subprocess environment.
 
 ## Adding a tool
 

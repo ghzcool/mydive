@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from typing import Any
 
 from ..app import build_agent
@@ -46,6 +47,21 @@ class VoiceAssistant:
         self.speak_replies = bool(speak_replies)
         self.language = language or None
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
+        self._speak_lock = threading.Lock()
+
+    def _speak(self, text: str) -> None:
+        try:
+            wav = self.tts.synthesize(text)
+            with self._speak_lock:
+                self.player.play_wav_bytes(wav)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    def notify(self, text: str) -> None:
+        """Speak/write an asynchronous notification (e.g. background OpenCode job finished)."""
+        print(f"[notification] {text}", flush=True)
+        if self.speak_replies:
+            self._speak(text)
 
     def _make_endpointer(self) -> Endpointer:
         opts = self.audio_options
@@ -99,11 +115,7 @@ class VoiceAssistant:
         if answer:
             print(f"mydive> {answer}", flush=True)
             if self.speak_replies:
-                try:
-                    wav = self.tts.synthesize(answer)
-                    self.player.play_wav_bytes(wav)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                self._speak(answer)
         return True
 
     def run_forever(self) -> None:
@@ -125,17 +137,33 @@ def build_voice_assistant(cfg: Config) -> VoiceAssistant:
         print(f"  [{tag}] {result.text.replace(chr(10), ' | ')[:200]}", file=sys.stderr, flush=True)
 
     audio_options = cfg.section("audio")
-    return VoiceAssistant(
+    holder: dict[str, VoiceAssistant] = {}
+
+    def notify(text: str) -> None:
+        assistant = holder.get("assistant")
+        if assistant is not None:
+            assistant.notify(text)
+
+    agent = build_agent(
+        cfg,
+        confirm=None,
+        on_tool_call=on_tool_call,
+        on_tool_result=on_tool_result,
+        notify=notify,
+    )
+    assistant = VoiceAssistant(
         mic=Microphone(audio_options),
         wake=create_wake(cfg),
         stt=create_stt(cfg),
         tts=create_tts(cfg),
         player=AudioPlayer(audio_options),
-        agent=build_agent(cfg, confirm=None, on_tool_call=on_tool_call, on_tool_result=on_tool_result),
+        agent=agent,
         audio_options=audio_options,
         speak_replies=bool(cfg.get("voice.speak_replies", True)),
         language=str(cfg.get("voice.language", "") or "") or None,
     )
+    holder["assistant"] = assistant
+    return assistant
 
 
 def run_voice(cfg: Config) -> int:

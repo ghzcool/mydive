@@ -30,3 +30,6 @@ tmp/
 Thumbs.db
 .idea/
 .vscode/
+
+# Local MyDive state (OpenCode session map, etc.)
+.mydive/

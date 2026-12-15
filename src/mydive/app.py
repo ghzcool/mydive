@@ -16,12 +16,13 @@ def build_agent(
     confirm: Callable[[str], bool] | None = None,
     on_tool_call: Callable[[Any], None] | None = None,
     on_tool_result: Callable[[Any, Any], None] | None = None,
+    notify: Callable[[str], None] | None = None,
     llm=None,
     registry: ToolRegistry | None = None,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
-    registry = registry or build_default_registry(cfg)
+    registry = registry or build_default_registry(cfg, notify=notify)
     extra_prompt = str(cfg.get("agent.system_prompt_extra", "") or "").strip()
     system_prompt = None
     if extra_prompt:

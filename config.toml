@@ -114,6 +114,8 @@ max_output_chars = 8000
 
 [tools.opencode]
 opencode_bin = "opencode"
-model = ""
+model = ""                 # "" = OpenCode default; e.g. "opencode-go/deepseek-v4.1-flash"
 timeout_s = 600
-default_project_dir = ""
+default_project_dir = ""   # used when the agent omits project_dir
+projects_root = "C:/fun"   # relative project_dir values resolve under this directory
+auto_approve = false       # pass --auto to OpenCode (auto-approve its permissions)
