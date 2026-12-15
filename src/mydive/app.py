@@ -39,7 +39,7 @@ def build_agent(
     return Agent(
         llm,
         registry,
-        max_steps=int(cfg.get("llm.max_steps", 12)),
+        max_steps=int(cfg.get("llm.max_steps", 30)),
         max_history_messages=int(cfg.get("llm.max_history_messages", 60)),
         system_prompt=system_prompt,
         confirm=confirm,

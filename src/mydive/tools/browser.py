@@ -195,6 +195,12 @@ class BrowserTool(Tool):
     def close(self) -> None:
         self._reset()
 
+    def cancel(self) -> None:
+        try:
+            self._reset()
+        except Exception:  # noqa: BLE001
+            pass
+
     @staticmethod
     def _norm_url(url: str) -> str:
         url = str(url or "").strip()

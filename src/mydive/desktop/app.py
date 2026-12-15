@@ -90,6 +90,7 @@ class DesktopController(QObject):
         self._indicator_auto_hide = True
         self._indicator_hide_delay_ms = 1200
         self._indicator_fade_ms = 450
+        self._wake_phrase = "Алиса"
         self.bridge = _Bridge(self)
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
@@ -222,7 +223,7 @@ class DesktopController(QObject):
 
     # --- state / events -------------------------------------------------
     def _apply_state(self, state: str, detail: str, initial: bool = False) -> None:
-        label = display_text(state, detail)
+        label = display_text(state, detail, self._wake_phrase)
         icon = self._icon(state)
         self.tray.setIcon(icon)
         self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
@@ -232,6 +233,7 @@ class DesktopController(QObject):
             self._last_logged_state = (state, detail)
             self.activity.add(f"[state] {label}")
         if self._log_window is not None:
+            self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(state, detail)
         self._sync_indicator(state, initial=initial)
 
@@ -258,7 +260,7 @@ class DesktopController(QObject):
         self.context_action.setText(
             f"Контекст сессии: {self._context_percent}% ({used_tokens} / {limit_tokens} токенов)"
         )
-        label = display_text(self.indicator.state(), self.indicator.detail())
+        label = display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase)
         self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
         if self._log_window is not None:
             self._log_window.set_context(used_tokens, limit_tokens, ratio)
@@ -301,6 +303,7 @@ class DesktopController(QObject):
         if self._log_window is None:
             self._log_window = LogWindow(self.activity)
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
+            self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(self.indicator.state(), self.indicator.detail())
             self._log_window.set_transcript(self._last_transcript)
             self._log_window.set_answer(self._last_answer)
@@ -343,6 +346,13 @@ class DesktopController(QObject):
             self._apply_state("paused", "")
 
     def _apply_indicator_preferences(self) -> None:
+        from .state import wake_display_name
+
+        wake_phrase = str(self.cfg.get("wake.vosk.phrase", "алиса") or "алиса")
+        self._wake_phrase = wake_display_name(wake_phrase)
+        self.indicator.set_wake_phrase(wake_phrase)
+        if self._log_window is not None:
+            self._log_window.set_wake_phrase(wake_phrase)
         width = int(self.cfg.get("desktop.indicator_width", DEFAULT_INDICATOR_WIDTH))
         opacity = float(self.cfg.get("desktop.indicator_opacity", DEFAULT_INDICATOR_OPACITY))
         self._indicator_auto_hide = bool(self.cfg.get("desktop.indicator_auto_hide", True))
@@ -353,7 +363,7 @@ class DesktopController(QObject):
         if self._log_window is not None:
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
         if hasattr(self, "bound_indicator"):
-            self._sync_indicator(self.indicator.state())
+            self._apply_state(self.indicator.state(), self.indicator.detail())
 
     def _set_indicator_visible(self, visible: bool) -> None:
         self._indicator_enabled = bool(visible)

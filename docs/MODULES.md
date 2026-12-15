@@ -87,7 +87,8 @@ speak_replies = true       # speak final answers
 language = "ru"            # language hint for STT (empty = auto)
 
 [llm]
-max_steps = 12
+max_steps = 30                # maximum LLM/tool steps (actions) per request
+reasoning_effort = "low"      # "" | minimal | low | medium | high | max (lower = faster)
 max_history_messages = 60
 context_window_tokens = 32000 # session budget for fill percentage and compaction
 compact_at_ratio = 0.7        # compact when estimated tokens reach this share
@@ -120,7 +121,7 @@ noise_scale = 0.667
 noise_w_scale = 0.8
 ```
 
-`audio.block_ms` default is 50 ms for responsive wake/barge-in detection. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command.
+`audio.block_ms` default is 50 ms for responsive wake/barge-in detection. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API; empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
 
 ## Extending with new modules
 

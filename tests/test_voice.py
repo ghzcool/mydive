@@ -1,4 +1,5 @@
 import threading
+import time
 
 import numpy as np
 
@@ -469,6 +470,104 @@ def test_voice_wake_word_plus_command_in_one_clip():
     )
     assert assistant.run_once() is True
     assert llm.prompts == ["открой ютуб"]
+
+
+def test_voice_redirect_and_stop_classification():
+    helper = object.__new__(VoiceAssistant)
+    helper.wake = FakeWake(triggers=0)
+    assert helper._is_stop_command("стоп") is True
+    assert helper._is_stop_command("стоп, сделай другое") is False
+    assert helper._is_redirect_command("не надо X, вместо этого сделай Y") is True
+    assert helper._is_redirect_command("вместо этого сделай Y") is True
+    assert helper._is_redirect_command("ещё нужно поправить цвет") is False
+
+    class FakeAgent:
+        def __init__(self):
+            self.cancelled = False
+            self.injected: list[tuple[str, bool]] = []
+
+        def request_cancel(self):
+            self.cancelled = True
+
+        def inject_user_message(self, text, interrupt=False):
+            self.injected.append((text, interrupt))
+
+    agent = FakeAgent()
+    assert helper._submit_agent_interrupt(agent, "Алиса, стоп") == "stop"
+    assert agent.cancelled is True and agent.injected == []
+    assert helper._submit_agent_interrupt(agent, "Алиса, ещё нужно поправить цвет") == "supplement"
+    assert agent.injected[-1] == ("ещё нужно поправить цвет", False)
+    assert helper._submit_agent_interrupt(agent, "Алиса, не надо так, вместо этого сделай иначе") == "redirect"
+    assert agent.injected[-1] == ("не надо так, вместо этого сделай иначе", True)
+
+
+def test_voice_monitor_cancels_running_tool():
+    from mydive.tools.base import Tool
+
+    class SlowTool(Tool):
+        name = "slow"
+        description = "slow"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.cancelled = False
+
+        def run(self):
+            self.started.set()
+            self.release.wait(timeout=3.0)
+            return ToolResult(text="slow done")
+
+        def cancel(self):
+            self.cancelled = True
+            self.release.set()
+
+    class TwoLLM(LLMClient):
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, tools=None, session_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(tool_calls=[ToolCall(id="c1", name="slow", arguments={})])
+            return LLMResponse(content="should not happen")
+
+    class TimedMic(FakeMic):
+        def read_chunk(self):
+            time.sleep(0.015)
+            return super().read_chunk()
+
+    slow = SlowTool()
+    registry = ToolRegistry()
+    registry.register(slow)
+    llm = TwoLLM()
+    tts = FakeTTS()
+    player = FakePlayer()
+    speech = chunk_bytes(0.3)
+    zero = chunk_bytes(0.0)
+    chunks = (
+        [zero] + [speech] * 4 + [zero] * 4            # initial command
+        + [zero]                                  # monitor wake trigger
+        + [speech] * 3 + [zero] * 4               # monitor command "стоп"
+    )
+    assistant = VoiceAssistant(
+        mic=TimedMic(chunks),
+        wake=FakeWake(triggers=2),
+        stt=SequenceSTT(["запусти долгую задачу", "стоп"]),
+        tts=tts,
+        player=player,
+        agent=Agent(llm, registry),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        agent_interrupt_monitor=True,
+    )
+    assert assistant.run_once() is True
+    assert slow.cancelled is True
+    assert slow.started.is_set()
+    assert llm.calls == 1
+    assert tts.texts == []
+    assert player.played == []
 
 
 def test_voice_should_continue_stops_listening():

@@ -34,11 +34,11 @@ Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instanc
 
 **Auto-hide/fade (`desktop.indicator_auto_hide`, default true):** the indicator appears with a short fade on every state change (listening/thinking/acting/speaking/paused/error) and, when returning to `waiting_wake`, stays briefly (`desktop.indicator_hide_delay_ms`, default 1200 ms) then fades out smoothly (`desktop.indicator_fade_ms`, default 450 ms) and hides. `paused` and `error` stay visible. Disable the option to keep the indicator permanently visible. The same checkbox is in Settings → Система, and the `settings` tool accepts `desktop.indicator_auto_hide`, `desktop.indicator_opacity`, `desktop.indicator_width`.
 
-States (`desktop/state.py`):
+States (`desktop/state.py`): the `waiting_wake` label is built from the configured wake phrase (`wake.vosk.phrase`), e.g. «Жду «Джарвис»», and is refreshed immediately after settings are saved.
 
 | State | Russian label | Color | Meaning |
 |---|---|---|---|
-| `waiting_wake` | Жду «Алиса» | blue `#4a90d9` | Listening for the wake phrase |
+| `waiting_wake` | Жду «<кодовое слово>» (по умолчанию «Алиса») | blue `#4a90d9` | Listening for the wake phrase |
 | `listening` | Слушаю… | green `#2ecc71` | Recording the command, or a barge-in/confirmation answer |
 | `thinking` | Думаю… | orange `#f39c12` | Speech recognition / LLM request / after a tool result |
 | `acting` | Выполняю: <tool> | purple `#9b59b6` | Tool executing (Russian labels for known tools) |
@@ -68,16 +68,20 @@ While the answer is spoken, TTS playback runs in a worker thread and the microph
 - Background notifications played from other threads are also stopped when the wake phrase is detected in the listening loop.
 - The system prompt instructs the model never to say the wake word in answers to avoid self-interruption.
 
+**During a running task** (`agent_interrupt_monitor=True` in `build_voice_assistant`): while the agent is thinking or executing tools, a monitor thread keeps the microphone open with Vosk. «<wake>, стоп» cancels the current task (`TaskCancelled`; shell/OpenCode/browser operations get `cancel()`), «<wake>, ещё нужно …» adds a supplement to the running task without cancelling it, and «<wake>, не надо … вместо этого сделай …» interrupts the current step and injects a correction (see `docs/ARCHITECTURE.md`).
+
 ## Settings dialog
 
 `SettingsDialog` (`desktop/settings_dialog.py`) tabs:
 
-1. **LLM** — provider (`opencode`, `openrouter`, `local`), model, Base URL, API key (password field) per provider; session context window in tokens; compaction threshold %.
+1. **LLM** — provider (`opencode`, `openrouter`, `local`), model and Base URL selects with presets (editable for custom IDs), API key (password field) per provider; max actions per request (`llm.max_steps`, 1–200, default 30); reasoning effort select (`llm.reasoning_effort`: авто / minimal / low / medium / high / max, default low); session context window in tokens; compaction threshold %.
 2. **Распознавание речи** — `local_whisper` (model, device, compute type, language) or `openai` (Base URL, model, language, key).
 3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `piper` (voice, model dir, CPU/CUDA, speed), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice). Piper is the fast local CPU option (~2× real time, ~60 MB voice, noticeably better than SAPI and far lighter than VoxCPM2).
 4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
 5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated), indicator width (180–460 px), indicator opacity slider (25–100 %), checkbox «Показывать индикатор при изменении состояния и плавно скрывать в ожидании».
 6. **О программе** — version and hints.
+
+Enumerable options are selects (`QComboBox`) with valid choices: Whisper models/devices/compute types/languages, MacVox voices fetched from the server's `/api/voices`, Piper voices with installed markers, installed Windows SAPI voices, OpenAI TTS voices/models, VoxCPM2 modes/devices, reasoning efforts; model IDs/Base URL use editable combos with presets and hints. Free-text fields remain only for genuinely free-form values (wake phrase, aliases, description, paths). The current wake phrase drives the indicator/tray/log waiting label.
 
 Saving merges into `config.toml` via tomlkit (comments/unrelated sections preserved); non-empty key fields are written only to local `.env` and applied to `os.environ`; empty key fields never erase secrets. The controller reloads config, restarts hotkey monitoring and the voice service, and shows a tray notification.
 

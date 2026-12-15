@@ -6,6 +6,8 @@ import locale
 import os
 import re
 import subprocess
+import threading
+import time
 from typing import Any
 
 from .base import Tool, ToolResult
@@ -61,6 +63,16 @@ class ShellTool(Tool):
         super().__init__(options)
         self.default_timeout = int(self.options.get("timeout_s", 60))
         self.max_output_chars = int(self.options.get("max_output_chars", 8000))
+        self._cancel_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._current_proc: subprocess.Popen[bytes] | None = None
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        with self._proc_lock:
+            proc = self._current_proc
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc)
 
     def requires_confirmation(self, args: dict[str, Any]) -> str | None:
         command = str(args.get("command", ""))
@@ -76,25 +88,86 @@ class ShellTool(Tool):
         workdir = None
         if cwd:
             workdir = os.path.expandvars(os.path.expanduser(cwd))
+        self._cancel_event.clear()
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        with self._proc_lock:
+            self._current_proc = proc
         try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=workdir,
-                capture_output=True,
-                timeout=timeout,
-            )
-            code = proc.returncode
-            stdout = _decode(proc.stdout)
-            stderr = _decode(proc.stderr)
-        except subprocess.TimeoutExpired as exc:
-            stdout = _decode(exc.stdout or b"")
-            stderr = _decode(exc.stderr or b"")
+            deadline = time.monotonic() + timeout
+            while True:
+                if self._cancel_event.is_set():
+                    _kill_process_tree(proc)
+                    stdout_b, stderr_b = _communicate_quiet(proc)
+                    return ToolResult(
+                        text=_format_result(
+                            None,
+                            _decode(stdout_b),
+                            _decode(stderr_b),
+                            self.max_output_chars,
+                            prefix="Cancelled by user.",
+                        ),
+                        is_error=True,
+                    )
+                try:
+                    stdout_b, stderr_b = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        _kill_process_tree(proc)
+                        stdout_b, stderr_b = _communicate_quiet(proc)
+                        return ToolResult(
+                            text=_format_result(
+                                None,
+                                _decode(stdout_b),
+                                _decode(stderr_b),
+                                self.max_output_chars,
+                                prefix=f"Timed out after {timeout}s.",
+                            ),
+                            is_error=True,
+                        )
             return ToolResult(
-                text=_format_result(None, stdout, stderr, self.max_output_chars, prefix=f"Timed out after {timeout}s."),
-                is_error=True,
+                text=_format_result(proc.returncode, _decode(stdout_b), _decode(stderr_b), self.max_output_chars)
             )
-        return ToolResult(text=_format_result(code, stdout, stderr, self.max_output_chars))
+        finally:
+            with self._proc_lock:
+                self._current_proc = None
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _communicate_quiet(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    try:
+        out, err = proc.communicate(timeout=2)
+        return out or b"", err or b""
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        return b"", b""
 
 
 def _truncate(text: str, limit: int) -> str:

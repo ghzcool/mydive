@@ -107,7 +107,8 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "llm.openrouter.base_url": _nonempty_str,
     "llm.local.model": _nonempty_str,
     "llm.local.base_url": _nonempty_str,
-    "llm.max_steps": _int_range(1, 50),
+    "llm.max_steps": _int_range(1, 200),
+    "llm.reasoning_effort": _enum("", "minimal", "low", "medium", "high", "max"),
     "llm.max_history_messages": _int_range(10, 500),
     "llm.context_window_tokens": _int_range(2000, 2000000),
     "llm.compact_at_ratio": _float_range(0.3, 0.95),
@@ -194,7 +195,9 @@ class SettingsTool(Tool):
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
         "voice.speak_replies (bool); voice.language; llm.active; llm.opencode.model; llm.openrouter.model; "
-        "llm.local.model; llm.local.base_url; llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
+        "llm.local.model; llm.local.base_url; llm.max_steps (1-200, actions budget per request); "
+        "llm.reasoning_effort (''|minimal|low|medium|high|max — lower means faster/less thinking); "
+        "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
         "stt.active; stt.local_whisper.model; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
@@ -250,6 +253,8 @@ class SettingsTool(Tool):
                 "active": llm_active,
                 "model": cfg.get(f"llm.{llm_active}.model", ""),
                 "base_url": cfg.get(f"llm.{llm_active}.base_url", ""),
+                "max_steps": cfg.get("llm.max_steps", 30),
+                "reasoning_effort": cfg.get("llm.reasoning_effort", ""),
                 "context_window_tokens": cfg.get("llm.context_window_tokens", 32000),
                 "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.7),
                 "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),

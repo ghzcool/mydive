@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +107,42 @@ TTS_CHOICES = [
     ("openai", "OpenAI-совместимый API (облако / сервер)"),
     ("sapi", "Windows SAPI (офлайн)"),
 ]
+LANGUAGES = [
+    ("", "Авто (определить язык)"),
+    ("ru", "Русский"),
+    ("en", "English"),
+    ("de", "Deutsch"),
+    ("fr", "Français"),
+    ("es", "Español"),
+    ("it", "Italiano"),
+    ("uk", "Українська"),
+    ("tr", "Türkçe"),
+    ("zh", "中文"),
+    ("ja", "日本語"),
+]
+WHISPER_MODELS = [
+    ("tiny", "tiny — самый быстрый"),
+    ("base", "base — быстрый"),
+    ("small", "small — рекомендуется"),
+    ("medium", "medium — точнее, медленнее"),
+    ("large-v3-turbo", "large-v3-turbo"),
+    ("large-v3", "large-v3 — максимальное качество"),
+]
+PIPER_VOICES = [
+    ("ru_RU-irina-medium", "ru_RU-irina-medium — Ирина (женский)"),
+    ("ru_RU-dmitri-medium", "ru_RU-dmitri-medium — Дмитрий (мужской)"),
+    ("ru_RU-denis-medium", "ru_RU-denis-medium — Денис"),
+    ("ru_RU-ruslan-medium", "ru_RU-ruslan-medium — Руслан"),
+]
+OPENAI_TTS_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
+REASONING_CHOICES = [
+    ("", "Авто (по умолчанию модели)"),
+    ("minimal", "minimal — минимум размышлений"),
+    ("low", "low — быстро"),
+    ("medium", "medium"),
+    ("high", "high — глубже"),
+    ("max", "max — максимум"),
+]
 
 
 class SettingsDialog(QDialog):
@@ -113,23 +152,16 @@ class SettingsDialog(QDialog):
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
         self.setWindowTitle("Настройки MyDive")
-        self.resize(680, 620)
+        self.resize(700, 650)
+        self._sapi_cache: list[str] | None = None
+        self._key_fields: list[tuple[str, str, str, QLineEdit]] = []
+        self._llm_pages: dict[str, Any] = {}
+        self._stt_pages: dict[str, Any] = {}
+        self._tts_pages: dict[str, Any] = {}
 
         root_layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
         root_layout.addWidget(self.tabs)
-
-        self._key_fields: list[tuple[str, str, str, QLineEdit]] = []
-        self._llm_combo = QComboBox(self)
-        self._llm_stack = QStackedWidget(self)
-        self._llm_pages: dict[str, dict[str, Any]] = {}
-        self._stt_combo = QComboBox(self)
-        self._stt_stack = QStackedWidget(self)
-        self._stt_pages: dict[str, dict[str, Any]] = {}
-        self._tts_combo = QComboBox(self)
-        self._tts_stack = QStackedWidget(self)
-        self._tts_pages: dict[str, dict[str, Any]] = {}
-
         self._build_llm_tab()
         self._build_stt_tab()
         self._build_tts_tab()
@@ -137,10 +169,7 @@ class SettingsDialog(QDialog):
         self._build_system_tab()
         self._build_about_tab()
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
-            self,
-        )
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
         save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
         if save_button is not None:
             save_button.setText("Сохранить")
@@ -171,16 +200,49 @@ class SettingsDialog(QDialog):
         return edit
 
     def _combo(self, choices: list[tuple[str, str]], current: Any) -> QComboBox:
+        """Non-editable select; keeps the current value selectable even if unknown."""
         combo = QComboBox(self)
         for value, label in choices:
             combo.addItem(label, value)
         current_str = "" if current is None else str(current)
         index = combo.findData(current_str)
         if index < 0:
-            combo.addItem(current_str or "(по умолчанию)", current_str)
+            combo.addItem(f"{current_str} (текущее)" if current_str else "(по умолчанию)", current_str)
             index = combo.count() - 1
         combo.setCurrentIndex(index)
         return combo
+
+    def _editable_combo(self, values: list[str], current: Any) -> QComboBox:
+        """Dropdown with valid presets; allows a custom value via typing (with hint tooltip)."""
+        combo = QComboBox(self)
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.setToolTip("Выберите значение из списка или введите своё.")
+        current_str = "" if current is None else str(current).strip()
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for value in [current_str, *values]:
+            text = str(value).strip()
+            if text and text not in seen:
+                seen.add(text)
+                ordered.append(text)
+        for text in ordered:
+            combo.addItem(text, text)
+        if current_str and combo.findText(current_str) < 0:
+            combo.setEditText(current_str)
+        elif current_str:
+            combo.setCurrentText(current_str)
+        return combo
+
+    def _text_of(self, widget: Any) -> str:
+        if isinstance(widget, QComboBox):
+            return widget.currentText().strip()
+        return widget.text().strip()
+
+    @staticmethod
+    def _data_of(combo: QComboBox) -> str:
+        data = combo.currentData()
+        return "" if data is None else str(data)
 
     def _key_edit(self, category: str, provider: str) -> QLineEdit:
         env_name = str(self._val(category, provider, "api_key_env") or "")
@@ -193,15 +255,39 @@ class SettingsDialog(QDialog):
         self._key_fields.append((category, provider, env_name, edit))
         return edit
 
-    def _provider_tab(
-        self,
-        title: str,
-        choices: list[tuple[str, str]],
-        active: str,
-        pages: dict[str, dict[str, Any]],
-        builder,
-        hint: str,
-    ) -> QWidget:
+    @staticmethod
+    def _fetch_macvox_voices(base_url: str) -> list[str]:
+        url = base_url.rstrip("/") + "/api/voices"
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+            voices = payload.get("voices", []) if isinstance(payload, dict) else []
+            return [str(v.get("name")) for v in voices if isinstance(v, dict) and v.get("name")]
+        except Exception:  # noqa: BLE001 - server may be offline; keep current/default voice
+            return []
+
+    def _sapi_voice_names(self) -> list[str]:
+        if self._sapi_cache is not None:
+            return self._sapi_cache
+        names: list[str] = []
+        try:
+            script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                timeout=8,
+            )
+            names = [line.strip() for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+        except Exception:  # noqa: BLE001
+            names = []
+        self._sapi_cache = names
+        return names
+
+    def _provider_tab(self, title, choices, active, pages, builder, hint) -> QWidget:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -226,56 +312,65 @@ class SettingsDialog(QDialog):
             pages[value] = builder(page, form, value)
             stack.addWidget(page)
         stack.setCurrentIndex(index)
-
-        def _changed(i: int) -> None:
-            stack.setCurrentIndex(i)
-
-        combo.currentIndexChanged.connect(_changed)
-        # Expose combo/stack through the pages dict convention used by _build_* methods.
-        pages["__combo__"] = combo  # type: ignore[assignment]
-        pages["__stack__"] = stack  # type: ignore[assignment]
+        combo.currentIndexChanged.connect(lambda i: stack.setCurrentIndex(i))
+        pages["__combo__"] = combo
+        pages["__stack__"] = stack
         return tab
 
     # --- tabs -----------------------------------------------------------
     def _build_llm_tab(self) -> None:
+        model_presets = {
+            "opencode": ["deepseek-v4.1-flash"],
+            "openrouter": [
+                "deepseek/deepseek-v4.1-flash",
+                "deepseek/deepseek-v4-pro",
+                "deepseek/deepseek-v4-flash",
+                "deepseek/deepseek-chat",
+            ],
+            "local": ["qwen/qwen3.6-35b-a3b"],
+        }
+        url_presets = {
+            "opencode": ["https://opencode.ai/inference/go/openai/v1"],
+            "openrouter": ["https://openrouter.ai/api/v1"],
+            "local": ["http://127.0.0.1:1234/v1", "http://127.0.0.1:11434/v1", "http://127.0.0.1:8000/v1"],
+        }
+
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
-            model = self._line(self._val("llm", value, "model"))
-            base_url = self._line(self._val("llm", value, "base_url"))
+            model = self._editable_combo(model_presets[value], self._val("llm", value, "model"))
+            base_url = self._editable_combo(url_presets[value], self._val("llm", value, "base_url"))
             api_key = self._key_edit("llm", value)
             form.addRow("Модель:", model)
             form.addRow("Base URL:", base_url)
             form.addRow("API-ключ:", api_key)
             if value == "opencode":
-                note = QLabel(
-                    "Ключ подписки OpenCode Go хранится в локальном .env (переменная OPENCODE_API_KEY) и не попадает в git.",
-                    page,
-                )
-                note.setWordWrap(True)
-                note.setStyleSheet("color: #666;")
-                form.addRow("", note)
+                note_text = "Ключ подписки OpenCode Go хранится в локальном .env (OPENCODE_API_KEY) и не попадает в git."
             elif value == "local":
-                note = QLabel(
-                    "Любой локальный OpenAI-совместимый сервер: LM Studio, vLLM, Ollama и т.п. Ключ обычно не нужен.",
-                    page,
-                )
-                note.setWordWrap(True)
-                note.setStyleSheet("color: #666;")
-                form.addRow("", note)
+                note_text = "Локальный OpenAI-совместимый сервер (LM Studio, vLLM, Ollama). Ключ обычно не нужен."
+            else:
+                note_text = "Ключ OpenRouter хранится в локальном .env (OPENROUTER_API_KEY)."
+            note = QLabel(note_text, page)
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #666;")
+            form.addRow("", note)
             return {"model": model, "base_url": base_url, "api_key": api_key}
 
         active = str(self.cfg.get("llm.active", "opencode") or "opencode")
         tab = self._provider_tab(
-            "Провайдер LLM:",
-            LLM_CHOICES,
-            active,
-            self._llm_pages,
-            builder,
+            "Провайдер LLM:", LLM_CHOICES, active, self._llm_pages, builder,
             "Выберите, какая языковая модель выполняет команды. Настройки каждого провайдера сохраняются отдельно.",
         )
-        self._llm_combo = self._llm_pages["__combo__"]  # type: ignore[assignment]
-        self._llm_stack = self._llm_pages["__stack__"]  # type: ignore[assignment]
+        self._llm_combo = self._llm_pages["__combo__"]
+        self._llm_stack = self._llm_pages["__stack__"]
         context_form = QFormLayout()
         context_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._max_steps = QSpinBox(tab)
+        self._max_steps.setRange(1, 200)
+        self._max_steps.setValue(int(self.cfg.get("llm.max_steps", 30)))
+        self._max_steps.setToolTip("Сколько шагов (запросов к LLM и вызовов инструментов) разрешено на одну команду.")
+        self._reasoning_effort = self._combo(
+            REASONING_CHOICES, str(self.cfg.get("llm.reasoning_effort", "low") or "")
+        )
+        self._reasoning_effort.setToolTip("Меньше — быстрее ответ, больше — глубже рассуждения.")
         self._context_window = QSpinBox(tab)
         self._context_window.setRange(2000, 2000000)
         self._context_window.setSingleStep(1000)
@@ -286,12 +381,14 @@ class SettingsDialog(QDialog):
         self._compact_ratio.setSingleStep(5)
         self._compact_ratio.setSuffix(" %")
         self._compact_ratio.setValue(int(round(float(self.cfg.get("llm.compact_at_ratio", 0.7)) * 100)))
+        context_form.addRow("Максимум действий за запрос:", self._max_steps)
+        context_form.addRow("Усилие размышления (reasoning):", self._reasoning_effort)
         context_form.addRow("Окно контекста сессии:", self._context_window)
         context_form.addRow("Сжимать сессию при заполнении:", self._compact_ratio)
         tab.layout().addLayout(context_form)
         context_note = QLabel(
-            "Заполнение сессии показывается полосой в индикаторе и в меню трея. "
-            "При достижении порога старые сообщения автоматически суммируются, а сохранённая память подставляется заново.",
+            "Заполнение сессии показывается полосой в индикаторе и в меню трея. При достижении порога старые сообщения "
+            "автоматически суммируются, а сохранённая память подставляется заново.",
             tab,
         )
         context_note.setWordWrap(True)
@@ -302,7 +399,7 @@ class SettingsDialog(QDialog):
     def _build_stt_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
             if value == "local_whisper":
-                model = self._line(self._val("stt", value, "model"))
+                model = self._combo(WHISPER_MODELS, self._val("stt", value, "model"))
                 device = self._combo(
                     [("auto", "Авто (CUDA, если доступна)"), ("cuda", "CUDA (GPU)"), ("cpu", "CPU")],
                     self._val("stt", value, "device"),
@@ -311,28 +408,24 @@ class SettingsDialog(QDialog):
                     [("auto", "Авто"), ("float16", "float16"), ("int8", "int8")],
                     self._val("stt", value, "compute_type"),
                 )
-                language = self._line(self._val("stt", value, "language"))
+                language = self._combo(LANGUAGES, self._val("stt", value, "language"))
                 form.addRow("Модель:", model)
                 form.addRow("Устройство:", device)
                 form.addRow("Тип вычислений:", compute)
-                form.addRow("Язык (пусто = авто):", language)
-                note = QLabel(
-                    "Локальный faster-whisper. Модель скачивается при первом запуске в models/whisper. "
-                    "Примеры: small, medium, large-v3-turbo.",
-                    page,
-                )
+                form.addRow("Язык:", language)
+                note = QLabel("Локальный faster-whisper; модель скачивается при первом запуске в models/whisper.", page)
                 note.setWordWrap(True)
                 note.setStyleSheet("color: #666;")
                 form.addRow("", note)
-                return {
-                    "model": model,
-                    "device": device,
-                    "compute_type": compute,
-                    "language": language,
-                }
-            base_url = self._line(self._val("stt", value, "base_url"))
-            model = self._line(self._val("stt", value, "model"))
-            language = self._line(self._val("stt", value, "language"))
+                return {"model": model, "device": device, "compute_type": compute, "language": language}
+            base_url = self._editable_combo(
+                ["https://api.openai.com/v1", "http://127.0.0.1:8000/v1"], self._val("stt", value, "base_url")
+            )
+            model = self._combo(
+                [("whisper-1", "whisper-1"), ("gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe"), ("gpt-4o-transcribe", "gpt-4o-transcribe")],
+                self._val("stt", value, "model"),
+            )
+            language = self._combo(LANGUAGES, self._val("stt", value, "language"))
             api_key = self._key_edit("stt", value)
             form.addRow("Base URL:", base_url)
             form.addRow("Модель:", model)
@@ -342,58 +435,63 @@ class SettingsDialog(QDialog):
 
         active = str(self.cfg.get("stt.active", "local_whisper") or "local_whisper")
         tab = self._provider_tab(
-            "Распознавание речи:",
-            STT_CHOICES,
-            active,
-            self._stt_pages,
-            builder,
-            "Модуль «голос → текст». Можно использовать локальный faster-whisper или OpenAI-совместимый сервис.",
+            "Распознавание речи:", STT_CHOICES, active, self._stt_pages, builder,
+            "Модуль «голос → текст». Локальный faster-whisper или OpenAI-совместимый сервис.",
         )
-        self._stt_combo = self._stt_pages["__combo__"]  # type: ignore[assignment]
-        self._stt_stack = self._stt_pages["__stack__"]  # type: ignore[assignment]
+        self._stt_combo = self._stt_pages["__combo__"]
+        self._stt_stack = self._stt_pages["__stack__"]
         self.tabs.addTab(tab, "Распознавание речи")
 
     def _build_tts_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
             if value == "macvox":
-                base_url = self._line(self._val("tts", value, "base_url"))
-                voice = self._line(self._val("tts", value, "voice"))
-                mode = self._line(self._val("tts", value, "mode"))
-                fmt = self._combo(
-                    [(x, x) for x in ("wav", "mp3", "flac", "ogg", "opus", "m4a")],
-                    self._val("tts", value, "format"),
-                )
+                base_text = str(self._val("tts", value, "base_url"))
+                base_url = self._editable_combo(["http://10.100.1.77:8080"], base_text)
+                current_voice = str(self._val("tts", value, "voice") or "hazel")
+                voices = self._fetch_macvox_voices(base_text)
+                for fallback in (current_voice, "hazel"):
+                    if fallback not in voices:
+                        voices.append(fallback)
+                voice = self._combo([(v, v) for v in voices], current_voice)
+                mode = self._combo([("clone", "clone (клон голоса)"), ("design", "design (описание голоса)")], self._val("tts", value, "mode"))
+                fmt = self._combo([(x, x) for x in ("wav", "mp3", "flac", "ogg", "opus", "m4a")], self._val("tts", value, "format"))
                 api_key = self._key_edit("tts", value)
                 form.addRow("Base URL:", base_url)
-                form.addRow("Голос:", voice)
+                form.addRow("Голос (с сервера MacVox):", voice)
                 form.addRow("Режим:", mode)
                 form.addRow("Формат:", fmt)
                 form.addRow("API-ключ (необязательно):", api_key)
+                hint = "Список голосов загружается с сервера MacVox; при недоступности доступен текущий голос/hazel."
+                note = QLabel(hint, page)
+                note.setWordWrap(True)
+                note.setStyleSheet("color: #666;")
+                form.addRow("", note)
                 return {"base_url": base_url, "voice": voice, "mode": mode, "format": fmt, "api_key": api_key}
             if value == "voxcpm2":
-                script = self._line(self._val("tts", value, "script_path"))
-                mode = self._combo(
-                    [("", "По умолчанию из скрипта"), ("design", "design"), ("reference", "reference")],
-                    self._val("tts", value, "mode"),
+                script = self._editable_combo(
+                    ["~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1"],
+                    self._val("tts", value, "script_path"),
                 )
-                device = self._combo(
-                    [("", "По умолчанию из скрипта"), ("cuda", "cuda"), ("cpu", "cpu")],
-                    self._val("tts", value, "device"),
-                )
+                mode = self._combo([("", "По умолчанию из скрипта"), ("design", "design"), ("reference", "reference")], self._val("tts", value, "mode"))
+                device = self._combo([("", "По умолчанию из скрипта"), ("cuda", "cuda"), ("cpu", "cpu")], self._val("tts", value, "device"))
                 description = self._line(self._val("tts", value, "description"))
+                description.setPlaceholderText("Например: спокойный женский голос, чёткая дикция")
                 form.addRow("Скрипт VoxCPM2:", script)
                 form.addRow("Режим:", mode)
                 form.addRow("Устройство:", device)
                 form.addRow("Описание голоса:", description)
-                note = QLabel("Локальный VoxCPM2 через существующий скрипт speak-text-vox. Требует установленный runtime.", page)
+                note = QLabel("Локальный VoxCPM2 через скрипт speak-text-vox. Требует установленный runtime.", page)
                 note.setWordWrap(True)
                 note.setStyleSheet("color: #666;")
                 form.addRow("", note)
                 return {"script_path": script, "mode": mode, "device": device, "description": description}
             if value == "openai":
-                base_url = self._line(self._val("tts", value, "base_url"))
-                model = self._line(self._val("tts", value, "model"))
-                voice = self._line(self._val("tts", value, "voice"))
+                base_url = self._editable_combo(["https://api.openai.com/v1"], self._val("tts", value, "base_url"))
+                model = self._combo(
+                    [("gpt-4o-mini-tts", "gpt-4o-mini-tts"), ("tts-1", "tts-1"), ("tts-1-hd", "tts-1-hd")],
+                    self._val("tts", value, "model"),
+                )
+                voice = self._combo([(v, v) for v in OPENAI_TTS_VOICES], self._val("tts", value, "voice"))
                 api_key = self._key_edit("tts", value)
                 form.addRow("Base URL:", base_url)
                 form.addRow("Модель:", model)
@@ -401,43 +499,36 @@ class SettingsDialog(QDialog):
                 form.addRow("API-ключ:", api_key)
                 return {"base_url": base_url, "model": model, "voice": voice, "api_key": api_key}
             if value == "piper":
-                voice = self._line(self._val("tts", value, "voice"))
-                voice.setPlaceholderText("ru_RU-irina-medium / ru_RU-dmitri-medium")
-                model_dir = self._line(self._val("tts", value, "model_dir"))
-                device = self._combo(
-                    [("cpu", "CPU (быстро, минимум ресурсов)"), ("cuda", "CUDA (если доступна)")],
-                    self._val("tts", value, "device"),
-                )
+                model_dir_text = str(self._val("tts", value, "model_dir") or "models/piper")
+                voice = self._combo(PIPER_VOICES, self._val("tts", value, "voice"))
+                model_dir = self._editable_combo(["models/piper"], model_dir_text)
+                device = self._combo([("cpu", "CPU (быстро, минимум ресурсов)"), ("cuda", "CUDA (если доступна)")], self._val("tts", value, "device"))
                 length_scale = QDoubleSpinBox(page)
                 length_scale.setRange(0.5, 2.0)
                 length_scale.setDecimals(2)
                 length_scale.setSingleStep(0.05)
                 length_scale.setValue(float(self._val("tts", value, "length_scale")))
+                length_scale.setToolTip("Меньше 1.0 — быстрее речь.")
                 form.addRow("Голос:", voice)
                 form.addRow("Папка моделей:", model_dir)
                 form.addRow("Устройство:", device)
                 form.addRow("Скорость речи (length_scale):", length_scale)
-                note = QLabel(
-                    "Piper — быстрый локальный нейросетевой синтез (ONNX) на CPU: заметно лучше SAPI и намного легче VoxCPM2. "
-                    "Модели скачиваются: python -m mydive download-models piper.",
-                    page,
-                )
+                installed = []
+                resolved_dir = self.cfg.resolve_path(model_dir_text)
+                for vid, _label in PIPER_VOICES:
+                    mark = "✓" if (resolved_dir / f"{vid}.onnx").is_file() else "—"
+                    installed.append(f"{vid}: {mark}")
+                note = QLabel("Piper — быстрый локальный синтез (CPU). Наличие голосов в папке: " + ", ".join(installed), page)
                 note.setWordWrap(True)
                 note.setStyleSheet("color: #666;")
                 form.addRow("", note)
-                return {
-                    "voice": voice,
-                    "model_dir": model_dir,
-                    "device": device,
-                    "length_scale": length_scale,
-                }
+                return {"voice": voice, "model_dir": model_dir, "device": device, "length_scale": length_scale}
             # sapi
-            voice = self._line(self._val("tts", value, "voice"))
-            form.addRow("Голос (пусто = авто):", voice)
-            note = QLabel(
-                "Встроенный синтез Windows (System.Speech), работает офлайн. Для кириллицы автоматически выбирается русский голос.",
-                page,
-            )
+            choices = [("", "Авто (русский голос для кириллицы)")] + [(name, name) for name in self._sapi_voice_names()]
+            current_sapi = str(self._val("tts", value, "voice") or "")
+            voice = self._combo(choices, current_sapi)
+            form.addRow("Голос (установленные в Windows):", voice)
+            note = QLabel("Встроенный синтез Windows (System.Speech), работает офлайн. По умолчанию голос выбирается по языку текста.", page)
             note.setWordWrap(True)
             note.setStyleSheet("color: #666;")
             form.addRow("", note)
@@ -445,15 +536,11 @@ class SettingsDialog(QDialog):
 
         active = str(self.cfg.get("tts.active", "macvox") or "macvox")
         tab = self._provider_tab(
-            "Синтез речи:",
-            TTS_CHOICES,
-            active,
-            self._tts_pages,
-            builder,
+            "Синтез речи:", TTS_CHOICES, active, self._tts_pages, builder,
             "Модуль «текст → голос». Смена провайдера применяется сразу после сохранения и перезапуска ассистента.",
         )
-        self._tts_combo = self._tts_pages["__combo__"]  # type: ignore[assignment]
-        self._tts_stack = self._tts_pages["__stack__"]  # type: ignore[assignment]
+        self._tts_combo = self._tts_pages["__combo__"]
+        self._tts_stack = self._tts_pages["__stack__"]
         self.tabs.addTab(tab, "Синтез речи")
 
     def _build_voice_tab(self) -> None:
@@ -463,41 +550,33 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-
         self._wake_phrase = self._line(self._val("wake", "vosk", "phrase"))
+        self._wake_phrase.setPlaceholderText("например: алиса")
         aliases = self._val("wake", "vosk", "aliases")
-        if isinstance(aliases, (list, tuple)):
-            aliases_text = ", ".join(str(a) for a in aliases)
-        else:
-            aliases_text = str(aliases or "")
+        aliases_text = ", ".join(str(a) for a in aliases) if isinstance(aliases, (list, tuple)) else str(aliases or "")
         self._wake_aliases = self._line(aliases_text)
-        self._wake_model_path = self._line(
-            self._val("wake", "vosk", "model_path")
+        self._wake_aliases.setPlaceholderText("дополнительные варианты, через запятую")
+        self._wake_model_path = self._editable_combo(
+            ["models/vosk-model-small-ru-0.22"], self._val("wake", "vosk", "model_path")
         )
         model_status = QLabel(tab)
-        try:
-            resolved = self.cfg.resolve_path(str(self._wake_model_path.text()))
-            if resolved.exists():
-                model_status.setText(f"Модель найдена: {resolved}")
-                model_status.setStyleSheet("color: #2e7d32;")
-            else:
-                model_status.setText(
-                    "Модель не найдена. Скачайте: uv run python -m mydive download-models"
-                )
-                model_status.setStyleSheet("color: #c62828;")
-        except Exception:  # noqa: BLE001
-            model_status.setText("")
+        resolved = self.cfg.resolve_path(str(self._text_of(self._wake_model_path)))
+        if resolved.exists():
+            model_status.setText(f"Модель найдена: {resolved}")
+            model_status.setStyleSheet("color: #2e7d32;")
+        else:
+            model_status.setText("Модель не найдена. Скачайте: uv run python -m mydive download-models wake")
+            model_status.setStyleSheet("color: #c62828;")
         model_status.setWordWrap(True)
         form.addRow("Кодовое слово:", self._wake_phrase)
         form.addRow("Доп. варианты (через запятую):", self._wake_aliases)
-        form.addRow("Путь к модели Vosk:", self._wake_model_path)
+        form.addRow("Модель распознавания Vosk:", self._wake_model_path)
         form.addRow("", model_status)
 
         self._speak_replies = QCheckBox("Озвучивать ответы ассистента голосом", tab)
         self._speak_replies.setChecked(bool(self.cfg.get("voice.speak_replies", True)))
         form.addRow("", self._speak_replies)
-        self._voice_language = self._line(self.cfg.get("voice.language", ""))
-        self._voice_language.setPlaceholderText("ru (пусто = авто)")
+        self._voice_language = self._combo(LANGUAGES, self.cfg.get("voice.language", ""))
         form.addRow("Язык команд:", self._voice_language)
 
         self._start_timeout_s = QDoubleSpinBox(tab)
@@ -528,10 +607,7 @@ class SettingsDialog(QDialog):
         self._rms_threshold.setValue(float(self.cfg.get("audio.rms_threshold", 0.02)))
         form.addRow("Порог громкости микрофона:", self._rms_threshold)
         layout.addLayout(form)
-        hint = QLabel(
-            "Ассистент постоянно слушает микрофон и ждёт кодовое слово. После него записывает команду до паузы.",
-            tab,
-        )
+        hint = QLabel("Ассистент постоянно слушает микрофон и ждёт кодовое слово; после него записывает команду до паузы.", tab)
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
@@ -548,17 +624,14 @@ class SettingsDialog(QDialog):
         except Exception:  # noqa: BLE001
             self._autostart.setChecked(False)
         layout.addWidget(self._autostart)
-
         note = QLabel(
             "При включении параметр добавляется в автозагрузку текущего пользователя "
-            "(реестр Windows: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run). "
-            "Настройка применяется сразу при сохранении.",
+            "(HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run). Настройка применяется сразу при сохранении.",
             tab,
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #666;")
         layout.addWidget(note)
-
         cmd_label = QLabel(f"Команда запуска:\n{autostart_command(self.config_path)}", tab)
         cmd_label.setWordWrap(True)
         cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -571,8 +644,7 @@ class SettingsDialog(QDialog):
         hotkey_form.addRow("Глобальная горячая клавиша паузы:", self._pause_hotkey)
         layout.addLayout(hotkey_form)
         hotkey_note = QLabel(
-            "Например: ctrl+alt+m, ctrl+shift+space. Клавиша работает из любого приложения. "
-            "Пустое значение отключает горячую клавишу.",
+            "Например: ctrl+alt+m, ctrl+shift+space. Клавиша работает из любого приложения. Пустое значение отключает горячую клавишу.",
             tab,
         )
         hotkey_note.setWordWrap(True)
@@ -586,8 +658,6 @@ class SettingsDialog(QDialog):
         self._indicator_width.setSuffix(" px")
         self._indicator_width.setValue(int(self.cfg.get("desktop.indicator_width", 240)))
         indicator_form.addRow("Ширина индикатора:", self._indicator_width)
-
-        from PySide6.QtWidgets import QSlider
 
         opacity_row = QWidget(tab)
         opacity_layout = QHBoxLayout(opacity_row)
@@ -617,16 +687,12 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         text = QLabel(
             f"<b>MyDive {__version__}</b><br><br>"
-            "Голосовой ассистент для Windows: слушает кодовое слово, распознаёт команду, "
-            "выполняет действия через LLM-агента и инструменты (экран, мышь, клавиатура, "
-            "системные действия, терминал, OpenCode) и отвечает голосом.<br><br>"
-            "Настройки сохраняются в <code>config.toml</code>. API-ключи сохраняются только "
-            "в локальном файле <code>.env</code> (он в .gitignore и не попадает в git).<br><br>"
-            "Индикатор на экране можно перетаскивать мышью; двойной клик открывает настройки. "
-            "Правый клик по индикатору или иконке в трее открывает меню.<br><br>"
-            "Наведите на индикатор: «Жду «Алиса»» — ожидание кодового слова, «Слушаю…» — запись "
-            "команды, «Думаю…» — запрос к LLM, «Выполняю…» — выполнение инструмента, "
-            "«Говорю…» — озвучивание ответа."
+            "Голосовой ассистент для Windows: слушает кодовое слово, распознаёт команду, выполняет действия через "
+            "LLM-агента и инструменты (экран, мышь, клавиатура, браузер, память, настройки, терминал, OpenCode) и отвечает голосом.<br><br>"
+            "Во время выполнения задачи можно сказать: «кодовое слово, стоп» — остановить задачу; "
+            "«кодовое слово, ещё нужно …» — дополнить задачу; «кодовое слово, не надо … вместо этого …» — изменить её.<br><br>"
+            "Настройки сохраняются в <code>config.toml</code>. API-ключи сохраняются только в локальном <code>.env</code>.<br><br>"
+            "Индикатор можно перетаскивать; двойной клик открывает настройки, правый клик — меню (включая «Журнал…»)."
         )
         text.setWordWrap(True)
         text.setTextFormat(Qt.TextFormat.RichText)
@@ -642,14 +708,16 @@ class SettingsDialog(QDialog):
         llm_active = str(self._llm_combo.currentData())
         llm_sections: dict[str, Any] = {
             "active": llm_active,
+            "max_steps": int(self._max_steps.value()),
+            "reasoning_effort": self._data_of(self._reasoning_effort),
             "context_window_tokens": int(self._context_window.value()),
             "compact_at_ratio": round(float(self._compact_ratio.value()) / 100.0, 3),
         }
         for name in ("opencode", "openrouter", "local"):
             page = self._llm_pages[name]
             llm_sections[name] = {
-                "model": page["model"].text().strip(),
-                "base_url": page["base_url"].text().strip(),
+                "model": self._text_of(page["model"]),
+                "base_url": self._text_of(page["base_url"]),
             }
         updates["llm"] = llm_sections
 
@@ -657,16 +725,16 @@ class SettingsDialog(QDialog):
         stt_sections: dict[str, Any] = {"active": stt_active}
         lw = self._stt_pages["local_whisper"]
         stt_sections["local_whisper"] = {
-            "model": lw["model"].text().strip(),
-            "device": str(lw["device"].currentData()),
-            "compute_type": str(lw["compute_type"].currentData()),
-            "language": lw["language"].text().strip(),
+            "model": self._data_of(lw["model"]),
+            "device": self._data_of(lw["device"]),
+            "compute_type": self._data_of(lw["compute_type"]),
+            "language": self._data_of(lw["language"]),
         }
         oa = self._stt_pages["openai"]
         stt_sections["openai"] = {
-            "base_url": oa["base_url"].text().strip(),
-            "model": oa["model"].text().strip(),
-            "language": oa["language"].text().strip(),
+            "base_url": self._text_of(oa["base_url"]),
+            "model": self._data_of(oa["model"]),
+            "language": self._data_of(oa["language"]),
         }
         updates["stt"] = stt_sections
 
@@ -674,31 +742,31 @@ class SettingsDialog(QDialog):
         tts_sections: dict[str, Any] = {"active": tts_active}
         mac = self._tts_pages["macvox"]
         tts_sections["macvox"] = {
-            "base_url": mac["base_url"].text().strip(),
-            "voice": mac["voice"].text().strip(),
-            "mode": mac["mode"].text().strip(),
-            "format": str(mac["format"].currentData()),
+            "base_url": self._text_of(mac["base_url"]),
+            "voice": self._data_of(mac["voice"]),
+            "mode": self._data_of(mac["mode"]),
+            "format": self._data_of(mac["format"]),
         }
         vox = self._tts_pages["voxcpm2"]
         tts_sections["voxcpm2"] = {
-            "script_path": vox["script_path"].text().strip(),
-            "mode": str(vox["mode"].currentData()),
-            "device": str(vox["device"].currentData()),
+            "script_path": self._text_of(vox["script_path"]),
+            "mode": self._data_of(vox["mode"]),
+            "device": self._data_of(vox["device"]),
             "description": vox["description"].text().strip(),
         }
         toa = self._tts_pages["openai"]
         tts_sections["openai"] = {
-            "base_url": toa["base_url"].text().strip(),
-            "model": toa["model"].text().strip(),
-            "voice": toa["voice"].text().strip(),
+            "base_url": self._text_of(toa["base_url"]),
+            "model": self._data_of(toa["model"]),
+            "voice": self._data_of(toa["voice"]),
         }
         sapi = self._tts_pages["sapi"]
-        tts_sections["sapi"] = {"voice": sapi["voice"].text().strip()}
+        tts_sections["sapi"] = {"voice": self._data_of(sapi["voice"])}
         piper = self._tts_pages["piper"]
         tts_sections["piper"] = {
-            "voice": piper["voice"].text().strip(),
-            "model_dir": piper["model_dir"].text().strip(),
-            "device": str(piper["device"].currentData()),
+            "voice": self._data_of(piper["voice"]),
+            "model_dir": self._text_of(piper["model_dir"]),
+            "device": self._data_of(piper["device"]),
             "length_scale": round(float(piper["length_scale"].value()), 3),
         }
         updates["tts"] = tts_sections
@@ -708,12 +776,12 @@ class SettingsDialog(QDialog):
             "vosk": {
                 "phrase": self._wake_phrase.text().strip(),
                 "aliases": aliases,
-                "model_path": self._wake_model_path.text().strip(),
+                "model_path": self._text_of(self._wake_model_path),
             }
         }
         updates["voice"] = {
             "speak_replies": bool(self._speak_replies.isChecked()),
-            "language": self._voice_language.text().strip(),
+            "language": self._data_of(self._voice_language),
         }
         updates["audio"] = {
             "start_timeout_s": float(self._start_timeout_s.value()),
@@ -728,14 +796,12 @@ class SettingsDialog(QDialog):
             "indicator_opacity": round(float(self._indicator_opacity.value()) / 100.0, 2),
             "indicator_auto_hide": bool(self._indicator_auto_hide.isChecked()),
         }
-
         for category, provider, env_name, edit in self._key_fields:
             text = edit.text().strip()
             if text and env_name:
                 env_updates[env_name] = text
                 section = updates.setdefault(category, {}).setdefault(provider, {})
                 section["api_key_env"] = env_name
-                # Preserve existing active for categories not overwritten above.
         return updates, env_updates
 
     @staticmethod
@@ -743,24 +809,24 @@ class SettingsDialog(QDialog):
         llm = updates["llm"]
         active = llm["active"]
         if not llm[active].get("model") or not llm[active].get("base_url"):
-            return "Укажите модель и Base URL для выбранного провайдера LLM."
+            return "Выберите модель и Base URL для выбранного провайдера LLM."
         stt = updates["stt"]
         active = stt["active"]
         if active == "local_whisper":
             if not stt[active].get("model"):
-                return "Укажите модель faster-whisper."
+                return "Выберите модель faster-whisper."
         elif not stt[active].get("model") or not stt[active].get("base_url"):
-            return "Укажите модель и Base URL для выбранного провайдера распознавания речи."
+            return "Выберите модель и Base URL для выбранного провайдера распознавания речи."
         tts = updates["tts"]
         active = tts["active"]
         if active == "macvox" and not tts[active].get("base_url"):
             return "Укажите Base URL сервера MacVox."
         if active == "voxcpm2" and not tts[active].get("script_path"):
-            return "Укажите путь к скрипту VoxCPM2."
+            return "Выберите путь к скрипту VoxCPM2."
         if active == "openai" and (not tts[active].get("model") or not tts[active].get("base_url")):
-            return "Укажите модель и Base URL для выбранного провайдера синтеза речи."
+            return "Выберите модель и Base URL для провайдера синтеза речи."
         if active == "piper" and (not tts[active].get("voice") or not tts[active].get("model_dir")):
-            return "Укажите голос Piper и папку моделей."
+            return "Выберите голос Piper и папку моделей."
         if not updates["wake"]["vosk"].get("phrase"):
             return "Укажите кодовое слово для пробуждения."
         hotkey_spec = str(updates.get("desktop", {}).get("pause_hotkey", "") or "").strip()
@@ -772,7 +838,6 @@ class SettingsDialog(QDialog):
         phrase_norm = str(updates["wake"]["vosk"].get("phrase", "")).strip().lower()
         aliases = [str(a).strip().lower() for a in updates["wake"]["vosk"].get("aliases", []) if str(a).strip()]
         if aliases and phrase_norm not in aliases:
-            # Keep the primary phrase first so the indicator/UI reflects what is actually active.
             updates["wake"]["vosk"]["aliases"] = [phrase_norm] + [a for a in aliases if a != phrase_norm]
         return None
 
@@ -787,17 +852,11 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Настройки MyDive", f"Не удалось сохранить настройки:\n{exc}")
             return
-        # Config.load_dotenv does not override existing environment values, so apply
-        # freshly entered keys directly for this process as well.
         for key, value in env_updates.items():
             if str(value).strip():
                 os.environ[key] = str(value)
         try:
             set_autostart(bool(self._autostart.isChecked()), self.config_path)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self,
-                "Настройки MyDive",
-                f"Настройки сохранены, но не удалось изменить автозапуск:\n{exc}",
-            )
+            QMessageBox.warning(self, "Настройки MyDive", f"Настройки сохранены, но не удалось изменить автозапуск:\n{exc}")
         super().accept()

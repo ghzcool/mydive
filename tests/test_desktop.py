@@ -12,6 +12,8 @@ from mydive.desktop.state import STATES, display_text, state_info
 
 def test_state_labels():
     assert display_text("waiting_wake") == "Жду «Алиса»"
+    assert display_text("waiting_wake", "", "джарвис") == "Жду «Джарвис»"
+    assert display_text("waiting_wake", "", "  мой  ассистент ") == "Жду «Мой ассистент»"
     assert display_text("listening") == "Слушаю…"
     assert display_text("thinking") == "Думаю…"
     assert display_text("acting") == "Выполняю…"

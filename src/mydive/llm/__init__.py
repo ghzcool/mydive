@@ -20,7 +20,8 @@ def create_llm(cfg: Config, name: str | None = None) -> LLMClient:
     """Create the active LLM provider from configuration."""
     active = name or str(cfg.get("llm.active", "opencode"))
     section = f"llm.{active}" if ":" not in active else "llm.custom"
-    options = cfg.section(section)
+    options = dict(cfg.section(section))
+    options.setdefault("reasoning_effort", cfg.get("llm.reasoning_effort", ""))
     return load_provider("llm", active, options, BUILTINS)
 
 

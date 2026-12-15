@@ -55,6 +55,9 @@ class Tool(ABC):
     def close(self) -> None:
         """Release external resources held by the tool (no-op by default)."""
 
+    def cancel(self) -> None:
+        """Abort the currently running invocation if the tool supports cancellation."""
+
 
 class ToolRegistry:
     """Holds tools, produces LLM schemas and dispatches calls."""

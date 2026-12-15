@@ -57,6 +57,15 @@ Playwright automation of installed Chrome/Edge with a persistent profile (`.mydi
   - `text`, `click` (`selector` or `text`), `fill` (`selector`, `value`, `press_enter`), `press` (`key`), `page_screenshot` (returns JPEG attachment).
   - `close` closes the current tab; `close_browser` shuts the browser down. `Tool.close()` also closes it on reload/exit.
 
+### Task control while the agent is working
+
+While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase (parallel to LLM/tool work):
+
+- «<wake>, стоп» → `Agent.request_cancel()`: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting.
+- «<wake>, ещё нужно …» → `Agent.inject_user_message(text, interrupt=False)`: queued as a supplement and drained before the next LLM step (or before a final answer is accepted); the current tool keeps running.
+- «<wake>, не надо … вместо этого сделай …» → `Agent.inject_user_message(text, interrupt=True)`: current step/tool is interrupted/cancelled and the model continues with the correction.
+- Stop words: «стоп», «остановись», «замолчи», «хватит», «отмена» and similar; pure stop vs redirect is distinguished (e.g. «стоп, сделай другое» is a redirect).
+
 ### `memory`
 Persistent memory that survives new sessions and context compaction.
 
@@ -68,7 +77,7 @@ Persistent memory that survives new sessions and context compaction.
 Read/change MyDive settings by voice.
 
 - Args: `action` (`get`, `set`), `path`, `value`, or `changes` object `{path: value}`.
-- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps`, `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
+- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps` (1–200, actions budget per request), `llm.reasoning_effort` (`""|minimal|low|medium|high|max`), `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
 - Friendly aliases: `tts.voice` → active TTS provider's voice setting; `wake.phrase` → `wake.vosk.phrase`; `wake.aliases`; `audio.pause` / `audio.pause_ms` → `audio.silence_ms`; `audio.pause_after_wake` → `audio.start_timeout_s`; `context.window` → `llm.context_window_tokens`; `context.compact_at` → `llm.compact_at_ratio`.
 - Changes are written to `config.toml` via tomlkit (comments preserved) and signal the runtime to reload: the desktop service/console voice loop rebuilds providers and the wake detector, preserving session history and memory. The current reply is spoken with the old components; new settings apply from the next interaction.
 

@@ -11,6 +11,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from .base import Tool, ToolResult
@@ -123,6 +124,7 @@ class OpenCodeManager:
         self.default_timeout_s = float(timeout_s)
         self.auto_approve = bool(auto_approve)
         self.notify = notify
+        self._custom_runner = runner
         self._runner = runner or self._default_runner
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
@@ -205,6 +207,44 @@ class OpenCodeManager:
             env=dict(os.environ),
         )
 
+    def _run_cancellable(self, cmd: list[str], cwd: str, timeout: float, cancel_event: Any):
+        """Run the default opencode subprocess while allowing cancellation."""
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(os.environ),
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                if os.name == "nt":
+                    try:
+                        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    proc.kill()
+                try:
+                    out, err = proc.communicate(timeout=2)
+                except Exception:  # noqa: BLE001
+                    out, err = b"", b""
+                raise RuntimeError("OpenCode cancelled by user: " + (out or b"").decode("utf-8", "replace")[-200:])
+            try:
+                out, err = proc.communicate(timeout=0.1)
+                return SimpleNamespace(stdout=out, stderr=err, returncode=proc.returncode)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    if os.name == "nt":
+                        try:
+                            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        proc.kill()
+                    raise subprocess.TimeoutExpired(cmd, timeout) from None
+
     # --- synchronous run ------------------------------------------------
     def run(
         self,
@@ -215,6 +255,7 @@ class OpenCodeManager:
         new_session: bool = False,
         continue_last: bool = False,
         timeout_s: float | None = None,
+        cancel_event: Any = None,
     ) -> ParsedRun:
         if not prompt or not prompt.strip():
             raise ValueError("prompt must not be empty")
@@ -231,7 +272,10 @@ class OpenCodeManager:
                 use_continue = True
         cmd = self.build_command(prompt, session_id=use_session, continue_last=use_continue)
         try:
-            proc = self._runner(cmd, str(cwd), timeout)
+            if cancel_event is not None and self._runner == self._default_runner:
+                proc = self._run_cancellable(cmd, str(cwd), timeout, cancel_event)
+            else:
+                proc = self._runner(cmd, str(cwd), timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"OpenCode timed out after {timeout:.0f}s") from exc
         stdout = _as_text(getattr(proc, "stdout", b""))
@@ -381,6 +425,7 @@ class OpenCodeTool(Tool):
 
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
+        self._cancel_event = threading.Event()
         root = Path(str(self.options.get("_root", "."))).expanduser()
         notify = self.options.get("_notify")
         self.manager = OpenCodeManager(
@@ -394,9 +439,13 @@ class OpenCodeTool(Tool):
             notify=notify if callable(notify) else None,
         )
 
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
     def run(self, action: str, **kwargs: Any) -> ToolResult:
         action = str(action).lower()
         if action == "run":
+            self._cancel_event.clear()
             parsed = self.manager.run(
                 str(kwargs.get("prompt", "")),
                 kwargs.get("project_dir"),
@@ -404,6 +453,7 @@ class OpenCodeTool(Tool):
                 new_session=bool(kwargs.get("new_session", False)),
                 continue_last=bool(kwargs.get("continue_last", False)),
                 timeout_s=kwargs.get("timeout_s"),
+                cancel_event=self._cancel_event,
             )
             tools = ", ".join(parsed.tools[-8:]) if parsed.tools else "(none)"
             text = (

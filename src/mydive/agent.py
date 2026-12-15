@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime
 from typing import Any, Callable
@@ -43,6 +44,10 @@ Current local date/time: {now}.
 
 def default_system_prompt() -> str:
     return DEFAULT_SYSTEM_PROMPT.format(now=datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+
+class TaskCancelled(Exception):
+    """Raised when the user explicitly stops the current task."""
 
 
 class Agent:
@@ -85,8 +90,112 @@ class Agent:
         self.on_compaction = on_compaction
         self._compacted_summary = ""
         self.last_context_tokens = 0
+        self._cancel_event = threading.Event()
+        self._interrupt_event = threading.Event()
+        self._inbox: list[tuple[bool, str]] = []
+        self._inbox_lock = threading.Lock()
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_content()}]
         self._update_context_usage()
+
+    # --- interruptible task control (stop / supplement / redirect) -----
+    def request_cancel(self) -> None:
+        """Cancel the whole current task (voice command "стоп")."""
+        self._cancel_event.set()
+
+    def inject_user_message(self, text: str, interrupt: bool = False) -> None:
+        """Deliver a supplementary (interrupt=False) or corrective (interrupt=True) user message."""
+        content = str(text or "").strip()
+        if not content:
+            return
+        with self._inbox_lock:
+            self._inbox.append((bool(interrupt), content))
+        if interrupt:
+            self._interrupt_event.set()
+
+    def _drain_inbox(self) -> int:
+        with self._inbox_lock:
+            pending = list(self._inbox)
+            self._inbox.clear()
+        for interrupt, text in pending:
+            if interrupt:
+                content = (
+                    "The user interrupted the current attempt with a correction/change. "
+                    "Stop the previous variant and follow this instead: " + text
+                )
+            else:
+                content = (
+                    "The user added this while you are working on the current task. "
+                    "Incorporate it into the current work without restarting: " + text
+                )
+            self.messages.append({"role": "user", "content": content})
+        return len(pending)
+
+    def _inbox_pending(self) -> bool:
+        with self._inbox_lock:
+            return bool(self._inbox)
+
+    def _clear_control(self) -> None:
+        self._cancel_event.clear()
+        self._interrupt_event.clear()
+        with self._inbox_lock:
+            self._inbox.clear()
+
+    def _run_interruptible(self, fn: Callable[[], Any]) -> tuple[Any, str]:
+        holder: dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                holder["value"] = fn()
+            except BaseException as exc:  # noqa: BLE001 - re-raised in caller thread
+                holder["error"] = exc
+
+        worker = threading.Thread(target=target, daemon=True, name="mydive-agent-step")
+        worker.start()
+        while worker.is_alive():
+            if self._cancel_event.is_set():
+                worker.join(timeout=0.05)
+                raise TaskCancelled()
+            if self._interrupt_event.is_set():
+                return None, "interrupt"
+            worker.join(timeout=0.05)
+        if self._cancel_event.is_set():
+            raise TaskCancelled()
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("value"), "done"
+
+    def _execute_interruptible(self, call: ToolCall) -> tuple[ToolResult | None, str]:
+        tool = self.registry.get(call.name)
+        holder: dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                holder["result"] = self._execute(call)
+            except BaseException as exc:  # noqa: BLE001
+                holder["error"] = exc
+
+        worker = threading.Thread(target=target, daemon=True, name="mydive-agent-tool")
+        worker.start()
+        while worker.is_alive():
+            if self._cancel_event.is_set() or self._interrupt_event.is_set():
+                if tool is not None:
+                    try:
+                        tool.cancel()
+                    except Exception:  # noqa: BLE001
+                        pass
+                worker.join(timeout=0.2)
+                return None, "cancelled" if self._cancel_event.is_set() else "interrupt"
+            worker.join(timeout=0.05)
+        if self._cancel_event.is_set():
+            if tool is not None:
+                try:
+                    tool.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            return None, "cancelled"
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result"), "done"
 
     # --- memory / context ----------------------------------------------
     def _system_content(self) -> str:
@@ -224,6 +333,7 @@ class Agent:
         self._update_context_usage()
 
     def reset(self) -> None:
+        self._clear_control()
         self._compacted_summary = ""
         self.messages = [{"role": "system", "content": self._system_content()}]
         self._update_context_usage()
@@ -233,23 +343,40 @@ class Agent:
         self.registry.close()
 
     def run(self, user_text: str) -> str:
-        """Process one user command and return the final assistant text."""
+        """Process one user command and return the final assistant text.
+
+        The task can be interrupted concurrently via request_cancel() (raises
+        TaskCancelled) or updated via inject_user_message() (supplement/redirect).
+        """
+        self._clear_control()
         self.messages.append({"role": "user", "content": user_text})
         self._trim_history()
 
         for _step in range(self.max_steps):
+            if self._cancel_event.is_set():
+                with self._inbox_lock:
+                    self._inbox.clear()
+                raise TaskCancelled()
+            self._drain_inbox()
             self._refresh_system_prompt()
             tokens = self._update_context_usage()
             if tokens >= int(self.context_window_tokens * self.compact_at_ratio):
                 self._compact()
                 self._refresh_system_prompt()
                 self._update_context_usage()
-            response = self.llm.complete(
-                self.messages,
-                tools=self.registry.schemas(),
-                session_id=self.session_id,
+            response, status = self._run_interruptible(
+                lambda: self.llm.complete(
+                    self.messages,
+                    tools=self.registry.schemas(),
+                    session_id=self.session_id,
+                )
             )
+            if status == "interrupt":
+                self._interrupt_event.clear()
+                continue
             if not response.tool_calls:
+                if self._inbox_pending():
+                    continue  # incorporate a late supplement/correction before answering
                 text = (response.content or "").strip()
                 self.messages.append({"role": "assistant", "content": text})
                 self._trim_history()
@@ -257,10 +384,49 @@ class Agent:
                 return text
 
             self.messages.append(self._assistant_message(response))
-            for call in response.tool_calls:
+            interrupted = False
+            cancelled = False
+            for index, call in enumerate(response.tool_calls):
+                if self._cancel_event.is_set() or self._interrupt_event.is_set():
+                    interrupt_now = self._interrupt_event.is_set() and not self._cancel_event.is_set()
+                    reason = "Skipped due to user correction." if interrupt_now else "Task cancelled by user."
+                    for rest in response.tool_calls[index:]:
+                        self.messages.append(
+                            {"role": "tool", "tool_call_id": rest.id, "content": f"Error: {reason}"}
+                        )
+                    if interrupt_now:
+                        interrupted = True
+                        self._interrupt_event.clear()
+                    else:
+                        cancelled = True
+                    break
                 if self.on_tool_call:
                     self.on_tool_call(call)
-                result = self._execute(call)
+                result, status = self._execute_interruptible(call)
+                if status in {"cancelled", "interrupt"}:
+                    reason = (
+                        "Task cancelled by user."
+                        if status == "cancelled"
+                        else "Cancelled by user correction."
+                    )
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": call.id, "content": f"Error: {reason}"}
+                    )
+                    skip_reason = (
+                        "Task cancelled by user."
+                        if status == "cancelled"
+                        else "Skipped due to user correction."
+                    )
+                    for rest in response.tool_calls[index + 1 :]:
+                        self.messages.append(
+                            {"role": "tool", "tool_call_id": rest.id, "content": f"Error: {skip_reason}"}
+                        )
+                    if status == "cancelled":
+                        cancelled = True
+                    else:
+                        interrupted = True
+                        self._interrupt_event.clear()
+                    break
                 if self.on_tool_result:
                     self.on_tool_result(call, result)
                 self.messages.append(
@@ -274,6 +440,12 @@ class Agent:
                     self.messages.append(self._image_message(call, result))
             self._trim_history()
             self._update_context_usage()
+            if cancelled:
+                with self._inbox_lock:
+                    self._inbox.clear()
+                raise TaskCancelled()
+            if interrupted:
+                continue
 
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})

@@ -57,6 +57,7 @@ class OpenAICompatibleLLM(LLMClient):
         self.temperature = options.get("temperature")
         if self.temperature is not None:
             self.temperature = float(self.temperature)
+        self.reasoning_effort = str(options.get("reasoning_effort", "") or "").strip().lower()
         timeout = float(options.get("timeout_s", 120))
         max_retries = int(options.get("max_retries", 2))
         self.session_header = session_header
@@ -78,6 +79,8 @@ class OpenAICompatibleLLM(LLMClient):
         kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"

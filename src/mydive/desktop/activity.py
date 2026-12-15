@@ -146,6 +146,9 @@ class LogWindow(QDialog):
     def __init__(self, activity: ActivityLog, parent: QWidget | None = None):
         super().__init__(parent)
         self.activity = activity
+        self._wake_phrase = "Алиса"
+        self._state = "waiting_wake"
+        self._detail = ""
         self.setWindowTitle("MyDive — активность и журнал")
         self.resize(820, 560)
 
@@ -218,8 +221,16 @@ class LogWindow(QDialog):
         if clipboard is not None:
             clipboard.setText(self._log_view.toPlainText())
 
+    def set_wake_phrase(self, phrase: str | None) -> None:
+        from .state import wake_display_name
+
+        self._wake_phrase = wake_display_name(phrase)
+        self._state_label.setText(display_text(self._state, self._detail, self._wake_phrase))
+
     def set_state(self, state: str, detail: str = "") -> None:
-        self._state_label.setText(display_text(state, detail))
+        self._state = state
+        self._detail = detail or ""
+        self._state_label.setText(display_text(state, detail, self._wake_phrase))
         color = str(state_info(state)["color"])
         self._state_label.setStyleSheet(f"color: {color};")
         self._detail_label.setText(detail or "—")

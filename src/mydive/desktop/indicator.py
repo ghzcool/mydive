@@ -39,6 +39,7 @@ class IndicatorWindow(QWidget):
 
         self._state = "waiting_wake"
         self._detail = ""
+        self._wake_phrase = "Алиса"
         self._context_ratio: float | None = None
         self._phase = 0.0
         self._opacity_level = DEFAULT_INDICATOR_OPACITY
@@ -165,6 +166,12 @@ class IndicatorWindow(QWidget):
     def context_ratio(self) -> float | None:
         return self._context_ratio
 
+    def set_wake_phrase(self, phrase: str | None) -> None:
+        from .state import wake_display_name
+
+        self._wake_phrase = wake_display_name(phrase)
+        self.update()
+
     def set_context(self, ratio: float) -> None:
         """Set session context fill ratio (0..1) shown as a thin bar at the bottom."""
         try:
@@ -221,7 +228,7 @@ class IndicatorWindow(QWidget):
         painter.setBrush(color)
         painter.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
 
-        text = display_text(self._state, self._detail)
+        text = display_text(self._state, self._detail, self._wake_phrase)
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)

@@ -3,7 +3,8 @@
 
 [llm]
 active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
-max_steps = 12
+max_steps = 30             # maximum tool/LLM steps per request (actions budget)
+reasoning_effort = "low"   # "", "minimal", "low", "medium", "high", "max" — lower = faster, less thinking
 max_history_messages = 60
 context_window_tokens = 32000   # session context budget used for the fill indicator and compaction
 compact_at_ratio = 0.7          # compact the session when this share of the window is used

@@ -29,9 +29,16 @@ def state_info(state: str) -> dict[str, Any]:
     return STATES.get(state, STATES["waiting_wake"])
 
 
-def display_text(state: str, detail: str = "") -> str:
+def wake_display_name(phrase: str | None) -> str:
+    value = " ".join(str(phrase or "").split()).strip() or "алиса"
+    return value[:1].upper() + value[1:]
+
+
+def display_text(state: str, detail: str = "", wake_phrase: str | None = None) -> str:
     """Return the Russian label shown in the indicator and tray."""
     info = state_info(state)
+    if state == "waiting_wake":
+        return f"Жду «{wake_display_name(wake_phrase or (detail if detail.startswith('wake:') else 'алиса'))}»"
     label = str(info["label"])
     detail = (detail or "").strip()
     if not detail:

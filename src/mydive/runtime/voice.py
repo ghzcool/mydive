@@ -7,6 +7,7 @@ import sys
 import threading
 from typing import Any, Callable
 
+from ..agent import TaskCancelled
 from ..app import build_agent
 from ..audio.capture import Microphone
 from ..audio.player import AudioPlayer
@@ -44,6 +45,7 @@ class VoiceAssistant:
         should_continue: Callable[[], bool] | None = None,
         on_context: Callable[[dict[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        agent_interrupt_monitor: bool = False,
     ):
         self.mic = mic
         self.wake = wake
@@ -61,6 +63,7 @@ class VoiceAssistant:
         self.should_continue = should_continue
         self.on_context = on_context
         self.on_compaction = on_compaction
+        self.agent_interrupt_monitor = bool(agent_interrupt_monitor)
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
@@ -203,8 +206,33 @@ class VoiceAssistant:
             "cancel",
             "прекрати",
         }
-        # Allow short fillers/tails before the stop word (e.g. "а стоп", "ну стоп").
-        return any(word in stop_words for word in words[:2])
+        # Allow short fillers/tails before the stop word (e.g. "а стоп", "ну стоп"),
+        # but "стоп, вместо этого сделай ..." is a redirect, not a pure stop.
+        if any(word in stop_words for word in words[:2]):
+            redirect_markers = {"вместо", "сделай", "поправь", "добавь", "иначе", "но", "instead"}
+            if len(words) > 1 and any(word in redirect_markers for word in words[1:]):
+                return False
+            return True
+        return False
+
+    @staticmethod
+    def _is_redirect_command(text: str) -> bool:
+        normalized = re.sub(r"[^\w\s]", " ", (text or "").lower(), flags=re.UNICODE).strip()
+        prefixes = (
+            "не надо",
+            "не нужно",
+            "не то",
+            "не так",
+            "не делай",
+            "не хочу",
+            "вместо этого",
+            "вместо",
+            "отмена",
+            "отмени",
+            "instead",
+            "change of plan",
+        )
+        return any(normalized == p or normalized.startswith(p + " ") for p in prefixes)
 
     def _strip_wake_prefix(self, text: str) -> str:
         """Remove a leading wake word/alias from a transcript (e.g. 'алиса стоп' -> 'стоп')."""
@@ -243,10 +271,24 @@ class VoiceAssistant:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _record_command_open_mic(self, endpointer: Endpointer) -> Any:
+    def _can_continue(self, extra_continue: Callable[[], bool] | None = None) -> bool:
+        if not self._continue():
+            return False
+        if extra_continue is not None:
+            try:
+                return bool(extra_continue())
+            except Exception:  # noqa: BLE001
+                return True
+        return True
+
+    def _record_command_open_mic(
+        self,
+        endpointer: Endpointer,
+        extra_continue: Callable[[], bool] | None = None,
+    ) -> Any:
         """Read chunks from a started microphone until the endpointer finishes."""
         while not endpointer.finished:
-            if not self._continue():
+            if not self._can_continue(extra_continue):
                 return None
             endpointer.feed(pcm16_to_float32(self.mic.read_chunk()))
         if endpointer.state == "timeout":
@@ -257,7 +299,7 @@ class VoiceAssistant:
             print("[voice] command too short or silent.", flush=True)
         return clip
 
-    def _capture_command_after_wake(self) -> str:
+    def _capture_command_after_wake(self, extra_continue: Callable[[], bool] | None = None) -> str:
         """Record a command after the wake word, tolerating pauses and wake-word-only fragments.
 
         The wake detector may fire while the wake word is still being spoken, so the first
@@ -267,11 +309,13 @@ class VoiceAssistant:
         """
         self._set_state("listening")
         for _attempt in range(4):
-            if not self._continue():
+            if not self._can_continue(extra_continue):
                 return ""
             endpointer = self._make_endpointer()
-            clip = self._record_command_open_mic(endpointer)
+            clip = self._record_command_open_mic(endpointer, extra_continue=extra_continue)
             if clip is None:
+                if not self._can_continue(extra_continue):
+                    return ""
                 if endpointer.state == "timeout":
                     self._set_state("waiting_wake")
                     return ""
@@ -293,6 +337,67 @@ class VoiceAssistant:
             return cleaned
         self._set_state("waiting_wake")
         return ""
+
+    def _submit_agent_interrupt(self, agent: Any, text: str) -> str:
+        """Route a wake-word command received while the agent is working."""
+        cleaned = self._strip_wake_prefix(text) or str(text or "").strip()
+        if not cleaned:
+            return "empty"
+        if self._is_stop_command(cleaned):
+            if hasattr(agent, "request_cancel"):
+                agent.request_cancel()
+            print("[voice] stop command: cancelling the current task.", flush=True)
+            return "stop"
+        interrupt = self._is_redirect_command(cleaned)
+        if hasattr(agent, "inject_user_message"):
+            agent.inject_user_message(cleaned, interrupt=interrupt)
+            if interrupt:
+                print("[voice] task correction received; redirecting the current task.", flush=True)
+                return "redirect"
+            print("[voice] task supplement received; adding to the current task.", flush=True)
+            return "supplement"
+        return "ignored"
+
+    def _start_agent_monitor(self, agent: Any) -> dict[str, Any]:
+        """Listen for wake-word commands (stop/supplement/correction) while the agent works."""
+        stop_event = threading.Event()
+
+        def monitor() -> None:
+            self.mic.start()
+            try:
+                self.wake.reset()
+                while not stop_event.is_set():
+                    if not self._continue():
+                        break
+                    chunk = self.mic.read_chunk()
+                    if stop_event.is_set():
+                        break
+                    if self.wake.feed(chunk):
+                        text = self._capture_command_after_wake(extra_continue=lambda: not stop_event.is_set())
+                        if text and not stop_event.is_set():
+                            self._submit_agent_interrupt(agent, text)
+                        self.wake.reset()
+                        if not stop_event.is_set():
+                            self._set_state("thinking")
+            except Exception as exc:  # noqa: BLE001 - monitor must never crash the session
+                if not stop_event.is_set():
+                    print(f"[voice] interrupt monitor error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            finally:
+                try:
+                    self.mic.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        thread = threading.Thread(target=monitor, daemon=True, name="mydive-agent-interrupt-monitor")
+        thread.start()
+        return {"thread": thread, "stop": stop_event}
+
+    @staticmethod
+    def _stop_agent_monitor(monitor: dict[str, Any]) -> None:
+        monitor["stop"].set()
+        thread = monitor.get("thread")
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
 
     def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
@@ -398,11 +503,25 @@ class VoiceAssistant:
                 self._set_state("waiting_wake")
                 return True
             processed = True
+            monitor = None
+            cancelled = False
+            if self.agent_interrupt_monitor and hasattr(self.agent, "inject_user_message"):
+                monitor = self._start_agent_monitor(self.agent)
             try:
                 answer = self.agent.run(cleaned)
+            except TaskCancelled:
+                cancelled = True
+                answer = ""
             except Exception as exc:  # noqa: BLE001 - keep the voice loop alive
                 print(f"[voice] agent error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 answer = ERROR_SPEECH
+            finally:
+                if monitor is not None:
+                    self._stop_agent_monitor(monitor)
+            if cancelled:
+                print("[voice] task stopped by user.", flush=True)
+                self._set_state("waiting_wake")
+                return True
             if answer:
                 self._emit_answer(answer)
                 if self.speak_replies and self._continue():
@@ -522,6 +641,7 @@ def build_voice_assistant(
         should_continue=should_continue,
         on_context=on_context,
         on_compaction=on_compaction,
+        agent_interrupt_monitor=True,
     )
     holder["assistant"] = assistant
     return assistant
