@@ -112,6 +112,9 @@ class VoiceAssistant:
         try:
             wav = self.tts.synthesize(text)
             with self._speak_lock:
+                begin = getattr(self.player, "begin", None)
+                if callable(begin):
+                    begin()
                 self.player.play_wav_bytes(wav)
         except Exception as exc:  # noqa: BLE001
             print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -452,6 +455,9 @@ class VoiceAssistant:
         self._open_mic()
         self._flush_mic()
         self.wake.reset()
+        begin = getattr(self.player, "begin", None)
+        if callable(begin):
+            begin()
         worker = threading.Thread(target=play_worker, daemon=True, name="mydive-tts-playback")
         worker.start()
         try:

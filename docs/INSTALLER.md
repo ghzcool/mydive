@@ -6,7 +6,7 @@ The installer is built from two parts: a PyInstaller onedir bundle of the deskto
 
 `dist\installer\MyDiveSetup-<version>.exe` (not committed; produced locally by the build script).
 
-Release `v0.1.4` on GitHub has `MyDiveSetup-0.1.4.exe` attached as a release asset. The repository is public, so the built-in updater (tray menu «Проверить обновления…» / «Установить обновление vX…», automatic check at startup and every `updates.check_interval_hours`) downloads the installer, verifies the GitHub SHA-256 digest when present, runs it silently with `/TASKS=""` (no installer pages, existing `config.toml`/`.env` skipped) and relaunches the new version; `.mydive/` (memory, session, automations, browser profile, OpenCode sessions) is never deleted by the installer. Session history is persisted to `.mydive/session.json` and restored on start. Installed-app logs live in `%LOCALAPPDATA%\MyDive\logs` (`desktop.log`, `activity.log`, `crash.log`).
+Release `v0.1.5` on GitHub has `MyDiveSetup-0.1.5.exe` attached as a release asset (v0.1.4 remains available and will auto-update). The repository is public, so the built-in updater (tray menu «Проверить обновления…» / «Установить обновление vX…», automatic check at startup and every `updates.check_interval_hours`) downloads the installer, verifies the GitHub SHA-256 digest when present, runs it silently with `/TASKS=""` (no installer pages, existing `config.toml`/`.env` skipped) and relaunches the new version; `.mydive/` (memory, session, automations, browser profile, OpenCode sessions) is never deleted by the installer. Session history is persisted to `.mydive/session.json` and restored on start. Installed-app logs live in `%LOCALAPPDATA%\MyDive\logs` (`desktop.log`, `activity.log`, `crash.log`).
 
 ## Building
 

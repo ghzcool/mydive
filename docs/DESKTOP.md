@@ -100,7 +100,7 @@ Saving merges into `config.toml` via tomlkit (comments/unrelated sections preser
 - `faulthandler.enable(all_threads=True)` is active from startup; `sys.excepthook` and `threading.excepthook` write full tracebacks to `crash.log`; a Qt message handler records Qt diagnostics. All controller slots and the indicator `paintEvent` are guarded so Python exceptions are logged to `crash.log`/`activity.log` instead of silently terminating the Qt application.
 - The controller writes a `[heartbeat]` activity line every 5 minutes (state, context %, service status) plus start/quit/aboutToQuit/atexit markers, so a sudden disappearance can be placed in time even if it was a native crash or external kill.
 - «Журнал…» tab «Журнал» shows the log folder path and has an «Открыть папку логов» button; the tray/indicator menu has the same action.
-- Playback from answers, notifications and confirmation prompts is serialized with one lock so two threads never call `sounddevice.play()` at the same time.
+- Playback from answers, notifications and confirmation prompts is serialized with one lock. `AudioPlayer` no longer uses the process-global `sounddevice.play()/wait()/stop()` helpers: the playback thread owns a `RawOutputStream`, writes ~30 ms float32 chunks with a short blocksize, polls a stop event between chunks, and only that thread calls `stream.abort()/stop()/close()`. `AudioPlayer.stop()` and `begin()` only set/clear the event. This eliminates the PortAudio access violation crash seen when barge-in called `sd.stop()` concurrently with `sd.play()/sd.wait()` (confirmed by `crash.log` faulthandler dump in v0.1.4).
 
 ## Shutdown and data
 
