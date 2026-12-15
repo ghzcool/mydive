@@ -38,6 +38,18 @@ User command ──────────────────────�
 
 Text mode (`mydive chat`, `mydive ask`) bypasses steps 1–4 and the player: the same `Agent` is used directly.
 
+The runtime emits state events through callbacks: `waiting_wake` → `listening` → `thinking` (STT/LLM) → `acting` (with tool name on each tool call) → `thinking` → `speaking` → `waiting_wake`; `paused`/`error` come from the desktop service. `should_continue` is checked between 100 ms audio blocks so pause/stop takes effect without waiting for a command.
+
+## Windows desktop layer
+
+`src/mydive/desktop/` adds a Qt6 tray application around the voice runtime:
+
+- `AssistantService` runs `VoiceAssistant.run_once()` in a daemon thread with pause/resume/stop/restart; Qt signals marshal its callbacks to the main thread.
+- `IndicatorWindow` paints the current state as a draggable always-on-top pill; `state.py` maps runtime states to Russian labels and colors.
+- `SettingsDialog` edits `config.toml` via `tomlkit` and writes entered API keys only to the local `.env`; saving restarts the service with a freshly loaded config.
+- `DesktopController` owns the tray icon/menu, indicator, settings dialog and service lifecycle; a Windows mutex prevents multiple instances.
+- See `docs/DESKTOP.md` for details.
+
 ## Agent loop
 
 - The agent keeps an OpenAI-format message history (system prompt + recent turns).
@@ -94,7 +106,9 @@ src/mydive/
   wake/                    base + vosk + registry
   tools/                   base/registry + screenshot/mouse/keyboard/windows/system/shell/opencode
   runtime/                 text REPL and voice loop
-tests/                     pytest unit tests
+  desktop/                 Qt tray app, indicator, settings dialog, service, settings store
+tests/                     pytest unit and offscreen Qt tests
+scripts/                   Console-less desktop launcher (mydive-desktop.pyw)
 ```
 
 ## Windows specifics

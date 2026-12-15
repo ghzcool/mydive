@@ -18,13 +18,25 @@ Example voice commands: «Алиса, открой на ютубе послед�
 
 ```powershell
 uv venv --python 3.12
-uv sync --extra stt --extra wake --extra dev
+uv sync --extra stt --extra wake --extra desktop --extra dev
 Copy-Item .env.example .env    # put real keys in .env; it is git-ignored
 uv run python -m mydive download-models
 uv run python -m mydive doctor
+uv run python -m mydive desktop        # Windows tray app + on-screen indicator + settings
+# or text-only:
 uv run python -m mydive chat
-uv run python -m mydive voice  # say "Алиса" + a command
+uv run python -m mydive voice          # console voice loop; say "Алиса" + a command
 ```
+
+## Windows desktop app
+
+`uv run python -m mydive desktop` (or `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` without a console) starts a tray application:
+
+- **Tray icon/menu**: open settings, show/hide the indicator, pause/resume, quit.
+- **On-screen indicator** (draggable, always on top, double-click opens settings): shows «Жду «Алиса»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка».
+- **Settings dialog**: choose LLM (OpenCode / OpenRouter / local), STT (local faster-whisper / OpenAI-compatible) and TTS (MacVox / VoxCPM2 / OpenAI-compatible / SAPI), edit models, URLs and keys (keys stay in local `.env`), change the wake phrase and aliases, wait-for-command timeout after the wake word, end-of-command pause, and other voice options.
+
+See [`docs/DESKTOP.md`](docs/DESKTOP.md) for details.
 
 Other text/voice commands:
 

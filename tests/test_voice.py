@@ -213,3 +213,96 @@ def test_voice_speak_disabled():
     assert assistant.run_once() is True
     assert tts.texts == []
     assert player.played == []
+
+
+def test_voice_state_callbacks_flow():
+    chunks = [chunk_bytes(0.0)] + [chunk_bytes(0.3)] * 4 + [chunk_bytes(0.0)] * 5
+    mic = FakeMic(chunks)
+    states: list[tuple[str, str]] = []
+    transcripts: list[str] = []
+    answers: list[str] = []
+    notifications: list[str] = []
+    tts = FakeTTS()
+    player = FakePlayer()
+    llm = FakeLLM([LLMResponse(content="Готово.")])
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(),
+        stt=FakeSTT("привет"),
+        tts=tts,
+        player=player,
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200},
+        on_state=lambda state, detail="": states.append((state, detail)),
+        on_transcript=transcripts.append,
+        on_answer=answers.append,
+        on_notification=notifications.append,
+    )
+    assert assistant.run_once() is True
+    names = [s for s, _d in states]
+    assert names[:4] == ["waiting_wake", "listening", "thinking", "speaking"]
+    assert names[-1] == "waiting_wake"
+    assert transcripts == ["привет"]
+    assert answers == ["Готово."]
+    assistant.notify("Фоновая задача завершена")
+    assert notifications == ["Фоновая задача завершена"]
+    assert tts.texts[-1] == "Фоновая задача завершена"
+
+
+def test_voice_should_continue_stops_listening():
+    mic = FakeMic([chunk_bytes(0.0)] * 100)
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(),
+        stt=FakeSTT("x"),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+        audio_options={"start_timeout_s": 5},
+        should_continue=lambda: False,
+    )
+    assert assistant.run_once() is False
+    assert mic.start_calls == 0
+    assert mic.active is False
+
+
+def test_voice_tool_states_acting_and_thinking():
+    # Build a tiny agent-like flow: thinking -> tool call -> acting -> thinking -> speaking.
+    chunks = [chunk_bytes(0.0)] + [chunk_bytes(0.3)] * 4 + [chunk_bytes(0.0)] * 5
+    states: list[tuple[str, str]] = []
+
+    class ToolLLM(LLMClient):
+        def __init__(self):
+            self.responses = [
+                LLMResponse(tool_calls=[ToolCall(id="c1", name="nope", arguments={})]),
+                LLMResponse(content="Готово."),
+            ]
+
+        def complete(self, messages, tools=None, session_id=None):
+            return self.responses.pop(0)
+
+    from mydive.llm.base import ToolCall
+
+    def on_call(call):
+        states.append(("acting", call.name))
+
+    def on_result(call, result):
+        states.append(("thinking", ""))
+
+    agent = Agent(ToolLLM(), ToolRegistry(), on_tool_call=on_call, on_tool_result=on_result)
+    assistant = VoiceAssistant(
+        mic=FakeMic(chunks),
+        wake=FakeWake(),
+        stt=FakeSTT("сделай"),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=agent,
+        audio_options={"silence_ms": 400, "min_command_ms": 200},
+        on_state=lambda s, d="": states.append((s, d)),
+    )
+    assert assistant.run_once() is True
+    assert ("acting", "nope") in states
+    names = [s for s, _d in states]
+    acting_index = names.index("acting")
+    assert "thinking" in names[acting_index + 1 :]
+    assert names[-2:] == ["speaking", "waiting_wake"]

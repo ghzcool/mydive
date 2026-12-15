@@ -11,7 +11,7 @@
 
 ```powershell
 uv venv --python 3.12
-uv sync --extra stt --extra wake --extra dev
+uv sync --extra stt --extra wake --extra desktop --extra dev
 Copy-Item .env.example .env   # fill in real keys locally; never commit .env
 ```
 
@@ -33,19 +33,24 @@ python -m mydive ask "..."         # one-shot text command through the agent (ad
 python -m mydive chat              # interactive text REPL (no microphone)
 python -m mydive say "..."         # test active TTS module
 python -m mydive voice             # full voice loop: wake word → command → agent → speech
+python -m mydive desktop           # Windows tray app: indicator + settings + voice service
+python -m mydive desktop --settings  # same, opening the settings dialog on startup
 python -m mydive download-models   # download local wake-word model
 ```
+
+Console-less desktop launch: `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` (logs go to `logs/desktop.log`).
 
 Use `uv run python -m mydive ...` to run inside the managed virtualenv.
 
 ## Tests
 
 ```powershell
-uv run pytest -q                              # unit tests only; no network, mic, GPU or models required
+$env:QT_QPA_PLATFORM = "offscreen"
+uv run pytest -q                              # unit + offscreen Qt tests; no network, mic, GPU or models required
 $env:MYDIVE_LIVE_TESTS = "1"; uv run pytest -m live -q   # optional live checks; need real credentials/services
 ```
 
-Live tests are skipped unless `MYDIVE_LIVE_TESTS=1` is set.
+Qt tests run offscreen via `QT_QPA_PLATFORM=offscreen`; the test module sets this automatically if it is not already set. Live tests are skipped unless `MYDIVE_LIVE_TESTS=1` is set.
 
 Tests must stay deterministic and isolated: use fakes for providers and synthetic numpy audio for the endpointer.
 

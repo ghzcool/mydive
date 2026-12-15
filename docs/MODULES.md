@@ -65,7 +65,7 @@ class WakeWordDetector(ABC):
 
 | Active name | Type | Config section | Notes |
 |---|---|---|---|
-| `vosk` | Local streaming Vosk | `[wake.vosk]` | `model_path` (default `models/vosk-model-small-ru-0.22`), `phrase` (`алиса`), `aliases` (`["алиса", "алис"]`), `sample_rate` (16000). Requires optional dependency group `wake`. Download the model with `python -m mydive download-models`. |
+| `vosk` | Local streaming Vosk | `[wake.vosk]` | `model_path` (default `models/vosk-model-small-ru-0.22`), `phrase` (`алиса`), `aliases` (`["алиса", "алис"]`), `sample_rate` (16000). The configured `phrase` is always matched even if `aliases` does not contain it; change it in `config.toml` or in the desktop settings dialog (applied after service restart). Requires optional dependency group `wake`. Download the model with `python -m mydive download-models`. |
 
 ## Audio and voice settings
 
@@ -79,7 +79,7 @@ min_command_ms = 300       # minimum speech duration to accept a command
 max_command_s = 20         # hard limit for one command
 pre_roll_ms = 300          # audio kept before speech start
 rms_threshold = 0.02       # energy VAD threshold (float32 RMS)
-start_timeout_s = 6        # give up if no speech starts within this time after wake word
+start_timeout_s = 6        # how long to wait for speech to start after the wake word (seconds)
 
 [voice]
 speak_replies = true       # speak final answers
@@ -95,6 +95,10 @@ language = "ru"            # language hint for STT (empty = auto)
    - set `active = "my_pkg.my_module:MyClass"` in `config.toml`; the factory imports the class directly.
 3. Add a matching `[<category>.<name>]` section with its options. Modules receive an options dict (`base_url`, `model`, keys, etc.) and resolve secrets from environment variables through `api_key_env`.
 4. Document the new module in the table above.
+
+## Desktop settings persistence
+
+The desktop settings dialog saves provider choices and options into `config.toml` with `tomlkit` (comments preserved). API keys entered in the dialog are written only to the local git-ignored `.env` and applied to the running process; empty key fields never erase existing secrets. The wake phrase, aliases, `audio.start_timeout_s` (wait for speech after the wake word), `audio.silence_ms` (pause that ends the command) and related voice options are editable there. See `docs/DESKTOP.md`.
 
 ## Provider resolution order
 

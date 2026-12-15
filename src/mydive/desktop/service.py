@@ -1,0 +1,158 @@
+"""Background voice assistant service with pause / resume / restart controls."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from typing import Any, Callable
+
+from ..config import Config
+from ..runtime.voice import build_voice_assistant
+
+
+class AssistantService:
+    """Runs ``VoiceAssistant.run_once`` in a worker thread with control flags."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        on_state: Callable[[str, str], None] | None = None,
+        on_transcript: Callable[[str], None] | None = None,
+        on_answer: Callable[[str], None] | None = None,
+        on_notification: Callable[[str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+        assistant_factory: Callable[..., Any] | None = None,
+    ):
+        self.cfg = cfg
+        self.on_state = on_state
+        self.on_transcript = on_transcript
+        self.on_answer = on_answer
+        self.on_notification = on_notification
+        self.on_error = on_error
+        self._factory = assistant_factory or build_voice_assistant
+        self._lock = threading.RLock()
+        self._stop_event: threading.Event | None = None
+        self._paused = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._assistant: Any = None
+
+    @property
+    def is_running(self) -> bool:
+        thread = self._thread
+        return bool(thread and thread.is_alive())
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def _emit_state(self, state: str, detail: str = "") -> None:
+        if self.on_state is not None:
+            try:
+                self.on_state(state, detail)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def start(self) -> None:
+        with self._lock:
+            if self.is_running:
+                return
+            self._paused.clear()
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            thread = threading.Thread(
+                target=self._run,
+                args=(stop_event,),
+                daemon=True,
+                name="mydive-voice-service",
+            )
+            self._thread = thread
+            thread.start()
+
+    def _run(self, stop_event: threading.Event) -> None:
+        def should_continue() -> bool:
+            return not stop_event.is_set()
+
+        def state(name: str, detail: str = "") -> None:
+            if stop_event.is_set():
+                return
+            if self._paused.is_set() and name not in {"paused", "error"}:
+                return
+            self._emit_state(name, detail)
+
+        try:
+            assistant = self._factory(
+                self.cfg,
+                on_state=state,
+                on_transcript=self.on_transcript,
+                on_answer=self.on_answer,
+                on_notification=self.on_notification,
+                should_continue=should_continue,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface startup errors in the UI
+            message = f"{type(exc).__name__}: {exc}"
+            print(f"[desktop] failed to start voice assistant: {message}", file=sys.stderr, flush=True)
+            if not stop_event.is_set():
+                self._emit_state("error", message)
+            if self.on_error is not None:
+                try:
+                    self.on_error(message)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        self._assistant = assistant
+        while not stop_event.is_set():
+            if self._paused.is_set():
+                self._emit_state("paused")
+                stop_event.wait(0.1)
+                continue
+            try:
+                assistant.run_once()
+            except Exception as exc:  # noqa: BLE001 - keep the service alive
+                message = f"{type(exc).__name__}: {exc}"
+                print(f"[desktop] voice loop error: {message}", file=sys.stderr, flush=True)
+                if not stop_event.is_set():
+                    self._emit_state("error", message)
+                if self.on_error is not None:
+                    try:
+                        self.on_error(message)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if stop_event.wait(1.0):
+                    break
+                if not self._paused.is_set():
+                    self._emit_state("waiting_wake")
+
+    def pause(self) -> None:
+        self._paused.set()
+        self._emit_state("paused")
+
+    def resume(self) -> None:
+        if self._paused.is_set():
+            self._paused.clear()
+            self._emit_state("waiting_wake")
+
+    def toggle_pause(self) -> bool:
+        if self.is_paused:
+            self.resume()
+            return False
+        self.pause()
+        return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            event = self._stop_event
+            self._stop_event = None
+            thread = self._thread
+        if event is not None:
+            event.set()
+        self._paused.clear()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def restart(self, cfg: Config | None = None) -> None:
+        with self._lock:
+            if cfg is not None:
+                self.cfg = cfg
+            self.stop()
+            self.start()

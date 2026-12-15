@@ -22,12 +22,15 @@ class VoskWakeDetector(WakeWordDetector):
     def __init__(self, options: dict[str, Any]):
         self.options = dict(options)
         phrase = str(options.get("phrase", "алиса") or "алиса")
-        aliases = options.get("aliases") or [phrase]
+        aliases = options.get("aliases") or []
         if isinstance(aliases, str):
             aliases = [aliases]
-        self.aliases = [normalize_text(str(a)) for a in aliases if str(a).strip()]
-        if not self.aliases:
-            self.aliases = [normalize_text(phrase)]
+        normalized = [normalize_text(str(a)) for a in aliases if str(a).strip()]
+        phrase_norm = normalize_text(phrase)
+        # The configured phrase always works even if aliases omitted it after editing.
+        if phrase_norm and phrase_norm not in normalized:
+            normalized.insert(0, phrase_norm)
+        self.aliases = [a for a in normalized if a]
         self.sample_rate = int(options.get("sample_rate", 16000))
 
         model_path = Path(str(options.get("model_path", "models/vosk-model-small-ru-0.22"))).expanduser()

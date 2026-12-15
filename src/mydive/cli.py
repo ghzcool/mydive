@@ -158,6 +158,24 @@ def _cmd_download_models(cfg: Config, args: argparse.Namespace) -> int:
     return download_wake_model(cfg, target=args.what)
 
 
+def _cmd_desktop(cfg: Config, args: argparse.Namespace) -> int:
+    try:
+        from .desktop.app import run_desktop
+    except ImportError as exc:
+        print(
+            f"error: desktop UI dependencies are not installed ({exc}). "
+            "Run: uv sync --extra desktop",
+            file=sys.stderr,
+        )
+        return 2
+    config_path = None
+    if getattr(args, "config", None):
+        config_path = os.path.abspath(args.config)
+    else:
+        config_path = str(cfg.path) if cfg.path else str(cfg.root / "config.toml")
+    return run_desktop(cfg, config_path=config_path, show_settings=bool(getattr(args, "settings", False)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mydive", description="Voice-first desktop assistant")
     parser.add_argument("--version", action="version", version=f"mydive {__version__}")
@@ -193,6 +211,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("download-models", help="Download local models (wake word)")
     p.add_argument("what", nargs="?", default="all", choices=["all", "wake"])
     p.set_defaults(func=_cmd_download_models)
+
+    p = sub.add_parser("desktop", help="Run the Windows desktop app (tray icon, indicator, settings)")
+    p.add_argument("--settings", action="store_true", help="Open the settings dialog on startup")
+    p.set_defaults(func=_cmd_desktop)
     return parser
 
 

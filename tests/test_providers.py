@@ -321,6 +321,13 @@ def test_vosk_wake_detection(monkeypatch, tmp_path: Path):
     detector = VoskWakeDetector(
         {"model_path": "models/vosk-test", "_root": str(tmp_path), "aliases": ["алиса", "алис"], "sample_rate": 16000}
     )
+    assert detector._matches("Алиса, привет")
+    # The configured phrase always matches even if aliases don't include it.
+    detector2 = VoskWakeDetector(
+        {"model_path": "models/vosk-test", "_root": str(tmp_path), "phrase": "джарвис", "aliases": ["алиса"], "sample_rate": 16000}
+    )
+    assert detector2._matches("Джарвис, открой ютуб")
+    assert detector2._matches("алиса")
     state["partials"] = ["", "али", "алиса", "другое"]
     results = [detector.feed(b"\x00\x00") for _ in range(4)]
     assert results == [False, False, True, False]
