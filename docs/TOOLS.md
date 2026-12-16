@@ -7,13 +7,14 @@ Tools are registered in a `ToolRegistry` and exposed to the LLM as OpenAI functi
 ### `screenshot`
 Capture the screen on demand.
 
-- Args: `monitor` (1-based, default 1), `region` (`[x,y,w,h]`), `max_width` (default 1600).
-- Returns original/returned dimensions and scale factor plus JPEG image. Mouse coordinates are original screen pixels.
+- Args: `monitor` (1-based, default 1), `region` (`[x,y,w,h]`), `max_width` (default from `tools.screenshot.max_width`, 1600; `0` = original, no resize; settings offer 0/1920/1600/1280/1024/800), `grid` (bool, default from config false), `crosshair` (bool, default from config false).
+- `grid=true` overlays a faint translucent pink coordinate grid every 100 screen pixels with translucent coordinate labels along the top/left edges. `crosshair=true` draws a crosshair at the current mouse cursor (Win32 `GetCursorPos`, so it appears even if the cursor is hidden) with a coordinate label.
+- Returns original/returned dimensions, ratios, screen/screenshot scale factor and origin, overlay/cursor info plus JPEG image. The latest geometry is stored in a shared `ScreenMapping`; `mouse`/`input_queue` can use screenshot pixels directly with `coordinate_space="screenshot"`, or original screen pixels with `coordinate_space="screen"` (default).
 
 ### `mouse`
 Cursor control via pyautogui.
 
-- Args: `action` (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`), `x`, `y`, `to_x`, `to_y`, `button`, `clicks`, `duration`.
+- Args: `action` (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`), `x`, `y`, `to_x`, `to_y`, `button`, `clicks`, `duration`, `coordinate_space` (`screen` default or `screenshot` for the latest screenshot image).
 
 ### `keyboard`
 Typing and key presses.
@@ -24,7 +25,7 @@ Typing and key presses.
 ### `input_queue`
 Execute an ordered queue of **input (mouse and keyboard)** actions in one tool call.
 
-- Args: `actions` (non-empty list up to 100 objects, each `{action, ...}`), `delay_ms` (pause between actions, default 80), `stop_on_error` (default true).
+- Args: `actions` (non-empty list up to 100 objects, each `{action, ...}`), `coordinate_space` (`screen` default or `screenshot`), `delay_ms` (pause between actions, default 80), `stop_on_error` (default true). Each action may override `coordinate_space`.
 - Action types: mouse `move(x,y,duration)`, `click(x,y,button,clicks)`, `double_click`, `right_click`, `drag(x,y,to_x,to_y,button,duration)`, `scroll(x,y,clicks)`; keyboard `type(text)`, `press(key)`, `hotkey(keys)`; `wait(ms)`.
 - Returns a per-step summary (`executed N/M actions`, errors count); `is_error` when any step failed; supports cancellation (`cancel()` event checked between actions/waits).
 - Use it for predictable sequences (click → hotkey → type → Enter, select-all + type, drag, repeated clicks) instead of one model step per action. Single `mouse`/`keyboard` calls remain for actions that require inspecting a screenshot in between.
@@ -81,11 +82,30 @@ Persistent memory that survives new sessions and context compaction.
 - Args: `action` (`save`, `list`, `delete`, `clear`), `content` (for save or substring delete), `index` (1-based for delete).
 - The saved list is injected into the system prompt under «Saved memory (persistent across sessions)» at agent start, refreshed before every LLM step (so a save is visible immediately), and re-injected after compaction. The system prompt instructs the model to save names, preferences, persona/style and grammar-gender requests, and to follow them (e.g. feminine endings for a female persona).
 
+### `skills`
+Automatic general reusable skill memory, separate from user memory.
+
+- Storage: `.mydive/skills.md` (config `[skills] path`), untracked markdown bullet list.
+- Args: `action` (`save`, `list`, `delete`, `clear`), `content`, `index` (same shape as `memory`).
+- Stores abstract, task-independent techniques/workflows/pitfalls (no names, paths, URLs, app/project specifics or user data). Injected into the system prompt under «Learned general skills (reusable across tasks)» every step, refreshed immediately after save. In addition, when `skills.auto_learn = true`, after a completed task that used tools the agent asynchronously asks the LLM for at most one general reusable skill and saves it (failure is ignored and never blocks the answer).
+
+### `ask_user`
+Ask the user a short clarifying question when the request is genuinely unclear.
+
+- Args: `question` (string).
+- Voice mode speaks the question, listens for a recorded answer for `audio.clarify_timeout_s` (default 10 s; silence/threshold configurable), and returns the recognized answer. If the user does not answer (timeout, silence, no interactive user), the tool returns a clear note to continue with the most reasonable assumption — the agent never stalls waiting for an answer. Text mode prompts on stdin; non-interactive callers get the same continue note.
+
+### `announce`
+Speak a short progress/status update while continuing the task.
+
+- Args: `text` (short sentence in the user's language).
+- Voice mode speaks it asynchronously via TTS so the user understands what is happening during long work. In addition the voice runtime automatically speaks throttled automatic progress phrases on tool calls (`voice.speak_progress`, `progress_interval_s`) and a delayed «Думаю над задачей…» announcement after `voice.progress_delay_s` if a task is still running.
+
 ### `settings`
 Read/change MyDive settings by voice.
 
 - Args: `action` (`get`, `set`), `path`, `value`, or `changes` object `{path: value}`.
-- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps` (1–200, actions budget per request), `llm.reasoning_effort` (`""|minimal|low|medium|high|max`), `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
+- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps` (1–20000, actions budget per request, default 200), `llm.reasoning_effort` (`""|none|minimal|low|medium|high|max`; `none` disables reasoning), `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`, `voice.speak_progress`, `voice.progress_delay_s`, `voice.progress_interval_s`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.clarify_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `tools.screenshot.max_width` (0–10000, 0 = original), `tools.screenshot.grid`, `tools.screenshot.crosshair`, `tools.screenshot.grid_step`; `skills.auto_learn`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
 - Friendly aliases: `tts.voice` → active TTS provider's voice setting; `wake.phrase` → `wake.vosk.phrase`; `wake.aliases`; `audio.pause` / `audio.pause_ms` → `audio.silence_ms`; `audio.pause_after_wake` → `audio.start_timeout_s`; `context.window` → `llm.context_window_tokens`; `context.compact_at` → `llm.compact_at_ratio`.
 - Changes are written to `config.toml` via tomlkit (comments preserved) and signal the runtime to reload: the desktop service/console voice loop rebuilds providers and the wake detector, preserving session history and memory. The current reply is spoken with the old components; new settings apply from the next interaction.
 

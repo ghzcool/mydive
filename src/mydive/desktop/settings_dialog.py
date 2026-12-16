@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDateTime, Qt, QTime
+from PySide6.QtCore import QDateTime, Qt, QTime, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -46,6 +47,7 @@ from ..automation import (
     describe_schedule,
 )
 from ..config import Config
+from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
 from .hotkey import parse_hotkey
 from .settings_store import save_settings
@@ -67,7 +69,7 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "api_key_env": "LOCAL_LLM_API_KEY",
     },
     ("stt", "local_whisper"): {
-        "model": "whisper-large-v3-turbo",
+        "model": "small",
         "device": "auto",
         "compute_type": "auto",
         "language": "ru",
@@ -136,12 +138,20 @@ LANGUAGES = [
     ("ja", "日本語"),
 ]
 WHISPER_MODELS = [
-    ("whisper-large-v3-turbo", "whisper-large-v3-turbo — рекомендуется (быстро и точно)"),
+    ("small", "small — по умолчанию (быстрый и точный)"),
+    ("whisper-large-v3-turbo", "whisper-large-v3-turbo — точнее, требует больше ресурсов"),
     ("tiny", "tiny — самый быстрый"),
     ("base", "base — быстрый"),
-    ("small", "small"),
     ("medium", "medium — точнее, медленнее"),
     ("large-v3", "large-v3 — максимальное качество"),
+]
+SCREENSHOT_RESIZE_CHOICES = [
+    ("0", "Оригинал (без ресайза)"),
+    ("1920", "1920 px"),
+    ("1600", "1600 px (по умолчанию)"),
+    ("1280", "1280 px"),
+    ("1024", "1024 px"),
+    ("800", "800 px"),
 ]
 PIPER_VOICES = [
     ("ru_RU-irina-medium", "ru_RU-irina-medium — Ирина (женский)"),
@@ -151,8 +161,9 @@ PIPER_VOICES = [
 ]
 OPENAI_TTS_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
 REASONING_CHOICES = [
+    ("none", "none — выключено (быстрее всего)"),
     ("", "Авто (по умолчанию модели)"),
-    ("minimal", "minimal — минимум размышлений"),
+    ("minimal", "minimal — минимальное размышление"),
     ("low", "low — быстро"),
     ("medium", "medium"),
     ("high", "high — глубже"),
@@ -309,6 +320,10 @@ class SettingsDialog(QDialog):
         self._build_automation_tab()
         self._build_console_tab()
         self._build_about_tab()
+        self._whisper_timer = QTimer(self)
+        self._whisper_timer.setInterval(300)
+        self._whisper_timer.timeout.connect(self._update_whisper_status)
+        self._whisper_timer.start()
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
         save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
@@ -505,13 +520,14 @@ class SettingsDialog(QDialog):
         context_form = QFormLayout()
         context_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self._max_steps = QSpinBox(tab)
-        self._max_steps.setRange(1, 200)
-        self._max_steps.setValue(int(self.cfg.get("llm.max_steps", 30)))
-        self._max_steps.setToolTip("Сколько шагов (запросов к LLM и вызовов инструментов) разрешено на одну команду.")
+        self._max_steps.setRange(1, 20000)
+        self._max_steps.setSingleStep(50)
+        self._max_steps.setValue(int(self.cfg.get("llm.max_steps", 200)))
+        self._max_steps.setToolTip("Сколько действий (шагов LLM и вызовов инструментов) разрешено на одну команду, максимум 20000.")
         self._reasoning_effort = self._combo(
-            REASONING_CHOICES, str(self.cfg.get("llm.reasoning_effort", "low") or "")
+            REASONING_CHOICES, str(self.cfg.get("llm.reasoning_effort", "none") or "")
         )
-        self._reasoning_effort.setToolTip("Меньше — быстрее ответ, больше — глубже рассуждения.")
+        self._reasoning_effort.setToolTip("none полностью выключает размышления; меньше — быстрее ответ, больше — глубже рассуждения.")
         self._context_window = QSpinBox(tab)
         self._context_window.setRange(2000, 2000000)
         self._context_window.setSingleStep(1000)
@@ -550,14 +566,34 @@ class SettingsDialog(QDialog):
                     self._val("stt", value, "compute_type"),
                 )
                 language = self._combo(LANGUAGES, self._val("stt", value, "language"))
+                status_label = QLabel(page)
+                status_label.setWordWrap(True)
+                progress = QProgressBar(page)
+                progress.setRange(0, 100)
+                progress.setTextVisible(False)
+                progress.setFixedHeight(12)
+                progress.setVisible(False)
                 form.addRow("Модель:", model)
                 form.addRow("Устройство:", device)
                 form.addRow("Тип вычислений:", compute)
                 form.addRow("Язык:", language)
-                note = QLabel("Локальный faster-whisper; модель скачивается при первом запуске в models/whisper.", page)
+                form.addRow("Готовность модели:", status_label)
+                form.addRow("", progress)
+                note = QLabel(
+                    "Локальный faster-whisper. Модель скачивается сразу после выбора в этом окне в папку models/whisper; "
+                    "прогресс и готовность показаны выше.",
+                    page,
+                )
                 note.setWordWrap(True)
                 note.setStyleSheet("color: #666;")
                 form.addRow("", note)
+                self._whisper_model_combo = model
+                self._whisper_status_label = status_label
+                self._whisper_progress = progress
+                download_root = str(self.cfg.get("stt.local_whisper.download_root", "models/whisper"))
+                self._whisper_download_root = self.cfg.resolve_path(download_root)
+                model.currentIndexChanged.connect(self._on_whisper_model_changed)
+                self._update_whisper_status()
                 return {"model": model, "device": device, "compute_type": compute, "language": language}
             base_url = self._editable_combo(
                 ["https://api.openai.com/v1", "http://127.0.0.1:8000/v1"], self._val("stt", value, "base_url")
@@ -582,6 +618,61 @@ class SettingsDialog(QDialog):
         self._stt_combo = self._stt_pages["__combo__"]
         self._stt_stack = self._stt_pages["__stack__"]
         self.tabs.addTab(tab, "Распознавание речи")
+
+    def _on_whisper_model_changed(self, _index: int = 0) -> None:
+        combo = getattr(self, "_whisper_model_combo", None)
+        if combo is None:
+            return
+        model = str(combo.currentData() or "")
+        root = getattr(self, "_whisper_download_root", None)
+        if not model or root is None:
+            return
+        state = whisper_download_state(root, model)
+        if state.get("state") in {"missing", "error"}:
+            start_whisper_download(root, model)
+        self._update_whisper_status()
+
+    def _update_whisper_status(self) -> None:
+        combo = getattr(self, "_whisper_model_combo", None)
+        label = getattr(self, "_whisper_status_label", None)
+        progress = getattr(self, "_whisper_progress", None)
+        root = getattr(self, "_whisper_download_root", None)
+        if combo is None or label is None or progress is None or root is None:
+            return
+        model = str(combo.currentData() or "")
+        if not model:
+            return
+        state = whisper_download_state(root, model)
+        status = str(state.get("state", "missing"))
+        if status == "ready":
+            size = int(state.get("downloaded") or state.get("total") or 0)
+            label.setText(f"Модель «{model}» готова ✓" + (f" ({format_bytes(size)})" if size else ""))
+            label.setStyleSheet("color: #2e7d32;")
+            progress.setVisible(False)
+        elif status == "downloading":
+            downloaded = int(state.get("downloaded") or 0)
+            total = int(state.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(downloaded * 100 / total)))
+                progress.setRange(0, 100)
+                progress.setValue(percent)
+                label.setText(
+                    f"Скачивается модель «{model}»: {percent}% "
+                    f"({format_bytes(downloaded)} из {format_bytes(total)})"
+                )
+            else:
+                progress.setRange(0, 0)
+                label.setText(f"Скачивается модель «{model}»: {format_bytes(downloaded)}")
+            label.setStyleSheet("color: #1565c0;")
+            progress.setVisible(True)
+        elif status == "error":
+            label.setText(f"Ошибка загрузки модели «{model}»: {state.get('error') or 'неизвестная ошибка'}")
+            label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+        else:
+            label.setText(f"Модель «{model}» не загружена — начнётся загрузка после выбора модели.")
+            label.setStyleSheet("color: #666;")
+            progress.setVisible(False)
 
     def _build_tts_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
@@ -717,6 +808,9 @@ class SettingsDialog(QDialog):
         self._speak_replies = QCheckBox("Озвучивать ответы ассистента голосом", tab)
         self._speak_replies.setChecked(bool(self.cfg.get("voice.speak_replies", True)))
         form.addRow("", self._speak_replies)
+        self._speak_progress = QCheckBox("Озвучивать этапы работы (короткие оповещения о прогрессе)", tab)
+        self._speak_progress.setChecked(bool(self.cfg.get("voice.speak_progress", True)))
+        form.addRow("", self._speak_progress)
         self._voice_language = self._combo(LANGUAGES, self.cfg.get("voice.language", ""))
         form.addRow("Язык команд:", self._voice_language)
 
@@ -727,6 +821,17 @@ class SettingsDialog(QDialog):
         self._start_timeout_s.setSuffix(" с")
         self._start_timeout_s.setValue(float(self.cfg.get("audio.start_timeout_s", 6.0)))
         form.addRow("Ждать команду после кодового слова:", self._start_timeout_s)
+
+        self._clarify_timeout_s = QDoubleSpinBox(tab)
+        self._clarify_timeout_s.setRange(1.0, 60.0)
+        self._clarify_timeout_s.setDecimals(1)
+        self._clarify_timeout_s.setSingleStep(0.5)
+        self._clarify_timeout_s.setSuffix(" с")
+        self._clarify_timeout_s.setValue(float(self.cfg.get("audio.clarify_timeout_s", 10.0)))
+        self._clarify_timeout_s.setToolTip(
+            "Сколько ждать ответ на уточняющий вопрос ассистента; если ответа нет — он продолжит сам."
+        )
+        form.addRow("Ждать ответ на вопрос:", self._clarify_timeout_s)
 
         self._silence_ms = QSpinBox(tab)
         self._silence_ms.setRange(300, 10000)
@@ -819,6 +924,24 @@ class SettingsDialog(QDialog):
         self._indicator_auto_hide.setChecked(bool(self.cfg.get("desktop.indicator_auto_hide", True)))
         indicator_form.addRow("", self._indicator_auto_hide)
         layout.addLayout(indicator_form)
+
+        screenshot_form = QFormLayout()
+        current_resize = str(int(self.cfg.get("tools.screenshot.max_width", 1600)))
+        resize_choices = list(SCREENSHOT_RESIZE_CHOICES)
+        if current_resize not in {value for value, _ in resize_choices}:
+            resize_choices.append((current_resize, f"{current_resize} px"))
+        self._screenshot_resize = self._combo(resize_choices, current_resize)
+        self._screenshot_resize.setToolTip(
+            "Максимальная ширина скриншота, отправляемого модели; 0 — без ресайза (оригинал)."
+        )
+        screenshot_form.addRow("Ресайз скриншотов:", self._screenshot_resize)
+        self._screenshot_grid = QCheckBox("По умолчанию рисовать координатную сетку 100 px (розовая, полупрозрачная)", tab)
+        self._screenshot_grid.setChecked(bool(self.cfg.get("tools.screenshot.grid", False)))
+        screenshot_form.addRow("", self._screenshot_grid)
+        self._screenshot_crosshair = QCheckBox("По умолчанию рисовать перекрестье в позиции курсора", tab)
+        self._screenshot_crosshair.setChecked(bool(self.cfg.get("tools.screenshot.crosshair", False)))
+        screenshot_form.addRow("", self._screenshot_crosshair)
+        layout.addLayout(screenshot_form)
         layout.addStretch(1)
         self.tabs.addTab(tab, "Система")
 
@@ -1118,12 +1241,21 @@ class SettingsDialog(QDialog):
         updates["voice"] = {
             "speak_replies": bool(self._speak_replies.isChecked()),
             "language": self._data_of(self._voice_language),
+            "speak_progress": bool(self._speak_progress.isChecked()),
         }
         updates["audio"] = {
             "start_timeout_s": float(self._start_timeout_s.value()),
+            "clarify_timeout_s": float(self._clarify_timeout_s.value()),
             "silence_ms": int(self._silence_ms.value()),
             "max_command_s": int(self._max_command_s.value()),
             "rms_threshold": float(self._rms_threshold.value()),
+        }
+        updates["tools"] = {
+            "screenshot": {
+                "max_width": int(self._data_of(self._screenshot_resize) or "0"),
+                "grid": bool(self._screenshot_grid.isChecked()),
+                "crosshair": bool(self._screenshot_crosshair.isChecked()),
+            }
         }
         hotkey_spec = self._pause_hotkey.text().strip().lower()
         updates["desktop"] = {
@@ -1195,4 +1327,18 @@ class SettingsDialog(QDialog):
             set_autostart(bool(self._autostart.isChecked()), self.config_path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Настройки MyDive", f"Настройки сохранены, но не удалось изменить автозапуск:\n{exc}")
+        if str(updates.get("stt", {}).get("active", "")) == "local_whisper":
+            model = str(updates["stt"]["local_whisper"].get("model") or "")
+            root = getattr(self, "_whisper_download_root", None)
+            if model and root is not None:
+                state = whisper_download_state(root, model)
+                if state.get("state") in {"missing", "error"}:
+                    start_whisper_download(root, model)
+        self._whisper_timer.stop()
         super().accept()
+
+    def done(self, result: int) -> None:  # noqa: D401 - Qt override
+        timer = getattr(self, "_whisper_timer", None)
+        if timer is not None:
+            timer.stop()
+        super().done(result)

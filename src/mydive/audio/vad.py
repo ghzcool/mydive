@@ -52,6 +52,19 @@ class Endpointer:
     def speech_ms(self) -> float:
         return self._speech_ms
 
+    @property
+    def wait_progress(self) -> float | None:
+        """Fraction (0..1) of the waiting-for-speech timeout elapsed, or None when not waiting."""
+        if self.state != "waiting" or self.start_timeout_ms <= 0:
+            return None
+        return max(0.0, min(1.0, self._waiting_ms / self.start_timeout_ms))
+
+    @property
+    def wait_remaining_s(self) -> float | None:
+        if self.state != "waiting" or self.start_timeout_ms <= 0:
+            return None
+        return max(0.0, (self.start_timeout_ms - self._waiting_ms) / 1000.0)
+
     def reset(self) -> None:
         self.__init__(  # type: ignore[misc]
             sample_rate=self.sample_rate,

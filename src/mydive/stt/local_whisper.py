@@ -72,8 +72,17 @@ class LocalWhisperSTT(STTClient):
         if compute in {"", "auto"}:
             compute = "float16" if device == "cuda" else "int8"
         logger.info("loading faster-whisper model '%s' on %s (%s)", self.model_name, device, compute)
+        model_source: str = self.model_name
+        try:
+            from .whisper_models import installed_model_path
+
+            cached = installed_model_path(self.download_root, self.model_name)
+            if cached is not None:
+                model_source = str(cached)
+        except Exception:  # noqa: BLE001 - fall back to faster-whisper cache handling
+            pass
         self._model = WhisperModel(
-            self.model_name,
+            model_source,
             device=device,
             compute_type=compute,
             download_root=str(self.download_root),

@@ -32,7 +32,7 @@ class STTClient(ABC):
 
 | Active name | Type | Config section | Notes |
 |---|---|---|---|
-| `local_whisper` | Local (faster-whisper) | `[stt.local_whisper]` | `model` (e.g. `small`, `medium`, `large-v3-turbo`), `device` (`auto`/`cuda`/`cpu`), `compute_type`, `language` (`ru` or empty for auto), `download_root` (`models/whisper`). Requires optional dependency group `stt`. |
+| `local_whisper` | Local (faster-whisper) | `[stt.local_whisper]` | `model` (default `small`; e.g. `tiny`, `base`, `small`, `medium`, `large-v3-turbo`, `large-v3`), `device` (`auto`/`cuda`/`cpu`), `compute_type`, `language` (`ru` or empty for auto), `download_root` (`models/whisper`). Selecting a model in the Settings dialog starts a background download immediately and shows progress/readiness there; the runtime loads the cached snapshot without re-downloading. Requires optional dependency group `stt`. |
 | `openai` | Cloud or local OpenAI-compatible `/audio/transcriptions` | `[stt.openai]` | `base_url`, `model`, `api_key_env`, optional `language`. Works with OpenAI, Groq-compatible gateways or local servers exposing the same endpoint. Uses `httpx` (core dependency). |
 
 ## TTS modules
@@ -66,7 +66,7 @@ class WakeWordDetector(ABC):
 
 | Active name | Type | Config section | Notes |
 |---|---|---|---|
-| `vosk` | Local streaming Vosk | `[wake.vosk]` | `model_path` (default `models/vosk-model-small-ru-0.22`), `phrase` (`алиса`), `aliases` (`["алиса", "алис"]`), `sample_rate` (16000). The configured `phrase` is always matched even if `aliases` does not contain it; change it in `config.toml` or in the desktop settings dialog (applied after service restart). Requires optional dependency group `wake`. Download the model with `python -m mydive download-models`. |
+| `vosk` | Local streaming Vosk | `[wake.vosk]` | `model_path` (default `models/vosk-model-small-ru-0.22`), `phrase` (`компьютер`), `aliases` (`["компьютер"]`), `sample_rate` (16000). The configured `phrase` is always matched even if `aliases` does not contain it; change it in `config.toml` or in the desktop settings dialog (applied after service restart). Requires optional dependency group `wake`. Download the model with `python -m mydive download-models`. |
 
 ## Audio and voice settings
 
@@ -77,25 +77,42 @@ input_device = ""          # device index or name substring; empty = default
 output_device = ""         # device index or name substring; empty = default
 silence_ms = 1200          # trailing silence that ends a command
 min_command_ms = 300       # minimum speech duration to accept a command
-max_command_s = 20         # hard limit for one command
+max_command_s = 60         # hard limit for one command
 pre_roll_ms = 300          # audio kept before speech start
 rms_threshold = 0.02       # energy VAD threshold (float32 RMS)
-start_timeout_s = 6        # how long to wait for speech to start after the wake word (seconds)
+start_timeout_s = 3        # how long to wait for speech to start after the wake word (seconds)
+clarify_timeout_s = 10     # how long ask_user waits for a spoken answer; then the task continues
+clarify_silence_ms = 900   # trailing silence ending an ask_user answer
+clarify_max_duration_s = 15
 
 [voice]
 speak_replies = true       # speak final answers
-language = "ru"            # language hint for STT (empty = auto)
+language = ""              # language hint for STT (empty = auto)
+speak_progress = true      # speak short progress updates while working
+progress_delay_s = 5.0     # announce thinking if a task runs longer than this
+progress_interval_s = 8.0  # minimum pause between automatic progress updates
 
 [llm]
-max_steps = 30                # maximum LLM/tool steps (actions) per request
-reasoning_effort = "low"      # "" | minimal | low | medium | high | max (lower = faster)
+max_steps = 200               # maximum actions (LLM/tool steps) per request; allowed 1-20000
+reasoning_effort = "none"     # "" | none | minimal | low | medium | high | max; "none" disables reasoning
 max_history_messages = 60
-context_window_tokens = 32000 # session budget for fill percentage and compaction
+context_window_tokens = 1000000 # session budget for fill percentage and compaction
 compact_at_ratio = 0.7        # compact when estimated tokens reach this share
 compact_keep_turns = 2        # recent user turns kept verbatim after compaction
 
 [memory]
 path = ".mydive/memory.md"    # persistent memory list (untracked), injected into the prompt
+
+[skills]
+path = ".mydive/skills.md"    # auto-learned general reusable skills (untracked), injected into the prompt
+auto_learn = true             # extract at most one abstract reusable skill after tool-based tasks
+
+[tools.screenshot]
+max_width = 1600              # 0 = original, or max width px (settings offers 0/1920/1600/1280/1024/800)
+jpeg_quality = 80
+grid = false                  # default faint pink 100-px coordinate grid with edge labels
+crosshair = false             # default cursor crosshair overlay (works even if cursor is hidden)
+grid_step = 100               # grid step in screen pixels
 
 [desktop]
 pause_hotkey = "ctrl+alt+m"     # global pause/resume hotkey; empty disables it
@@ -121,7 +138,7 @@ noise_scale = 0.667
 noise_w_scale = 0.8
 ```
 
-Defaults (v0.1.8): wake phrase `компьютер` (aliases `["компьютер"]`), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 30`, `llm.reasoning_effort = "low"`, local STT model `whisper-large-v3-turbo` (mapped to faster-whisper `large-v3-turbo`). `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API; empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
+Defaults (v0.1.9): wake phrase `компьютер` (aliases `["компьютер"]`), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
 
 ## Extending with new modules
 

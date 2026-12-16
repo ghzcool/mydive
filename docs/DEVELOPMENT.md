@@ -23,7 +23,7 @@ Optional local models:
 python -m mydive download-models   # downloads the Vosk Russian wake-word model into models/
 ```
 
-`faster-whisper` models are downloaded on first use into `models/whisper`.
+`faster-whisper` models are downloaded into `models/whisper` in the background as soon as a model is selected in the Settings dialog (progress/readiness shown there); if a model is missing at runtime, faster-whisper can still download it on first use as a fallback. The default local model is `small`.
 
 ## Commands
 

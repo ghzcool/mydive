@@ -57,7 +57,10 @@ class OpenAICompatibleLLM(LLMClient):
         self.temperature = options.get("temperature")
         if self.temperature is not None:
             self.temperature = float(self.temperature)
-        self.reasoning_effort = str(options.get("reasoning_effort", "") or "").strip().lower()
+        effort = str(options.get("reasoning_effort", "") or "").strip().lower()
+        if effort in {"off", "disabled", "disable", "false"}:
+            effort = "none"
+        self.reasoning_effort = effort
         timeout = float(options.get("timeout_s", 120))
         max_retries = int(options.get("max_retries", 2))
         self.session_header = session_header

@@ -196,6 +196,10 @@ function Write-Log([string]$Message) {
     } catch { }
 }
 Write-Log "update helper started (installer=$Installer, exe=$Exe)"
+if (-not (Test-Path -LiteralPath $Installer)) {
+    Write-Log "installer file is missing: $Installer"
+    exit 1
+}
 # Wait until the old MyDive process has fully exited so the installer does not kill it mid-update.
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while ((Get-Date) -lt $deadline) {
@@ -206,7 +210,8 @@ while ((Get-Date) -lt $deadline) {
 Start-Sleep -Milliseconds 700
 Write-Log "running installer silently"
 try {
-    $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=""' -Wait -PassThru
+    $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=""' -PassThru
+    $p.WaitForExit()
     Write-Log ("installer exited with code {0}" -f $p.ExitCode)
 } catch {
     Write-Log ("installer launch failed: {0}" -f $_.Exception.Message)
@@ -252,6 +257,7 @@ def launch_detached_installer(
     installer = Path(installer_path).resolve()
     if not installer.is_file():
         raise RuntimeError(f"Установщик не найден: {installer}")
+    helper_log = Path(log_path) if log_path else None
     if log_path is None:
         local = os.environ.get("LOCALAPPDATA")
         base = Path(local) / "MyDive" / "logs" if local else Path.cwd() / "logs"
@@ -275,14 +281,16 @@ def launch_detached_installer(
         str(installer),
         "-Log",
         str(log_path),
-        "-Exe",
-        exe,
         "-WaitSeconds",
         str(int(wait_seconds)),
     ]
+    if exe:
+        args += ["-Exe", exe]
     flags = 0
     if os.name == "nt":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        # CREATE_NO_WINDOW keeps PowerShell hidden yet able to run; DETACHED_PROCESS makes
+        # powershell.exe exit immediately without executing the script.
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
         args,
         stdin=subprocess.DEVNULL,

@@ -1,18 +1,18 @@
 # MyDive
 
-Voice-first desktop assistant for Windows with swappable local/cloud modules: wake-word listening ("Алиса"), interruptible speech (barge-in: «Алиса, стоп» or a new command while answering), speech-to-text, an LLM agent with computer-control tools, persistent memory, session context compaction/indicator, and text-to-speech (cloud, SAPI, Piper, VoxCPM2).
+Voice-first desktop assistant for Windows with swappable local/cloud modules: wake-word listening (default «компьютер»), interruptible speech (barge-in: «компьютер, стоп» or a new command while answering), speech-to-text (local faster-whisper default `small` or cloud), an LLM agent with computer-control tools, persistent memory and auto-learned general skills, clarifying questions and spoken progress updates, session context compaction/indicator, and text-to-speech (cloud, SAPI, Piper, VoxCPM2).
 
 > Documentation for developers and agents lives in [`docs/`](docs/); start with [`docs/PROJECT.md`](docs/PROJECT.md). Agent workflow rules are in [`AGENTS.md`](AGENTS.md).
 
 ## Features
 
-- Continuous microphone listening with a local Vosk wake word ("Алиса") and silence-based command end detection.
+- Continuous microphone listening with a local Vosk wake word (default «компьютер») and silence-based command end detection.
 - LLM providers as modules: OpenCode Go (default `deepseek-v4.1-flash`), OpenRouter, local OpenAI-compatible server.
 - Speech providers as modules: local faster-whisper STT or OpenAI-compatible STT; MacVox, local VoxCPM2, OpenAI-compatible TTS or Windows SAPI.
-- Agent tools: on-demand screenshots, mouse/keyboard, window management, direct system actions (volume, media, clipboard, lock), shell commands, and OpenCode sessions (blocking or background with completion notifications and per-project session reuse).
+- Agent tools: on-demand screenshots (resize choice, optional faint 100-px coordinate grid with edge labels, cursor crosshair even if hidden), mouse/keyboard/input_queue with original screen pixels or screenshot coordinates directly (`coordinate_space="screenshot"`), window management, direct system actions (volume, media, clipboard, lock), shell commands, browser automation, OpenCode sessions (blocking or background with completion notifications and per-project session reuse), automations, `ask_user` clarifying questions (waits for answer but continues on timeout) and `announce`/automatic spoken progress updates.
 - Text mode (`ask` / `chat`) for testing without audio.
 
-Example voice commands: «Алиса, открой на ютубе последнее видео Linus Tech Tips», «Алиса, поставь лайк и закрой», «Алиса, сделай звук потише», «Алиса, сделай андроид приложение в опенкод», «Алиса, поддержим более старые версии Android».
+Example voice commands: «Компьютер, открой на ютубе последнее видео Linus Tech Tips», «Компьютер, поставь лайк и закрой», «Компьютер, сделай звук потише», «Компьютер, сделай андроид приложение в опенкод», «Компьютер, поддержим более старые версии Android».
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ uv run python -m mydive doctor
 uv run python -m mydive desktop        # Windows tray app + on-screen indicator + settings
 # or text-only:
 uv run python -m mydive chat
-uv run python -m mydive voice          # console voice loop; say "Алиса" + a command
+uv run python -m mydive voice          # console voice loop; say "компьютер" + a command
 ```
 
 ## Windows desktop app
@@ -33,23 +33,23 @@ uv run python -m mydive voice          # console voice loop; say "Алиса" + 
 `uv run python -m mydive desktop` (or `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` without a console) starts a tray application:
 
 - **Tray icon/menu**: open settings, show/hide the indicator, pause/resume, quit.
-- **On-screen indicator** (draggable, always on top, double-click opens settings): compact 240 px pill (width/opacity configurable) that appears on state changes and fades out smoothly while waiting; shows «Жду «Алиса»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка», plus a thin bottom bar showing how full the session context is.
+- **On-screen indicator** (draggable, always on top, double-click opens settings): compact 240 px pill (width/opacity configurable) that appears on state changes and fades out smoothly while waiting; shows «Жду «компьютер»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка», used/total action count (e.g. `3/200`) while working, plus a thin bottom bar showing wait progress while waiting and otherwise how full the session context is.
 - **Журнал…** in the tray/indicator menu: a window with tabs «Сейчас» (live state, last command/answer, context %) and «Журнал» (everything that was printed to the terminal, persisted to `logs/activity.log`).
-- **Settings dialog**: choose LLM (OpenCode / OpenRouter / local) and context window/compaction threshold, STT (local faster-whisper / OpenAI-compatible), TTS (MacVox / fast local Piper / VoxCPM2 / OpenAI-compatible / SAPI), edit models, URLs and keys (keys stay in local `.env`), change the wake phrase and aliases, wait-for-command timeout after the wake word, end-of-command pause, autostart with Windows, and the global pause hotkey.
+- **Settings dialog**: choose LLM (OpenCode / OpenRouter / local) and context window/compaction threshold, action limit (1–20000, default 200), reasoning effort including `none` (off), STT (local faster-whisper default `small` with immediate in-dialog model download progress/readiness, or OpenAI-compatible), TTS (MacVox / fast local Piper / VoxCPM2 / OpenAI-compatible / SAPI), edit models, URLs and keys (keys stay in local `.env`), change the wake phrase and aliases, wait-after-wake/clarify/end-of-command timings, spoken progress toggle, screenshot resize choice and grid/crosshair defaults, autostart with Windows, and the global pause hotkey.
 - **Barge-in and task control**: while MyDive is speaking or working on a task, the microphone stays open. Say «<кодовое слово>, стоп» to stop the current answer/task, «<кодовое слово>, ещё нужно …» to add to the running task, «<кодовое слово>, не надо … вместо этого сделай …» to change it on the fly, or «<кодовое слово>, <new command>» to interrupt and give the next task immediately.
-- **Tuning**: max actions per request (`llm.max_steps`, default 30) and reasoning effort (`llm.reasoning_effort`, default `low`) are editable in Settings → LLM and via the `settings` tool.
-- **Persistent memory & session context**: the agent can remember your name, preferences, persona and grammar style (`memory` tool, stored in `.mydive/memory.md` and loaded at session start/after compaction). The session is summarized automatically when the context window fills up.
+- **Tuning**: max actions per request (`llm.max_steps`, default 200, max 20000) and reasoning effort (`llm.reasoning_effort`, default `none` — reasoning disabled) are editable in Settings → LLM and via the `settings` tool.
+- **Persistent memory, general skills & session context**: the agent can remember your name, preferences, persona and grammar style (`memory` tool, stored in `.mydive/memory.md` and loaded at session start/after compaction), and automatically learns abstract reusable general skills (`skills` tool, stored in `.mydive/skills.md` and injected into future tasks without task-specific details). The session is summarized automatically when the context window fills up.
 - **Voice settings**: ask in voice to change the TTS voice/provider, pause timings, wake phrase, models or context limits — the agent uses the `settings` tool and the runtime reloads automatically.
 - **Global hotkey** `Ctrl+Alt+M` pauses/resumes listening.
 - **Автоматизация**: запланированные разовые/ежедневные/интервальные задачи (голосом через инструмент `automations` или в Настройки → Автоматизация), выполняются фоновым планировщиком; результат показывается и озвучивается.
-- **Обновления с GitHub**: трей → «Проверить обновления…»; авто-проверка при запуске и каждые 12 часов; установка без мастера с сохранением настроек, памяти и сессии. Репозиторий публичный, чтобы обновления работали без токена.
+- **Обновления с GitHub**: трей → «Проверить обновления…»; авто-проверка при запуске и каждые 12 часов; загрузка при открытом приложении, затем скрытый помощник PowerShell корректно запускает установщик без мастера и перезапускает новую версию с сохранением настроек, памяти, навыков и сессии. Репозиторий публичный, чтобы обновления работали без токена.
 - **Настройки → Консоль**: живой вывод того, что происходит в программе прямо сейчас, плюс текущее состояние и контекст.
-- **Сессия сохраняется** в `.mydive/session.json` и восстанавливается после перезапуска/обновления; память в `.mydive/memory.md`.
+- **Сессия сохраняется** в `.mydive/session.json` и восстанавливается после перезапуска/обновления; память в `.mydive/memory.md`; общие навыки в `.mydive/skills.md`.
 - **Diagnostics**: logs are written to `logs/` (`activity.log`, `crash.log`, `desktop.log`; installed app: `%LOCALAPPDATA%\MyDive\logs`), with a «Журнал…» window and «Открыть папку логов» menu item, heartbeat lines and crash/exception hooks for silent-exit troubleshooting.
 
 ## Installer
 
-Build a per-user Windows installer (`dist\installer\MyDiveSetup-0.1.0.exe`) with `scripts\build_installer.ps1` (PyInstaller + Inno Setup 6). The installer bundles the app, Vosk model and two fast Piper voices. See [`docs/INSTALLER.md`](docs/INSTALLER.md).
+Build a per-user Windows installer (`dist\installer\MyDiveSetup-0.1.9.exe`) with `scripts\build_installer.ps1` (PyInstaller + Inno Setup 6). The installer bundles the app; models/resources are downloaded during installation from the separate `resources-v1` release and updated incrementally later. See [`docs/INSTALLER.md`](docs/INSTALLER.md).
 
 See [`docs/DESKTOP.md`](docs/DESKTOP.md) for desktop details.
 
@@ -62,7 +62,7 @@ uv run python -m mydive tools
 uv run python -m mydive modules
 ```
 
-The first faster-whisper run downloads its model into `models/whisper` (ignored by git).
+Local faster-whisper models are downloaded into `models/whisper` (ignored by git) as soon as a model is selected in the Settings dialog, with progress and readiness displayed right there.
 
 ## Switching modules
 
@@ -76,7 +76,7 @@ active = "opencode"        # "openrouter" | "local"
 active = "local_whisper"   # "openai"
 
 [tts]
-active = "macvox"          # "voxcpm2" | "openai" | "sapi"
+active = "macvox"          # "piper" | "voxcpm2" | "openai" | "sapi"
 
 [wake]
 active = "vosk"

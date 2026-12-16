@@ -24,6 +24,8 @@ class AssistantService:
         on_error: Callable[[str], None] | None = None,
         on_context: Callable[[dict], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        on_wait_progress: Callable[[float | None], None] | None = None,
         assistant_factory: Callable[..., Any] | None = None,
     ):
         self.cfg = cfg
@@ -34,6 +36,8 @@ class AssistantService:
         self.on_error = on_error
         self.on_context = on_context
         self.on_compaction = on_compaction
+        self.on_progress = on_progress
+        self.on_wait_progress = on_wait_progress
         self._factory = assistant_factory or build_voice_assistant
         self._lock = threading.RLock()
         self._stop_event: threading.Event | None = None
@@ -95,6 +99,8 @@ class AssistantService:
                     on_notification=self.on_notification,
                     on_context=self.on_context,
                     on_compaction=self.on_compaction,
+                    on_progress=self.on_progress,
+                    on_wait_progress=self.on_wait_progress,
                     should_continue=should_continue,
                 )
             except Exception as exc:  # noqa: BLE001 - surface startup errors in the UI

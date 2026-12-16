@@ -113,6 +113,8 @@ class _Bridge(QObject):
     error = Signal(str)
     context_changed = Signal(int, int, float)
     compacted = Signal(str)
+    progress_changed = Signal(object)
+    wait_progress_changed = Signal(object)
     update_result = Signal(object)
     update_downloaded = Signal(object)
     resources_result = Signal(object)
@@ -171,6 +173,8 @@ class DesktopController(QObject):
         self.bridge.error.connect(self._on_error)
         self.bridge.context_changed.connect(self._on_context)
         self.bridge.compacted.connect(self._on_compacted)
+        self.bridge.progress_changed.connect(self._on_progress)
+        self.bridge.wait_progress_changed.connect(self._on_wait_progress)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
         self.bridge.resources_result.connect(self._on_resources_result)
@@ -188,6 +192,8 @@ class DesktopController(QObject):
                 float(info.get("ratio", 0.0)),
             ),
             on_compaction=self.bridge.compacted.emit,
+            on_progress=lambda info: self.bridge.progress_changed.emit(info),
+            on_wait_progress=lambda value: self.bridge.wait_progress_changed.emit(value),
         )
 
         self._apply_indicator_preferences()
@@ -611,8 +617,14 @@ class DesktopController(QObject):
     def _apply_state(self, state: str, detail: str, initial: bool = False) -> None:
         label = display_text(state, detail, self._wake_phrase)
         icon = self._icon(state)
+        if state not in {"thinking", "acting"}:
+            self.indicator.set_actions(None, None)
+        if state != "listening":
+            self.indicator.set_wait_progress(None)
+        actions = self.indicator.actions_text()
+        progress_suffix = f" | Действия: {actions}" if actions else ""
         self.tray.setIcon(icon)
-        self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
+        self.tray.setToolTip(f"MyDive — {label}{progress_suffix} | Контекст: {self._context_percent}%")
         self.header_action.setText(f"MyDive — {label}")
         self.indicator.set_state(state, detail)
         if self._last_logged_state != (state, detail):
@@ -671,6 +683,30 @@ class DesktopController(QObject):
     def _on_compacted(self, message: str) -> None:
         self.activity.add(f"[context] {message}")
         self.tray.showMessage("MyDive — контекст", message, self._icon("waiting_wake"), 6000)
+
+    @_guard_slot
+    def _on_progress(self, info: Any) -> None:
+        if not isinstance(info, dict):
+            return
+        used = info.get("used")
+        total = info.get("total", info.get("max_steps"))
+        if used is None or total is None:
+            return
+        self.indicator.set_actions(int(used), int(total))
+        label = display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase)
+        self.tray.setToolTip(
+            f"MyDive — {label} | Действия: {int(used)}/{int(total)} | Контекст: {self._context_percent}%"
+        )
+
+    @_guard_slot
+    def _on_wait_progress(self, value: Any) -> None:
+        if value is None:
+            self.indicator.set_wait_progress(None)
+            return
+        try:
+            self.indicator.set_wait_progress(float(value))
+        except (TypeError, ValueError):
+            pass
 
     @_guard_slot
     def _on_state(self, state: str, detail: str) -> None:

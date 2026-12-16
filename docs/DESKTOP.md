@@ -30,7 +30,7 @@ Installed builds launch `MyDive.exe` (see `docs/INSTALLER.md`). Only one instanc
 
 ## On-screen indicator
 
-`IndicatorWindow` is a frameless, translucent, always-on-top pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Default size is 240×46 px (configurable 180–460 via `desktop.indicator_width`, UI spinbox in Система). Opacity level is configurable 25–100 % (`desktop.indicator_opacity`, default 0.85, UI slider). Position and visibility master toggle are stored with `QSettings("MyDive", "MyDive")`. The bottom of the pill has a thin context-fill bar (green < 50 %, orange < 75 %, red ≥ 75 %).
+`IndicatorWindow` is a frameless, translucent, always-on-top pill, draggable with the left mouse button; right click opens the same menu as the tray; double click opens settings. Default size is 240×46 px (configurable 180–460 via `desktop.indicator_width`, UI spinbox in Система). Opacity level is configurable 25–100 % (`desktop.indicator_opacity`, default 0.85, UI slider). Position and visibility master toggle are stored with `QSettings("MyDive", "MyDive")`. While the agent works, a right-side badge shows used/total actions (e.g. `3/200`, from `Agent.on_progress`). The bottom of the pill has a thin bar: during timed waits (waiting for speech after the wake word, confirmation, or an `ask_user` answer) it fills with wait progress; otherwise it shows session context fill (green < 50 %, orange < 75 %, red ≥ 75 %).
 
 **Auto-hide/fade (`desktop.indicator_auto_hide`, default true):** the indicator appears with a short fade on every state change (listening/thinking/acting/speaking/paused/error) and, when returning to `waiting_wake`, stays briefly (`desktop.indicator_hide_delay_ms`, default 1200 ms) then fades out smoothly (`desktop.indicator_fade_ms`, default 450 ms) and hides. `paused` and `error` stay visible. Disable the option to keep the indicator permanently visible. The same checkbox is in Settings → Система, and the `settings` tool accepts `desktop.indicator_auto_hide`, `desktop.indicator_opacity`, `desktop.indicator_width`.
 
@@ -38,7 +38,7 @@ States (`desktop/state.py`): the `waiting_wake` label is built from the configur
 
 | State | Russian label | Color | Meaning |
 |---|---|---|---|
-| `waiting_wake` | Жду «<кодовое слово>» (по умолчанию «Алиса») | blue `#4a90d9` | Listening for the wake phrase |
+| `waiting_wake` | Жду «<кодовое слово>» (по умолчанию «Компьютер») | blue `#4a90d9` | Listening for the wake phrase |
 | `listening` | Слушаю… | green `#2ecc71` | Recording the command, or a barge-in/confirmation answer |
 | `thinking` | Думаю… | orange `#f39c12` | Speech recognition / LLM request / after a tool result |
 | `acting` | Выполняю: <tool> | purple `#9b59b6` | Tool executing (Russian labels for known tools) |
@@ -56,14 +56,19 @@ Pulsing halo animation is enabled for `listening`, `thinking`, `acting`, `speaki
 - Pause/stop are cooperative: checked between microphone blocks (~50 ms configured block, at most one block of latency). In `paused` state no other states are emitted.
 - On startup errors (missing model, bad provider config) emit `error` state and pass the message to `on_error` for a tray warning.
 - When the agent's `settings` tool changes config, `assistant.reload_requested` makes the worker rebuild the assistant from the reloaded `config.toml` inside the same thread, adopting the previous session history and memory; settings changes therefore apply without losing the conversation.
-- Forwards `on_context` (tokens used/limit/ratio) and `on_compaction` (summary message) callbacks to the UI.
+- Forwards `on_context` (tokens used/limit/ratio), `on_compaction` (summary message), `on_progress` (action used/total) and `on_wait_progress` (0..1 or None) callbacks to the UI.
+
+## Voice interaction helpers
+
+- **`ask_user`**: while the agent runs, the tool callback calls `VoiceAssistant.ask_user(question)`: it temporarily suspends the interrupt monitor's microphone reading, speaks the question, records an answer with the clarify timeout/endpointer (wait bar active), transcribes it and returns it to the tool. On timeout/silence it returns an empty answer so the agent continues with a reasonable assumption. Dangerous-command confirmation uses the same monitor-suspend/wait-progress path.
+- **Spoken progress**: `announce` tool messages are spoken asynchronously; automatic throttled status phrases are spoken on tool calls (`voice.speak_progress`, `progress_interval_s`), and if the agent is still working after `voice.progress_delay_s` it says «Думаю над задачей…». Speech playback is serialized with the shared speech lock.
 
 ## Barge-in during speech
 
 While the answer is spoken, TTS playback runs in a worker thread and the microphone remains open feeding Vosk:
 
 - The user says the wake phrase → playback stops immediately via `player.stop()` (sounddevice stop).
-- The user then says either a stop word («стоп», «остановись», «замолчи», «хватит», «отмена», …) → handled locally, no LLM call, back to «Жду «Алиса»», or a new command → recorded and processed immediately in the same session without waiting for the previous answer to finish.
+- The user then says either a stop word («стоп», «остановись», «замолчи», «хватит», «отмена», …) → handled locally, no LLM call, back to waiting for the wake word, or a new command → recorded and processed immediately in the same session without waiting for the previous answer to finish.
 - Saying only the wake phrase and then silence stops playback and returns to waiting.
 - Background notifications played from other threads are also stopped when the wake phrase is detected in the listening loop.
 - The system prompt instructs the model never to say the wake word in answers to avoid self-interruption.
@@ -74,16 +79,16 @@ While the answer is spoken, TTS playback runs in a worker thread and the microph
 
 `SettingsDialog` (`desktop/settings_dialog.py`) tabs:
 
-1. **LLM** — provider (`opencode`, `openrouter`, `local`), model and Base URL selects with presets (editable for custom IDs), API key (password field) per provider; max actions per request (`llm.max_steps`, 1–200, default 30); reasoning effort select (`llm.reasoning_effort`: авто / minimal / low / medium / high / max, default low); session context window in tokens; compaction threshold %.
-2. **Распознавание речи** — `local_whisper` (model, device, compute type, language) or `openai` (Base URL, model, language, key).
+1. **LLM** — provider (`opencode`, `openrouter`, `local`), model and Base URL selects with presets (editable for custom IDs), API key (password field) per provider; max actions per request (`llm.max_steps`, 1–20000, default 200); reasoning effort select (`llm.reasoning_effort`: `none` — выключено (быстрее всего) / авто / minimal / low / medium / high / max, default `none`); session context window in tokens; compaction threshold %.
+2. **Распознавание речи** — `local_whisper` (model default `small`, device, compute type, language; selecting a model immediately starts a background download with a progress bar and readiness label «готова ✓»/size, or error) or `openai` (Base URL, model, language, key).
 3. **Синтез речи** — `macvox` (Base URL, voice, mode, format, optional key), `piper` (voice, model dir, CPU/CUDA, speed), `voxcpm2` (script path, mode, device, description), `openai` (Base URL, model, voice, key), `sapi` (voice). Piper is the fast local CPU option (~2× real time, ~60 MB voice, noticeably better than SAPI and far lighter than VoxCPM2).
-4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
-5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated), indicator width (180–460 px), indicator opacity slider (25–100 %), checkbox «Показывать индикатор при изменении состояния и плавно скрывать в ожидании».
+4. **Пробуждение и голос** — wake phrase «Кодовое слово», extra aliases, Vosk model path/status, speak-replies checkbox, «Озвучивать этапы работы (короткие оповещения о прогрессе)» checkbox, command language, wait-for-command after wake phrase (`audio.start_timeout_s`), wait-for-answer to ask_user (`audio.clarify_timeout_s`), end-of-command pause (`audio.silence_ms`), max command duration, mic RMS threshold.
+5. **Система** — «Запускать MyDive при входе в Windows» (HKCU Run value `MyDive`; frozen exe or `pythonw -m mydive desktop --config <path>` in dev), global pause hotkey (`desktop.pause_hotkey`, default `ctrl+alt+m`, empty disables; validated), indicator width (180–460 px), indicator opacity slider (25–100 %), checkbox «Показывать индикатор при изменении состояния и плавно скрывать в ожидании»; screenshot settings: resize select (оригинал 0 / 1920 / 1600 / 1280 / 1024 / 800 px), default grid checkbox, default cursor crosshair checkbox.
 6. **Автоматизация** — table of scheduled tasks (title, schedule, next run, speak, enabled) with «Добавить…», «Изменить…», «Удалить», «Вкл/Выкл», «Обновить»; edit dialog supports one-time (date/time), daily (HH:MM) and interval (every N minutes), prompt text and voice playback. Tasks are stored in `.mydive/automations.json`, also editable by voice via the `automations` tool. A background scheduler checks due tasks every 5 seconds, marks the run, executes the prompt through a fresh agent (memory injected) and shows/speaks the result.
 7. **Консоль** — live console inside settings: current state/context label plus a read-only auto-updating log of everything happening right now (same stream as «Журнал…»).
 8. **О программе** — version and hints.
 
-**GitHub updates:** check `/repos/<updates.repo>/releases/latest`; if newer version and an `.exe` asset exist, tray notification + menu action «Установить обновление vX…». Installing (frozen build) stops the service, downloads the installer in a background non-daemon thread, runs it silently without wizard pages, relaunches `%LOCALAPPDATA%\Programs\MyDive\MyDive.exe`; existing config, keys, memory and session are preserved. Automatic checks run 15 s after start and every `updates.check_interval_hours` (default 12). Dev builds only show the release URL.
+**GitHub updates:** check `/repos/<updates.repo>/releases/latest`; if newer version and an `.exe` asset exist, tray notification + menu action «Установить обновление vX…». Installing (frozen build) stops the service, downloads the installer in a background thread while the app stays open, then launches a hidden detached PowerShell helper with `CREATE_NO_WINDOW` (not `DETACHED_PROCESS`), writes `logs/update/mydive-update-helper.ps1`, waits for the old `MyDive` process to exit, runs the installer silently (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=russian /TASKS=""`) with `WaitForExit()`, and relaunches `%LOCALAPPDATA%\Programs\MyDive\MyDive.exe`; installer errors are logged to `logs/update.log`; existing config, keys, memory, skills and session are preserved. Automatic checks run 15 s after start and every `updates.check_interval_hours` (default 12). Dev builds only show the release URL.
 
 Enumerable options are selects (`QComboBox`) with valid choices: Whisper models/devices/compute types/languages, MacVox voices fetched from the server's `/api/voices`, Piper voices with installed markers, installed Windows SAPI voices, OpenAI TTS voices/models, VoxCPM2 modes/devices, reasoning efforts; model IDs/Base URL use editable combos with presets and hints. Free-text fields remain only for genuinely free-form values (wake phrase, aliases, description, paths). The current wake phrase drives the indicator/tray/log waiting label.
 
@@ -104,4 +109,4 @@ Saving merges into `config.toml` via tomlkit (comments/unrelated sections preser
 
 ## Shutdown and data
 
-On quit: hotkey timer stopped, service stopped (mic closed, tools closed), QSettings synced, tray hidden, indicator closed, event loop exits. Local runtime state lives in `.mydive/` (memory, OpenCode session map, browser profile) and `logs/`; in the frozen build everything user-writable lives under `%LOCALAPPDATA%\MyDive`.
+On quit: hotkey timer stopped, service stopped (mic closed, tools closed), QSettings synced, tray hidden, indicator closed, event loop exits. Local runtime state lives in `.mydive/` (memory, learned skills, session, automations, OpenCode session map, browser profile) and `logs/`; in the frozen build everything user-writable lives under `%LOCALAPPDATA%\MyDive`.

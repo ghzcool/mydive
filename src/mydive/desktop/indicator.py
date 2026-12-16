@@ -41,6 +41,9 @@ class IndicatorWindow(QWidget):
         self._detail = ""
         self._wake_phrase = "Алиса"
         self._context_ratio: float | None = None
+        self._actions_used: int | None = None
+        self._actions_total: int | None = None
+        self._wait_progress: float | None = None
         self._phase = 0.0
         self._opacity_level = DEFAULT_INDICATOR_OPACITY
         self._drag_offset: QPoint | None = None
@@ -166,6 +169,42 @@ class IndicatorWindow(QWidget):
     def context_ratio(self) -> float | None:
         return self._context_ratio
 
+    def actions_text(self) -> str:
+        if self._actions_used is None or not self._actions_total:
+            return ""
+        return f"{self._actions_used}/{self._actions_total}"
+
+    def set_actions(self, used: int | None, total: int | None) -> None:
+        """Show how many actions (steps) of the per-request limit have been used."""
+        if used is None or total is None:
+            self._actions_used = None
+            self._actions_total = None
+        else:
+            try:
+                self._actions_used = max(0, int(used))
+                self._actions_total = max(0, int(total))
+            except (TypeError, ValueError):
+                self._actions_used = None
+                self._actions_total = None
+        self.update()
+
+    def wait_progress(self) -> float | None:
+        return self._wait_progress
+
+    def set_wait_progress(self, progress: float | None) -> None:
+        """Set timed-wait progress (0..1) painted as the bottom fill bar; None hides it."""
+        if progress is None:
+            if self._wait_progress is not None:
+                self._wait_progress = None
+                self.update()
+            return
+        try:
+            value = float(progress)
+        except (TypeError, ValueError):
+            value = 0.0
+        self._wait_progress = max(0.0, min(1.0, value))
+        self.update()
+
     def set_wake_phrase(self, phrase: str | None) -> None:
         from .state import wake_display_name
 
@@ -184,6 +223,8 @@ class IndicatorWindow(QWidget):
     def set_state(self, state: str, detail: str = "") -> None:
         self._state = state
         self._detail = detail or ""
+        if state != "listening":
+            self._wait_progress = None
         info = state_info(state)
         if info.get("pulse"):
             self._phase = 0.0
@@ -244,24 +285,56 @@ class IndicatorWindow(QWidget):
         text = display_text(self._state, self._detail, self._wake_phrase)
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
+        actions_text = self.actions_text()
+        right_reserved = 11.0
+        if actions_text:
+            actions_font = QFont("Segoe UI", 8)
+            painter.setFont(actions_font)
+            actions_metrics = QFontMetrics(actions_font)
+            badge_w = actions_metrics.horizontalAdvance(actions_text) + 12.0
+            badge_rect = QRectF(
+                self.width() - 11.0 - badge_w,
+                8.0,
+                badge_w,
+                float(self.height()) - 22.0,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 28))
+            painter.drawRoundedRect(badge_rect, 7.0, 7.0)
+            painter.setPen(QColor("#AEBBCB"))
+            painter.drawText(
+                badge_rect,
+                int(Qt.AlignmentFlag.AlignCenter),
+                actions_text,
+            )
+            right_reserved = 11.0 + badge_w + 6.0
         painter.setFont(font)
         painter.setPen(QColor("#F3F6FA"))
-        text_rect = QRectF(37.0, -3.0, self.width() - 37.0 - 11.0, float(self.height()) - 3.0)
+        text_rect = QRectF(37.0, -3.0, self.width() - 37.0 - right_reserved, float(self.height()) - 3.0)
         metrics = QFontMetrics(font)
-        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(max(10.0, text_rect.width())))
         painter.drawText(
             text_rect,
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
             elided,
         )
 
-        # Session context fill bar
-        if self._context_ratio is not None:
+        # Bottom bar: timed-wait progress takes precedence over the session context fill.
+        bar_x = 13.0
+        bar_w = self.width() - 26.0
+        bar_h = 3.5
+        bar_y = self.height() - 8.0
+        if self._wait_progress is not None:
+            ratio = max(0.0, min(1.0, self._wait_progress))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 35))
+            painter.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 1.7, 1.7)
+            if ratio > 0.0:
+                painter.setBrush(QColor("#56B6F7"))
+                fill_w = max(bar_h, bar_w * ratio)
+                painter.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 1.7, 1.7)
+        elif self._context_ratio is not None:
             ratio = max(0.0, min(1.0, self._context_ratio))
-            bar_x = 13.0
-            bar_w = self.width() - 26.0
-            bar_h = 3.5
-            bar_y = self.height() - 8.0
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 35))
             painter.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 1.7, 1.7)

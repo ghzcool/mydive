@@ -3,8 +3,8 @@
 
 [llm]
 active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
-max_steps = 30             # maximum tool/LLM steps per request (actions budget)
-reasoning_effort = "low"   # "", "minimal", "low", "medium", "high", "max" — lower = faster, less thinking
+max_steps = 200            # maximum tool/LLM steps per request (actions budget, max 20000)
+reasoning_effort = "none"  # "", "none", "minimal", "low", "medium", "high", "max" — "none" disables reasoning
 max_history_messages = 60
 context_window_tokens = 1000000  # session context budget used for the fill indicator and compaction
 compact_at_ratio = 0.7          # compact the session when this share of the window is used
@@ -12,6 +12,10 @@ compact_keep_turns = 2          # number of recent user turns kept verbatim afte
 
 [memory]
 path = ".mydive/memory.md"      # persistent memory (untracked), injected into the system prompt
+
+[skills]
+path = ".mydive/skills.md"      # auto-learned general reusable skills (untracked), injected into the prompt
+auto_learn = true               # automatically extract abstract reusable skills after tool-based tasks
 
 [automation]
 path = ".mydive/automations.json"  # scheduled one-time/daily/interval tasks
@@ -54,7 +58,7 @@ timeout_s = 180
 active = "local_whisper"   # local_whisper | openai | "pkg.module:Class"
 
 [stt.local_whisper]
-model = "whisper-large-v3-turbo"
+model = "small"
 device = "auto"
 compute_type = "auto"
 language = "ru"
@@ -126,11 +130,17 @@ max_command_s = 60
 pre_roll_ms = 300
 rms_threshold = 0.02
 start_timeout_s = 3
+clarify_timeout_s = 10        # how long ask_user waits for a spoken answer before continuing
+clarify_silence_ms = 900
+clarify_max_duration_s = 15
 block_ms = 50
 
 [voice]
 speak_replies = true
 language = ""
+speak_progress = true         # speak short progress updates while the agent works
+progress_delay_s = 5.0        # announce "thinking" if a task runs longer than this
+progress_interval_s = 8.0     # minimum pause between automatic progress announcements
 
 [agent]
 system_prompt_extra = ""
@@ -145,6 +155,13 @@ indicator_opacity = 0.85      # indicator opacity level 0.25-1.0
 indicator_auto_hide = true    # show indicator on state changes and fade out while waiting for the wake word
 indicator_hide_delay_ms = 1200
 indicator_fade_ms = 450
+
+[tools.screenshot]
+max_width = 1600           # resize mode: 0 = original, or max width in px (1920/1600/1280/1024/800)
+jpeg_quality = 80
+grid = false               # default coordinate grid overlay
+crosshair = false          # default cursor crosshair overlay
+grid_step = 100            # grid step in screen pixels
 
 [tools.shell]
 timeout_s = 60

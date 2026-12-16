@@ -1,11 +1,101 @@
-"""On-demand screen capture tool."""
+"""On-demand screen capture tool with optional coordinate grid/crosshair and shared mapping."""
 
 from __future__ import annotations
 
 import io
+import math
+import threading
 from typing import Any
 
 from .base import ImageAttachment, Tool, ToolResult
+
+
+class ScreenMapping:
+    """Mapping from the most recent screenshot pixels back to original screen pixels."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.origin_x = 0.0
+        self.origin_y = 0.0
+        self.scale_x = 1.0
+        self.scale_y = 1.0
+        self.image_w = 0
+        self.image_h = 0
+        self.valid = False
+
+    def update(
+        self,
+        origin_x: float,
+        origin_y: float,
+        scale_x: float,
+        scale_y: float,
+        image_w: int,
+        image_h: int,
+    ) -> None:
+        with self._lock:
+            self.origin_x = float(origin_x)
+            self.origin_y = float(origin_y)
+            self.scale_x = float(scale_x)
+            self.scale_y = float(scale_y)
+            self.image_w = int(image_w)
+            self.image_h = int(image_h)
+            self.valid = True
+
+    def to_screen(self, x: float, y: float) -> tuple[int, int]:
+        with self._lock:
+            if not self.valid:
+                raise ValueError(
+                    "No screenshot coordinates available yet: take a screenshot first or use screen coordinates."
+                )
+            screen_x = self.origin_x + float(x) * self.scale_x
+            screen_y = self.origin_y + float(y) * self.scale_y
+            return int(round(screen_x)), int(round(screen_y))
+
+    def info(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "valid": self.valid,
+                "origin_x": self.origin_x,
+                "origin_y": self.origin_y,
+                "scale_x": self.scale_x,
+                "scale_y": self.scale_y,
+                "image_w": self.image_w,
+                "image_h": self.image_h,
+            }
+
+
+def _load_font(size: int = 12):
+    from PIL import ImageFont
+
+    for name in ("arial.ttf", "segoeui.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:  # noqa: BLE001 - font availability varies
+            continue
+    try:
+        return ImageFont.load_default()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cursor_position() -> tuple[int, int] | None:
+    """Return current cursor screen coordinates even when the cursor is hidden."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        point = wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+            return int(point.x), int(point.y)
+    except Exception:  # noqa: BLE001 - non-Windows or restricted environment
+        pass
+    try:
+        import pyautogui
+
+        pos = pyautogui.position()
+        return int(pos.x), int(pos.y)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class ScreenshotTool(Tool):
@@ -13,8 +103,11 @@ class ScreenshotTool(Tool):
     description = (
         "Capture the current screen on demand. Returns the full screen size, captured area size, "
         "returned screenshot size, the screenshot/screen size ratio, the screen/screenshot coordinate "
-        "scale factor and the origin, plus the image itself. Mouse coordinates use original screen "
-        "pixels: convert image coordinates using the reported scale factor and origin."
+        "scale factor and origin, plus the image itself. Optional overlays: grid=true draws a faint "
+        "translucent pink coordinate grid every 100 screen pixels with coordinate labels along the top/left "
+        "edges; crosshair=true draws a crosshair at the current mouse cursor position even if the cursor is "
+        "hidden. Mouse/input_queue accept either original screen pixels (coordinate_space='screen') or "
+        "screenshot pixels directly (coordinate_space='screenshot') using the reported mapping."
     )
     parameters = {
         "type": "object",
@@ -32,7 +125,15 @@ class ScreenshotTool(Tool):
             },
             "max_width": {
                 "type": "integer",
-                "description": "Maximum width of the returned image in pixels (default 1600).",
+                "description": "Maximum width of the returned image in pixels (0 = original, no resize).",
+            },
+            "grid": {
+                "type": "boolean",
+                "description": "Overlay a faint translucent pink coordinate grid (step 100 screen px) with edge labels.",
+            },
+            "crosshair": {
+                "type": "boolean",
+                "description": "Overlay a crosshair at the current cursor position (even if cursor is hidden).",
             },
         },
     }
@@ -41,12 +142,92 @@ class ScreenshotTool(Tool):
         super().__init__(options)
         self.default_max_width = int(self.options.get("max_width", 1600))
         self.quality = int(self.options.get("jpeg_quality", 80))
+        self.default_grid = bool(self.options.get("grid", False))
+        self.default_crosshair = bool(self.options.get("crosshair", False))
+        self.grid_step = max(10, int(self.options.get("grid_step", 100)))
+        screen_map = self.options.get("_screen_map")
+        self.screen_map = screen_map if isinstance(screen_map, ScreenMapping) else ScreenMapping()
+
+    def _draw_overlays(
+        self,
+        image: Any,
+        *,
+        origin_x: int,
+        origin_y: int,
+        orig_w: int,
+        orig_h: int,
+        scale_x: float,
+        scale_y: float,
+        grid: bool,
+        crosshair: bool,
+        cursor: tuple[int, int] | None,
+    ):
+        from PIL import Image, ImageDraw
+
+        width, height = image.size
+        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        font = _load_font(11)
+
+        if grid:
+            step = self.grid_step
+            grid_color = (255, 105, 180, 70)
+            label_color = (255, 105, 180, 175)
+            # Vertical lines (screen X multiples).
+            first_x = int(math.ceil(float(origin_x) / step) * step)
+            sx = first_x
+            while sx < origin_x + orig_w:
+                img_x = (sx - origin_x) / scale_x
+                if 0 <= img_x < width:
+                    draw.line([(img_x, 0), (img_x, height)], fill=grid_color, width=1)
+                    label = str(sx)
+                    draw.text((img_x + 2, 2), label, fill=label_color, font=font)
+                sx += step
+            # Horizontal lines (screen Y multiples).
+            first_y = int(math.ceil(float(origin_y) / step) * step)
+            sy = first_y
+            while sy < origin_y + orig_h:
+                img_y = (sy - origin_y) / scale_y
+                if 0 <= img_y < height:
+                    draw.line([(0, img_y), (width, img_y)], fill=grid_color, width=1)
+                    draw.text((2, img_y + 1), str(sy), fill=label_color, font=font)
+                sy += step
+
+        if crosshair and cursor is not None:
+            cx, cy = cursor
+            if (
+                origin_x <= cx < origin_x + orig_w
+                and origin_y <= cy < origin_y + orig_h
+            ):
+                img_x = (cx - origin_x) / scale_x
+                img_y = (cy - origin_y) / scale_y
+                cross_color = (0, 255, 190, 205)
+                draw.line([(img_x, 0), (img_x, height)], fill=cross_color, width=1)
+                draw.line([(0, img_y), (width, img_y)], fill=cross_color, width=1)
+                radius = 7
+                draw.ellipse(
+                    [img_x - radius, img_y - radius, img_x + radius, img_y + radius],
+                    outline=cross_color,
+                    width=2,
+                )
+                label = f"{cx},{cy}"
+                text_x = img_x + 10 if img_x + 80 < width else max(2, img_x - 72)
+                text_y = img_y + 10 if img_y + 20 < height else max(2, img_y - 20)
+                draw.rectangle(
+                    [text_x - 3, text_y - 1, text_x + 68, text_y + 15],
+                    fill=(0, 0, 0, 120),
+                )
+                draw.text((text_x, text_y), label, fill=cross_color, font=font)
+
+        return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
     def run(
         self,
         monitor: int = 1,
         region: list[int] | None = None,
         max_width: int | None = None,
+        grid: bool | None = None,
+        crosshair: bool | None = None,
     ) -> ToolResult:
         import mss
         from PIL import Image
@@ -71,6 +252,7 @@ class ScreenshotTool(Tool):
             shot = sct.grab(bbox)
             image = Image.frombytes("RGB", shot.size, shot.rgb)
 
+        cursor = _cursor_position()
         orig_w, orig_h = image.size
         primary_w = int(monitors[1]["width"]) if len(monitors) > 1 else orig_w
         primary_h = int(monitors[1]["height"]) if len(monitors) > 1 else orig_h
@@ -78,29 +260,64 @@ class ScreenshotTool(Tool):
             f"{i}: {int(m['width'])}x{int(m['height'])} at ({int(m['left'])},{int(m['top'])})"
             for i, m in enumerate(monitors[1:], start=1)
         )
-        limit = int(max_width) if max_width else self.default_max_width
+        limit = self.default_max_width if max_width is None else int(max_width)
         scale_x = 1.0
         scale_y = 1.0
-        if limit and orig_w > limit:
+        resized = False
+        if limit > 0 and orig_w > limit:
             new_w = limit
             new_h = max(1, round(orig_h * limit / orig_w))
             image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
             scale_x = orig_w / float(new_w)
             scale_y = orig_h / float(new_h)
+            resized = True
         ret_w, ret_h = image.size
+        origin_x = int(bbox["left"])
+        origin_y = int(bbox["top"])
+        self.screen_map.update(origin_x, origin_y, scale_x, scale_y, ret_w, ret_h)
+
+        use_grid = self.default_grid if grid is None else bool(grid)
+        use_crosshair = self.default_crosshair if crosshair is None else bool(crosshair)
+        if use_grid or use_crosshair:
+            image = self._draw_overlays(
+                image,
+                origin_x=origin_x,
+                origin_y=origin_y,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                grid=use_grid,
+                crosshair=use_crosshair,
+                cursor=cursor,
+            )
 
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=self.quality)
+        resize_desc = (
+            f"resized max_width={limit}" if resized else ("original (no resize)" if limit <= 0 else "original (fits max_width)")
+        )
+        cursor_text = "n/a"
+        if cursor is not None:
+            cx, cy = cursor
+            in_bounds = origin_x <= cx < origin_x + orig_w and origin_y <= cy < origin_y + orig_h
+            img_x = (cx - origin_x) / scale_x
+            img_y = (cy - origin_y) / scale_y
+            inside = f"inside captured area at screenshot ({img_x:.1f},{img_y:.1f})" if in_bounds else "outside captured area"
+            cursor_text = f"screen ({cx},{cy}), {inside}"
         text = (
             f"Screen captured: full screen {primary_w}x{primary_h} px (monitors: {monitor_sizes or 'n/a'}); "
-            f"captured area original {orig_w}x{orig_h} px at origin=({bbox['left']},{bbox['top']}); "
-            f"returned screenshot {ret_w}x{ret_h} px; "
+            f"captured area original {orig_w}x{orig_h} px at origin=({origin_x},{origin_y}); "
+            f"returned screenshot {ret_w}x{ret_h} px ({resize_desc}); "
             f"size ratio screenshot/screen = {ret_w / float(primary_w):.4f} x {ret_h / float(primary_h):.4f} "
             f"(returned/captured area = {ret_w / float(orig_w):.4f} x {ret_h / float(orig_h):.4f}); "
             f"coordinate scale factor screen/screenshot = {scale_x:.4f} x {scale_y:.4f} "
-            f"(screen_x = image_x * {scale_x:.4f} + {bbox['left']}, "
-            f"screen_y = image_y * {scale_y:.4f} + {bbox['top']}). "
-            "Mouse coordinates are original screen pixels."
+            f"(screen_x = image_x * {scale_x:.4f} + {origin_x}, "
+            f"screen_y = image_y * {scale_y:.4f} + {origin_y}). "
+            f"Overlays: grid={'on' if use_grid else 'off'} (step {self.grid_step}px), "
+            f"crosshair={'on' if use_crosshair else 'off'}; cursor position: {cursor_text}. "
+            "Mouse/input_queue can use these screenshot pixels directly with coordinate_space='screenshot' "
+            "(no manual recalculation), or original screen pixels with coordinate_space='screen'."
         )
         return ToolResult(
             text=text,

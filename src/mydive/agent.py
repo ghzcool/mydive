@@ -29,16 +29,18 @@ Operating rules:
 - For YouTube requests: for "open the latest/last video from <channel>" use `browser` with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` then `youtube_play` with the matching index. For "like and close", call `like` then `close`. The `like` action requires the user to be signed in inside the persistent browser profile; report clearly if confirmation fails.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
 - Persistent memory: when the user asks you to remember something (their name, preferences, persona or speaking style, how to address them, grammar/gender preferences), call the `memory` tool with action="save" right away. Use action="list"/"delete"/"clear" to manage entries when asked.
+- General skills: the `skills` tool stores abstract reusable techniques/workflows/pitfalls (no task-specific names, paths, URLs, app names or private data). Whenever you discover a genuinely reusable general lesson during work, save it with `skills` action="save" before finishing; apply the "Learned general skills" section when relevant.
+- Clarifying questions: if something is genuinely unclear and guessing could cause wrong or destructive actions, call `ask_user` with one short spoken question. If the user does not answer in time, continue with the most reasonable assumption instead of stalling.
+- Spoken progress: during long multi-step tasks or before slow steps, call `announce` with a short status sentence in the user's language so the user knows what you are doing; keep it brief and do not spam.
 - Follow the "Saved memory" section in this prompt exactly in every reply. If the user asks to speak as a female character or use feminine grammatical forms, consistently use the matching gender/endings (in Russian, e.g. «я запомнила», «я рада», «готова»), even if earlier messages used other forms.
 - You can inspect and change MyDive program settings with the `settings` tool (TTS provider/voice, pause timings after the wake word and at the end of a command, wake phrase, models, context limits, etc.). Use it immediately for voice requests like changing the voice, pause or wake word, then confirm briefly what changed.
 - Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
-- Screenshot tool results report full screen size, captured/screenshot sizes, the screenshot/screen ratio and the coordinate scale factor + origin. Mouse/input_queue coordinates are original screen pixels: convert image coordinates using that scale factor and origin.
+- Screenshot tool results report full screen size, captured/screenshot sizes, the screenshot/screen ratio and the coordinate scale factor + origin. Use `grid=true` when you need coordinate references on the screenshot (faint pink 100 px grid with labelled edges) and `crosshair=true` to see where the cursor currently is (even if hidden). Mouse/input_queue accept `coordinate_space="screenshot"` to use screenshot pixels directly without recalculation, or `coordinate_space="screen"` for original screen pixels.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
 - For coding tasks or multi-step software work, use the `opencode` tool instead of editing many files through the GUI. Pass a meaningful `project_dir`: for a new project use a new folder name (e.g. "my-android-app"), which is created under the configured projects root; for follow-up requests about the same project pass the same folder so its stored OpenCode session continues.
 - For long software tasks (e.g. creating an app), use `opencode` with action="start" so the user is notified when it finishes, then tell the user briefly that work has started. Use action="run" only for quick tasks where you need the result immediately.
 - Dangerous shell commands may require user confirmation; if refused, do not try to bypass it.
-- If the request is ambiguous in a way that could cause damage, ask a brief clarifying question instead of guessing.
 
 Current local date/time: {now}.
 """
@@ -60,14 +62,17 @@ class Agent:
         llm: LLMClient,
         registry: ToolRegistry,
         *,
-        max_steps: int = 12,
+        max_steps: int = 200,
         max_history_messages: int = 60,
         system_prompt: str | None = None,
         session_id: str | None = None,
         confirm: Callable[[str], bool] | None = None,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_tool_result: Callable[[ToolCall, ToolResult], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
         memory_store: Any = None,
+        skill_store: Any = None,
+        auto_learn_skills: bool = False,
         context_window_tokens: int = 1000000,
         compact_at_ratio: float = 0.7,
         compact_keep_turns: int = 2,
@@ -85,7 +90,10 @@ class Agent:
         self.confirm = confirm
         self.on_tool_call = on_tool_call
         self.on_tool_result = on_tool_result
+        self.on_progress = on_progress
         self.memory_store = memory_store
+        self.skill_store = skill_store
+        self.auto_learn_skills = bool(auto_learn_skills)
         self.context_window_tokens = max(1000, int(context_window_tokens))
         self.compact_at_ratio = float(compact_at_ratio)
         self.compact_keep_turns = max(0, int(compact_keep_turns))
@@ -254,6 +262,13 @@ class Agent:
                 memory_block = ""
             if memory_block:
                 parts.append(memory_block)
+        if self.skill_store is not None:
+            try:
+                skills_block = self.skill_store.as_prompt()
+            except Exception:  # noqa: BLE001 - skills must never break the agent
+                skills_block = ""
+            if skills_block:
+                parts.append(skills_block)
         if self._compacted_summary:
             parts.append("## Earlier conversation summary (compacted)\n" + self._compacted_summary)
         return "\n\n".join(parts)
@@ -391,6 +406,66 @@ class Agent:
         """Release resources held by registered tools."""
         self.registry.close()
 
+    def _emit_progress(self, used: int, total: int, *, phase: str = "thinking", tool: str = "") -> None:
+        if self.on_progress is None:
+            return
+        info = {
+            "used": int(used),
+            "total": int(total),
+            "max_steps": int(total),
+            "phase": phase,
+            "tool": tool,
+        }
+        try:
+            self.on_progress(info)
+        except Exception:  # noqa: BLE001 - UI callbacks must not break the agent
+            pass
+
+    def _schedule_skill_learning(self, user_text: str, answer_text: str, tool_names: list[str]) -> None:
+        """Extract at most one abstract reusable skill from a completed task in the background."""
+        if self.skill_store is None:
+            return
+        task = " ".join(str(user_text or "").split())[:1200]
+        outcome = " ".join(str(answer_text or "").split())[:800]
+        tools_text = ", ".join(sorted(set(tool_names))) or "(none)"
+        store = self.skill_store
+        session_id = self.session_id
+
+        def worker() -> None:
+            try:
+                prompt = (
+                    "You extract general reusable skills for a desktop assistant. "
+                    "Given one completed task, output at most ONE concise abstract skill (one sentence) "
+                    "that would help with future DIFFERENT tasks. Remove all task-specific details: "
+                    "no names, paths, URLs, app/site/project names, user data or concrete targets. "
+                    "If nothing genuinely general and reusable can be learned, output exactly NONE. "
+                    "Output only the skill sentence, no bullets or quotes."
+                )
+                response = self.llm.complete(
+                    [
+                        {"role": "system", "content": prompt},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Task: {task}\nTools used: {tools_text}\nOutcome: {outcome}"
+                            ),
+                        },
+                    ],
+                    tools=None,
+                    session_id=session_id,
+                )
+                content = " ".join(str(response.content or "").split()).strip().strip("\"'")
+                if not content or content.upper() in {"NONE", "NO", "N/A", "(NONE)"} or len(content) < 8:
+                    return
+                if len(content) > 360:
+                    content = content[:360].rsplit(" ", 1)[0]
+                store.save(content)
+                logger.info("auto-learned general skill: %s", content)
+            except Exception as exc:  # noqa: BLE001 - learning must never break tasks
+                logger.warning("skill auto-learning failed: %s", exc)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-skill-learn").start()
+
     def run(self, user_text: str) -> str:
         """Process one user command and return the final assistant text.
 
@@ -400,12 +475,15 @@ class Agent:
         self._clear_control()
         self.messages.append({"role": "user", "content": user_text})
         self._trim_history()
+        tools_used: list[str] = []
 
         for _step in range(self.max_steps):
+            step_number = _step + 1
             if self._cancel_event.is_set():
                 with self._inbox_lock:
                     self._inbox.clear()
                 raise TaskCancelled()
+            self._emit_progress(step_number, self.max_steps, phase="thinking")
             self._drain_inbox()
             self._refresh_system_prompt()
             tokens = self._update_context_usage()
@@ -431,6 +509,8 @@ class Agent:
                 self._trim_history()
                 self._update_context_usage()
                 self.save_session()
+                if self.auto_learn_skills and tools_used:
+                    self._schedule_skill_learning(user_text, text, tools_used)
                 return text
 
             self.messages.append(self._assistant_message(response))
@@ -450,6 +530,8 @@ class Agent:
                     else:
                         cancelled = True
                     break
+                tools_used.append(str(call.name))
+                self._emit_progress(step_number, self.max_steps, phase="tool", tool=str(call.name))
                 if self.on_tool_call:
                     self.on_tool_call(call)
                 result, status = self._execute_interruptible(call)

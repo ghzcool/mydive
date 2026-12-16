@@ -107,8 +107,8 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "llm.openrouter.base_url": _nonempty_str,
     "llm.local.model": _nonempty_str,
     "llm.local.base_url": _nonempty_str,
-    "llm.max_steps": _int_range(1, 200),
-    "llm.reasoning_effort": _enum("", "minimal", "low", "medium", "high", "max"),
+    "llm.max_steps": _int_range(1, 20000),
+    "llm.reasoning_effort": _enum("", "none", "minimal", "low", "medium", "high", "max"),
     "llm.max_history_messages": _int_range(10, 500),
     "llm.context_window_tokens": _int_range(2000, 2000000),
     "llm.compact_at_ratio": _float_range(0.3, 0.95),
@@ -147,13 +147,24 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "wake.vosk.model_path": _nonempty_str,
     "voice.speak_replies": _bool,
     "voice.language": _string,
+    "voice.speak_progress": _bool,
+    "voice.progress_delay_s": _float_range(0.0, 60.0),
+    "voice.progress_interval_s": _float_range(0.0, 120.0),
     # Audio / pauses
     "audio.silence_ms": _int_range(300, 10000),
     "audio.start_timeout_s": _float_range(1.0, 30.0),
+    "audio.clarify_timeout_s": _float_range(1.0, 60.0),
     "audio.max_command_s": _int_range(5, 120),
     "audio.rms_threshold": _float_range(0.005, 0.5),
     "audio.block_ms": _int_range(20, 500),
     "audio.pre_roll_ms": _int_range(0, 2000),
+    # Tools
+    "tools.screenshot.max_width": _int_range(0, 10000),
+    "tools.screenshot.grid": _bool,
+    "tools.screenshot.crosshair": _bool,
+    "tools.screenshot.grid_step": _int_range(10, 1000),
+    # Skills
+    "skills.auto_learn": _bool,
     # Desktop
     "desktop.pause_hotkey": _hotkey,
     "desktop.indicator_width": _int_range(180, 460),
@@ -194,11 +205,14 @@ class SettingsTool(Tool):
         "tts.macvox.voice; tts.macvox.base_url; tts.voxcpm2.description; tts.piper.voice; "
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
-        "voice.speak_replies (bool); voice.language; llm.active; llm.opencode.model; llm.openrouter.model; "
-        "llm.local.model; llm.local.base_url; llm.max_steps (1-200, actions budget per request); "
-        "llm.reasoning_effort (''|minimal|low|medium|high|max — lower means faster/less thinking); "
+        "voice.speak_replies (bool); voice.language; voice.speak_progress (bool); "
+        "llm.active; llm.opencode.model; llm.openrouter.model; "
+        "llm.local.model; llm.local.base_url; llm.max_steps (1-20000, actions budget per request); "
+        "llm.reasoning_effort (''|none|minimal|low|medium|high|max; 'none' disables reasoning); "
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
-        "stt.active; stt.local_whisper.model; desktop.pause_hotkey; desktop.indicator_width; "
+        "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
+        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); skills.auto_learn (bool); "
+        "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
     )
@@ -253,8 +267,8 @@ class SettingsTool(Tool):
                 "active": llm_active,
                 "model": cfg.get(f"llm.{llm_active}.model", ""),
                 "base_url": cfg.get(f"llm.{llm_active}.base_url", ""),
-                "max_steps": cfg.get("llm.max_steps", 30),
-                "reasoning_effort": cfg.get("llm.reasoning_effort", ""),
+                "max_steps": cfg.get("llm.max_steps", 200),
+                "reasoning_effort": cfg.get("llm.reasoning_effort", "none"),
                 "context_window_tokens": cfg.get("llm.context_window_tokens", 1000000),
                 "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.7),
                 "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),
@@ -276,12 +290,24 @@ class SettingsTool(Tool):
             "voice": {
                 "speak_replies": cfg.get("voice.speak_replies", True),
                 "language": cfg.get("voice.language", ""),
+                "speak_progress": cfg.get("voice.speak_progress", True),
+                "progress_delay_s": cfg.get("voice.progress_delay_s", 5.0),
+                "progress_interval_s": cfg.get("voice.progress_interval_s", 8.0),
             },
             "audio": {
                 "silence_ms": cfg.get("audio.silence_ms", 1200),
-                "start_timeout_s": cfg.get("audio.start_timeout_s", 6),
-                "max_command_s": cfg.get("audio.max_command_s", 20),
+                "start_timeout_s": cfg.get("audio.start_timeout_s", 3),
+                "clarify_timeout_s": cfg.get("audio.clarify_timeout_s", 10.0),
+                "max_command_s": cfg.get("audio.max_command_s", 60),
                 "rms_threshold": cfg.get("audio.rms_threshold", 0.02),
+            },
+            "tools": {
+                "screenshot.max_width": cfg.get("tools.screenshot.max_width", 1600),
+                "screenshot.grid": cfg.get("tools.screenshot.grid", False),
+                "screenshot.crosshair": cfg.get("tools.screenshot.crosshair", False),
+            },
+            "skills": {
+                "auto_learn": cfg.get("skills.auto_learn", True),
             },
             "desktop": {
                 "pause_hotkey": cfg.get("desktop.pause_hotkey", ""),

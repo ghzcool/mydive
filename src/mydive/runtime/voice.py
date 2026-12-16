@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 from ..agent import TaskCancelled
@@ -21,6 +22,22 @@ from ..tts import create_tts
 from ..wake import create_wake
 
 ERROR_SPEECH = "Не получилось выполнить команду."
+
+PROGRESS_PHRASES = {
+    "screenshot": "Смотрю на экран.",
+    "browser": "Работаю в браузере.",
+    "opencode": "Запускаю OpenCode.",
+    "shell": "Выполняю команду в терминале.",
+    "mouse": "Управляю мышью.",
+    "keyboard": "Печатаю.",
+    "input_queue": "Выполняю действия мышью и клавиатурой.",
+    "windows": "Переключаю окна.",
+    "system": "Настраиваю систему.",
+    "automations": "Работаю с автоматизациями.",
+    "settings": "Меняю настройки.",
+    "memory": "Запоминаю.",
+    "skills": "Запоминаю навык.",
+}
 
 
 class VoiceAssistant:
@@ -45,7 +62,12 @@ class VoiceAssistant:
         should_continue: Callable[[], bool] | None = None,
         on_context: Callable[[dict[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        on_wait_progress: Callable[[float | None], None] | None = None,
         agent_interrupt_monitor: bool = False,
+        speak_progress: bool = False,
+        progress_delay_s: float = 5.0,
+        progress_interval_s: float = 8.0,
     ):
         self.mic = mic
         self.wake = wake
@@ -63,11 +85,20 @@ class VoiceAssistant:
         self.should_continue = should_continue
         self.on_context = on_context
         self.on_compaction = on_compaction
+        self.on_progress = on_progress
+        self.on_wait_progress = on_wait_progress
         self.agent_interrupt_monitor = bool(agent_interrupt_monitor)
+        self.speak_progress = bool(speak_progress)
+        self.progress_delay_s = float(progress_delay_s)
+        self.progress_interval_s = float(progress_interval_s)
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
         self._mic_open = False
+        self._interrupt_monitor: dict[str, Any] | None = None
+        self._user_interaction_active = threading.Event()
+        self._last_progress_speech_at = 0.0
+        self._last_progress_phrase = ""
 
     def _open_mic(self) -> None:
         """Open the input stream once and keep it open across phases (avoids PortAudio open/close races)."""
@@ -94,11 +125,21 @@ class VoiceAssistant:
 
     # --- callbacks ------------------------------------------------------
     def _set_state(self, state: str, detail: str = "") -> None:
+        if state != "listening":
+            self._report_wait(None)
         if self.on_state is not None:
             try:
                 self.on_state(state, detail)
             except Exception:  # noqa: BLE001 - UI callbacks must not break audio
                 pass
+
+    def _report_wait(self, progress: float | None) -> None:
+        if self.on_wait_progress is None:
+            return
+        try:
+            self.on_wait_progress(progress)
+        except Exception:  # noqa: BLE001 - UI callbacks must not break audio
+            pass
 
     def _continue(self) -> bool:
         if self.should_continue is None:
@@ -110,14 +151,59 @@ class VoiceAssistant:
 
     def _speak(self, text: str) -> None:
         try:
-            wav = self.tts.synthesize(text)
             with self._speak_lock:
+                wav = self.tts.synthesize(text)
                 begin = getattr(self.player, "begin", None)
                 if callable(begin):
                     begin()
                 self.player.play_wav_bytes(wav)
         except Exception as exc:  # noqa: BLE001
             print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    # --- spoken progress updates ---------------------------------------
+    def _speak_progress_async(self, text: str, *, force: bool = False) -> None:
+        message = " ".join(str(text or "").split()).strip()
+        if not message or not self.speak_replies:
+            return
+        if self._user_interaction_active.is_set():
+            return
+        now = time.monotonic()
+        if not force and self.progress_interval_s > 0 and (now - self._last_progress_speech_at) < self.progress_interval_s:
+            return
+        self._last_progress_speech_at = now
+
+        def worker() -> None:
+            try:
+                if self._continue() and not self._user_interaction_active.is_set():
+                    self._speak(message)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[voice] progress speech error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-progress-speech").start()
+
+    def announce(self, text: str) -> None:
+        """Speak a status message requested by the agent (announce tool)."""
+        message = " ".join(str(text or "").split()).strip()
+        if not message:
+            return
+        print(f"[announce] {message}", flush=True)
+        if self.speak_replies and self._continue():
+            self._speak_progress_async(message, force=True)
+
+    def announce_tool_progress(self, tool_name: str) -> None:
+        """Automatic short spoken updates for meaningful tool steps (throttled)."""
+        if not self.speak_progress or not self.speak_replies:
+            return
+        phrase = PROGRESS_PHRASES.get(str(tool_name or "").strip().lower())
+        if not phrase:
+            return
+        if phrase == self._last_progress_phrase:
+            return
+        now = time.monotonic()
+        if self.progress_interval_s > 0 and (now - self._last_progress_speech_at) < self.progress_interval_s:
+            return
+        self._last_progress_phrase = phrase
+        self._speak_progress_async(phrase)
 
     def close(self) -> None:
         """Release tool resources and stop any playback."""
@@ -158,52 +244,135 @@ class VoiceAssistant:
             start_timeout_s=float(opts.get("start_timeout_s", 6)),
         )
 
+    def _suspend_interrupt_monitor(self) -> dict[str, Any] | None:
+        monitor = self._interrupt_monitor
+        if not monitor:
+            return None
+        monitor["suspend"].set()
+        lock = monitor["mic_lock"]
+        lock.acquire()
+        return monitor
+
+    def _resume_interrupt_monitor(self, monitor: dict[str, Any] | None) -> None:
+        if monitor is None:
+            return
+        try:
+            self.wake.reset()
+        finally:
+            monitor["mic_lock"].release()
+            monitor["suspend"].clear()
+
+    def _listen_endpointer(self, endpointer: Endpointer) -> Any:
+        """Read the microphone until the endpointer finishes, reporting waiting progress."""
+        self._open_mic()
+        self._flush_mic()
+        try:
+            while not endpointer.finished:
+                if not self._continue():
+                    return None
+                self._report_wait(endpointer.wait_progress)
+                chunk = self.mic.read_chunk()
+                endpointer.feed(pcm16_to_float32(chunk))
+                self._report_wait(endpointer.wait_progress)
+        finally:
+            self._report_wait(None)
+        return endpointer.clip()
+
     def confirm(self, reason: str) -> bool:
         """Ask the user to confirm a dangerous action by voice (or console if speech is off)."""
         question = f"Опасное действие: {reason}. Подтверди: скажи да или нет."
         print(f"[confirm] {reason}", flush=True)
         if not self._continue():
             return False
-        self._set_state("speaking")
-        if self.speak_replies:
-            self._speak(question)
-        else:
-            print(question, flush=True)
-        if not self._continue():
-            return False
-
-        opts = self.audio_options
-        endpointer = Endpointer(
-            sample_rate=self.sample_rate,
-            rms_threshold=float(opts.get("rms_threshold", 0.02)),
-            silence_ms=int(opts.get("confirm_silence_ms", 800)),
-            min_speech_ms=150,
-            max_duration_s=float(opts.get("confirm_max_duration_s", 6.0)),
-            pre_roll_ms=200,
-            start_timeout_s=float(opts.get("confirm_start_timeout_s", 6.0)),
-        )
-        self._set_state("listening")
-        self._open_mic()
-        self._flush_mic()
-        while not endpointer.finished:
+        self._user_interaction_active.set()
+        monitor = self._suspend_interrupt_monitor()
+        try:
+            self._set_state("speaking")
+            if self.speak_replies:
+                self._speak(question)
+            else:
+                print(question, flush=True)
             if not self._continue():
                 return False
-            chunk = self.mic.read_chunk()
-            endpointer.feed(pcm16_to_float32(chunk))
-        clip = endpointer.clip()
-        if clip is None:
-            print("[confirm] no answer; action cancelled.", flush=True)
-            return False
+
+            opts = self.audio_options
+            endpointer = Endpointer(
+                sample_rate=self.sample_rate,
+                rms_threshold=float(opts.get("rms_threshold", 0.02)),
+                silence_ms=int(opts.get("confirm_silence_ms", 800)),
+                min_speech_ms=150,
+                max_duration_s=float(opts.get("confirm_max_duration_s", 6.0)),
+                pre_roll_ms=200,
+                start_timeout_s=float(opts.get("confirm_start_timeout_s", 6.0)),
+            )
+            self._set_state("listening")
+            clip = self._listen_endpointer(endpointer)
+            if clip is None:
+                print("[confirm] no answer; action cancelled.", flush=True)
+                self._set_state("thinking")
+                return False
+            try:
+                answer = self.stt.transcribe(clip, language=self.language).strip().lower()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[confirm] recognition error: {type(exc).__name__}: {exc}", flush=True)
+                self._set_state("thinking")
+                return False
+            print(f"[confirm] answer: {answer!r}", flush=True)
+            self._set_state("thinking")
+            words = set(re.findall(r"\w+", answer, flags=re.UNICODE))
+            yes = {"да", "yes", "подтверждаю", "разрешаю", "ага", "конечно", "давай", "ок", "okay", "ok", "выполняй", "подтвердить"}
+            no = {"нет", "no", "отмена", "отмени", "не", "нельзя", "стоп", "cancel"}
+            return bool(words & yes) and not bool(words & no)
+        finally:
+            self._report_wait(None)
+            self._resume_interrupt_monitor(monitor)
+            self._user_interaction_active.clear()
+
+    def ask_user(self, question: str) -> str:
+        """Speak a clarifying question, wait for a spoken answer and return '' on timeout/no answer."""
+        text = " ".join(str(question or "").split()).strip()
+        if not text:
+            return ""
+        print(f"[ask] {text}", flush=True)
+        if not self._continue():
+            return ""
+        self._user_interaction_active.set()
+        monitor = self._suspend_interrupt_monitor()
         try:
-            answer = self.stt.transcribe(clip, language=self.language).strip().lower()
-        except Exception as exc:  # noqa: BLE001
-            print(f"[confirm] recognition error: {type(exc).__name__}: {exc}", flush=True)
-            return False
-        print(f"[confirm] answer: {answer!r}", flush=True)
-        words = set(re.findall(r"\w+", answer, flags=re.UNICODE))
-        yes = {"да", "yes", "подтверждаю", "разрешаю", "ага", "конечно", "давай", "ок", "okay", "ok", "выполняй", "подтвердить"}
-        no = {"нет", "no", "отмена", "отмени", "не", "нельзя", "стоп", "cancel"}
-        return bool(words & yes) and not bool(words & no)
+            self._set_state("speaking")
+            if self.speak_replies:
+                self._speak(text)
+            else:
+                print(text, flush=True)
+            if not self._continue():
+                return ""
+            opts = self.audio_options
+            endpointer = Endpointer(
+                sample_rate=self.sample_rate,
+                rms_threshold=float(opts.get("rms_threshold", 0.02)),
+                silence_ms=int(opts.get("clarify_silence_ms", 900)),
+                min_speech_ms=150,
+                max_duration_s=float(opts.get("clarify_max_duration_s", 15.0)),
+                pre_roll_ms=250,
+                start_timeout_s=float(opts.get("clarify_timeout_s", 10.0)),
+            )
+            self._set_state("listening")
+            clip = self._listen_endpointer(endpointer)
+            self._set_state("thinking")
+            if clip is None:
+                print("[ask] no answer; continuing without waiting.", flush=True)
+                return ""
+            try:
+                answer = self.stt.transcribe(clip, language=self.language).strip()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[ask] recognition error: {type(exc).__name__}: {exc}", flush=True)
+                return ""
+            print(f"[ask] answer: {answer!r}", flush=True)
+            return answer
+        finally:
+            self._report_wait(None)
+            self._resume_interrupt_monitor(monitor)
+            self._user_interaction_active.clear()
 
     # --- barge-in helpers ----------------------------------------------
     def _stop_playback(self) -> None:
@@ -313,10 +482,15 @@ class VoiceAssistant:
         extra_continue: Callable[[], bool] | None = None,
     ) -> Any:
         """Read chunks from a started microphone until the endpointer finishes."""
-        while not endpointer.finished:
-            if not self._can_continue(extra_continue):
-                return None
-            endpointer.feed(pcm16_to_float32(self.mic.read_chunk()))
+        try:
+            while not endpointer.finished:
+                if not self._can_continue(extra_continue):
+                    return None
+                self._report_wait(endpointer.wait_progress)
+                endpointer.feed(pcm16_to_float32(self.mic.read_chunk()))
+                self._report_wait(endpointer.wait_progress)
+        finally:
+            self._report_wait(None)
         if endpointer.state == "timeout":
             print("[voice] no speech detected.", flush=True)
             return None
@@ -383,6 +557,12 @@ class VoiceAssistant:
     def _start_agent_monitor(self, agent: Any) -> dict[str, Any]:
         """Listen for wake-word commands (stop/supplement/correction) while the agent works."""
         stop_event = threading.Event()
+        monitor_state: dict[str, Any] = {
+            "stop": stop_event,
+            "suspend": threading.Event(),
+            "mic_lock": threading.Lock(),
+            "thread": None,
+        }
 
         def monitor() -> None:
             try:
@@ -392,12 +572,22 @@ class VoiceAssistant:
                 while not stop_event.is_set():
                     if not self._continue():
                         break
-                    chunk = self.mic.read_chunk()
-                    if stop_event.is_set():
-                        break
+                    if monitor_state["suspend"].is_set():
+                        time.sleep(0.02)
+                        continue
+                    with monitor_state["mic_lock"]:
+                        if stop_event.is_set() or monitor_state["suspend"].is_set():
+                            continue
+                        chunk = self.mic.read_chunk()
+                    if stop_event.is_set() or monitor_state["suspend"].is_set():
+                        continue
                     if self.wake.feed(chunk):
                         print("[voice] interrupt monitor: wake word detected", flush=True)
-                        text = self._capture_command_after_wake(extra_continue=lambda: not stop_event.is_set())
+                        self._stop_playback()
+                        text = self._capture_command_after_wake(
+                            extra_continue=lambda: not stop_event.is_set()
+                            and not monitor_state["suspend"].is_set()
+                        )
                         if text and not stop_event.is_set():
                             self._submit_agent_interrupt(agent, text)
                         self.wake.reset()
@@ -414,8 +604,9 @@ class VoiceAssistant:
                         pass
 
         thread = threading.Thread(target=monitor, daemon=True, name="mydive-agent-interrupt-monitor")
+        monitor_state["thread"] = thread
         thread.start()
-        return {"thread": thread, "stop": stop_event}
+        return monitor_state
 
     def _stop_agent_monitor(self, monitor: dict[str, Any]) -> None:
         monitor["stop"].set()
@@ -536,6 +727,16 @@ class VoiceAssistant:
             cancelled = False
             if self.agent_interrupt_monitor and hasattr(self.agent, "inject_user_message"):
                 monitor = self._start_agent_monitor(self.agent)
+                self._interrupt_monitor = monitor
+            progress_done = threading.Event()
+            if self.speak_progress and self.speak_replies and self.progress_delay_s > 0:
+                def delayed_progress() -> None:
+                    if progress_done.wait(self.progress_delay_s):
+                        return
+                    if self._continue() and not self._user_interaction_active.is_set():
+                        self._speak_progress_async("Думаю над задачей…")
+
+                threading.Thread(target=delayed_progress, daemon=True, name="mydive-progress-timer").start()
             try:
                 answer = self.agent.run(cleaned)
             except TaskCancelled:
@@ -545,6 +746,8 @@ class VoiceAssistant:
                 print(f"[voice] agent error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 answer = ERROR_SPEECH
             finally:
+                progress_done.set()
+                self._interrupt_monitor = None
                 if monitor is not None:
                     self._stop_agent_monitor(monitor)
             if cancelled:
@@ -593,6 +796,8 @@ def build_voice_assistant(
     should_continue: Callable[[], bool] | None = None,
     on_context: Callable[[dict[str, Any]], None] | None = None,
     on_compaction: Callable[[str], None] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    on_wait_progress: Callable[[float | None], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
 
@@ -622,8 +827,18 @@ def build_voice_assistant(
             except Exception:  # noqa: BLE001
                 pass
 
+    def progress_changed(info: dict[str, Any]) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(info)
+            except Exception:  # noqa: BLE001
+                pass
+
     def on_tool_call(call: ToolCall) -> None:
         print(f"  [tool] {call.name} {repr(call.arguments)[:160]}", file=sys.stderr, flush=True)
+        assistant = holder.get("assistant")
+        if assistant is not None:
+            assistant.announce_tool_progress(call.name)
         state("acting", call.name)
 
     def on_tool_result(call: ToolCall, result: ToolResult) -> None:
@@ -642,12 +857,28 @@ def build_voice_assistant(
             return False
         return assistant.confirm(reason)
 
+    def ask_user(question: str) -> str:
+        assistant = holder.get("assistant")
+        if assistant is None:
+            return ""
+        return assistant.ask_user(question)
+
+    def announce(text: str) -> None:
+        assistant = holder.get("assistant")
+        if assistant is not None:
+            assistant.announce(text)
+        else:
+            print(f"[announce] {text}", flush=True)
+
     audio_options = cfg.section("audio")
     agent = build_agent(
         cfg,
         confirm=confirm,
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
+        on_progress=progress_changed,
+        ask_user=ask_user,
+        announce=announce,
         notify=notify or default_notify,
         on_settings_changed=settings_changed,
         on_context=context_changed,
@@ -670,7 +901,12 @@ def build_voice_assistant(
         should_continue=should_continue,
         on_context=on_context,
         on_compaction=on_compaction,
+        on_progress=on_progress,
+        on_wait_progress=on_wait_progress,
         agent_interrupt_monitor=True,
+        speak_progress=bool(cfg.get("voice.speak_progress", True)),
+        progress_delay_s=float(cfg.get("voice.progress_delay_s", 5.0)),
+        progress_interval_s=float(cfg.get("voice.progress_interval_s", 8.0)),
     )
     holder["assistant"] = assistant
     return assistant

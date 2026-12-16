@@ -1,17 +1,19 @@
-"""Persistent user memory stored as a small markdown list."""
+"""Persistent user memory and auto-learned general skills stored as small markdown lists."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 HEADER = "# MyDive persistent memory"
+SKILLS_HEADER = "# MyDive learned skills"
 
 
 class MemoryStore:
     """Read/write important facts and preferences that survive sessions and compaction."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, header: str = HEADER):
         self.path = Path(path).expanduser()
+        self.header = header
 
     def load(self) -> list[str]:
         if not self.path.is_file():
@@ -29,7 +31,7 @@ class MemoryStore:
 
     def _write(self, items: list[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [HEADER, ""]
+        lines = [self.header, ""]
         lines.extend(f"- {item}" for item in items)
         self.path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
@@ -80,6 +82,25 @@ class MemoryStore:
             "## Saved memory (persistent across sessions)",
             "The user saved the following facts and preferences. Remember and follow them in every reply "
             "(including name, persona, speaking style and grammatical gender/endings):",
+        ]
+        lines.extend(f"- {item}" for item in items)
+        return "\n".join(lines)
+
+
+class SkillStore(MemoryStore):
+    """General, reusable, task-agnostic skills auto-learned while working."""
+
+    def __init__(self, path: str | Path):
+        super().__init__(path, header=SKILLS_HEADER)
+
+    def as_prompt(self) -> str:
+        items = self.load()
+        if not items:
+            return ""
+        lines = [
+            "## Learned general skills (reusable across tasks)",
+            "These abstract skills were learned from earlier work. Apply them whenever they are relevant "
+            "to a new task; they intentionally contain no task-specific details:",
         ]
         lines.extend(f"- {item}" for item in items)
         return "\n".join(lines)
