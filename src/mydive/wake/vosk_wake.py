@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 from .base import WakeWordDetector
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONTROL_WORDS = (
+    "стоп",
+    "отмена",
+    "отмени",
+    "остановись",
+    "останови",
+    "хватит",
+    "прекрати",
+    "замолчи",
+    "замолкни",
+)
 
 
 def normalize_text(text: str) -> str:
@@ -54,13 +69,68 @@ class VoskWakeDetector(WakeWordDetector):
             pass
         self._vosk = vosk
         self._model = vosk.Model(str(model_path))
+        raw_control = options.get("control_words", DEFAULT_CONTROL_WORDS)
+        if isinstance(raw_control, str):
+            raw_control = [raw_control]
+        control_words: list[str] = []
+        for item in raw_control or []:
+            word = normalize_text(str(item))
+            if word and word not in control_words:
+                control_words.append(word)
+        self._control_words = control_words
+        self._control_recognizer = None
+        self._control_enabled = False
+        if self._control_words:
+            try:
+                self._control_recognizer = self._new_control_recognizer()
+                self._control_enabled = True
+            except Exception as exc:  # noqa: BLE001 - direct stop words are optional
+                logger.warning("vosk control-word recognizer disabled: %s", exc)
+                self._control_enabled = False
         self._recognizer = self._new_recognizer()
 
     def _new_recognizer(self):
         return self._vosk.KaldiRecognizer(self._model, float(self.sample_rate))
 
+    def _new_control_recognizer(self):
+        grammar = json.dumps([*self._control_words, "[unk]"], ensure_ascii=False)
+        return self._vosk.KaldiRecognizer(self._model, float(self.sample_rate), grammar)
+
+    def _reset_control(self) -> None:
+        if not self._control_enabled:
+            return
+        try:
+            self._control_recognizer = self._new_control_recognizer()
+        except Exception:  # noqa: BLE001
+            self._control_enabled = False
+            self._control_recognizer = None
+
     def reset(self) -> None:
         self._recognizer = self._new_recognizer()
+        self._reset_control()
+
+    def feed_control(self, pcm16: bytes) -> str:
+        """Recognize standalone control words (e.g. «стоп») without the wake phrase."""
+        if not self._control_enabled or self._control_recognizer is None or not pcm16:
+            return ""
+        try:
+            if self._control_recognizer.AcceptWaveform(pcm16):
+                payload = json.loads(self._control_recognizer.Result())
+                text = str(payload.get("text", ""))
+            else:
+                payload = json.loads(self._control_recognizer.PartialResult())
+                text = str(payload.get("partial", ""))
+        except Exception:  # noqa: BLE001 - never break wake monitoring
+            self._control_enabled = False
+            self._control_recognizer = None
+            return ""
+        tokens = normalize_text(text).split()
+        for token in tokens:
+            for word in self._control_words:
+                if token == word or token.startswith(word):
+                    self._reset_control()
+                    return word
+        return ""
 
     def _matches(self, text: str) -> bool:
         tokens = normalize_text(text).split()

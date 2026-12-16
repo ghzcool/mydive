@@ -94,6 +94,9 @@ class VoiceAssistant:
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
+        self._mic_lock = threading.RLock()
+        self._stt_lock = threading.Lock()
+        self._stop_task_event = threading.Event()
         self._mic_open = False
         self._interrupt_monitor: dict[str, Any] | None = None
         self._user_interaction_active = threading.Event()
@@ -102,26 +105,66 @@ class VoiceAssistant:
 
     def _open_mic(self) -> None:
         """Open the input stream once and keep it open across phases (avoids PortAudio open/close races)."""
-        if not self._mic_open:
-            self.mic.start()
-            self._mic_open = True
+        with self._mic_lock:
+            if not self._mic_open:
+                self.mic.start()
+                self._mic_open = True
 
     def _close_mic(self) -> None:
-        if not self._mic_open:
-            return
-        self._mic_open = False
-        try:
-            self.mic.stop()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _flush_mic(self) -> None:
-        flush = getattr(self.mic, "flush", None)
-        if callable(flush):
+        with self._mic_lock:
+            if not self._mic_open:
+                return
+            self._mic_open = False
             try:
-                flush()
+                self.mic.stop()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _flush_mic(self) -> None:
+        with self._mic_lock:
+            flush = getattr(self.mic, "flush", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _read_chunk(self) -> bytes:
+        """Read one microphone block, reopening the stream if PortAudio reports a read error."""
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with self._mic_lock:
+                    if not self._mic_open:
+                        self._open_mic()
+                    return self.mic.read_chunk()
+            except Exception as exc:  # noqa: BLE001 - recover from stale/broken input streams
+                last_exc = exc
+                print(
+                    f"[voice] microphone read error (attempt {attempt + 1}/3): {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._close_mic()
+                if not self._continue():
+                    break
+                time.sleep(0.1 * (attempt + 1))
+                try:
+                    self._open_mic()
+                except Exception as open_exc:  # noqa: BLE001
+                    last_exc = open_exc
+                    print(
+                        f"[voice] microphone reopen error: {type(open_exc).__name__}: {open_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("microphone unavailable")
+
+    def _stt_transcribe(self, clip: Any) -> str:
+        with self._stt_lock:
+            return self.stt.transcribe(clip, language=self.language).strip()
 
     # --- callbacks ------------------------------------------------------
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -149,10 +192,12 @@ class VoiceAssistant:
         except Exception:  # noqa: BLE001
             return True
 
-    def _speak(self, text: str) -> None:
+    def _speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
         try:
             with self._speak_lock:
                 wav = self.tts.synthesize(text)
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 begin = getattr(self.player, "begin", None)
                 if callable(begin):
                     begin()
@@ -174,8 +219,12 @@ class VoiceAssistant:
 
         def worker() -> None:
             try:
-                if self._continue() and not self._user_interaction_active.is_set():
-                    self._speak(message)
+                if (
+                    self._continue()
+                    and not self._user_interaction_active.is_set()
+                    and not self._stop_task_event.is_set()
+                ):
+                    self._speak(message, cancel_event=self._stop_task_event)
             except Exception as exc:  # noqa: BLE001
                 print(f"[voice] progress speech error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
@@ -204,6 +253,17 @@ class VoiceAssistant:
             return
         self._last_progress_phrase = phrase
         self._speak_progress_async(phrase)
+
+    def request_cancel(self) -> None:
+        """Cancel the current task/answer (called by the indicator stop button)."""
+        self._stop_task_event.set()
+        self._stop_playback()
+        agent = getattr(self, "agent", None)
+        if agent is not None and hasattr(agent, "request_cancel"):
+            try:
+                agent.request_cancel()
+            except Exception:  # noqa: BLE001
+                pass
 
     def close(self) -> None:
         """Release tool resources and stop any playback."""
@@ -249,8 +309,7 @@ class VoiceAssistant:
         if not monitor:
             return None
         monitor["suspend"].set()
-        lock = monitor["mic_lock"]
-        lock.acquire()
+        self._mic_lock.acquire()
         return monitor
 
     def _resume_interrupt_monitor(self, monitor: dict[str, Any] | None) -> None:
@@ -259,7 +318,7 @@ class VoiceAssistant:
         try:
             self.wake.reset()
         finally:
-            monitor["mic_lock"].release()
+            self._mic_lock.release()
             monitor["suspend"].clear()
 
     def _listen_endpointer(self, endpointer: Endpointer) -> Any:
@@ -268,15 +327,15 @@ class VoiceAssistant:
         self._flush_mic()
         try:
             while not endpointer.finished:
-                if not self._continue():
+                if not self._continue() or self._stop_task_event.is_set():
                     return None
                 self._report_wait(endpointer.wait_progress)
-                chunk = self.mic.read_chunk()
+                chunk = self._read_chunk()
                 endpointer.feed(pcm16_to_float32(chunk))
                 self._report_wait(endpointer.wait_progress)
         finally:
             self._report_wait(None)
-        return endpointer.clip()
+        return endpointer.clip() if not self._stop_task_event.is_set() else None
 
     def confirm(self, reason: str) -> bool:
         """Ask the user to confirm a dangerous action by voice (or console if speech is off)."""
@@ -289,10 +348,10 @@ class VoiceAssistant:
         try:
             self._set_state("speaking")
             if self.speak_replies:
-                self._speak(question)
+                self._speak(question, cancel_event=self._stop_task_event)
             else:
                 print(question, flush=True)
-            if not self._continue():
+            if not self._continue() or self._stop_task_event.is_set():
                 return False
 
             opts = self.audio_options
@@ -312,7 +371,7 @@ class VoiceAssistant:
                 self._set_state("thinking")
                 return False
             try:
-                answer = self.stt.transcribe(clip, language=self.language).strip().lower()
+                answer = self._stt_transcribe(clip).lower()
             except Exception as exc:  # noqa: BLE001
                 print(f"[confirm] recognition error: {type(exc).__name__}: {exc}", flush=True)
                 self._set_state("thinking")
@@ -341,10 +400,10 @@ class VoiceAssistant:
         try:
             self._set_state("speaking")
             if self.speak_replies:
-                self._speak(text)
+                self._speak(text, cancel_event=self._stop_task_event)
             else:
                 print(text, flush=True)
-            if not self._continue():
+            if not self._continue() or self._stop_task_event.is_set():
                 return ""
             opts = self.audio_options
             endpointer = Endpointer(
@@ -363,11 +422,16 @@ class VoiceAssistant:
                 print("[ask] no answer; continuing without waiting.", flush=True)
                 return ""
             try:
-                answer = self.stt.transcribe(clip, language=self.language).strip()
+                answer = self._stt_transcribe(clip)
             except Exception as exc:  # noqa: BLE001
                 print(f"[ask] recognition error: {type(exc).__name__}: {exc}", flush=True)
                 return ""
             print(f"[ask] answer: {answer!r}", flush=True)
+            cleaned = self._strip_wake_prefix(answer)
+            if self._is_stop_command(cleaned):
+                print("[ask] stop command received; cancelling current task.", flush=True)
+                self.request_cancel()
+                return ""
             return answer
         finally:
             self._report_wait(None)
@@ -420,6 +484,12 @@ class VoiceAssistant:
             "не так",
             "не делай",
             "не хочу",
+            "неправильно",
+            "неверно",
+            "не туда",
+            "переделай",
+            "исправь",
+            "сделай по-другому",
             "вместо этого",
             "вместо",
             "отмена",
@@ -427,7 +497,9 @@ class VoiceAssistant:
             "instead",
             "change of plan",
         )
-        return any(normalized == p or normalized.startswith(p + " ") for p in prefixes)
+        if any(normalized == p or normalized.startswith(p + " ") for p in prefixes):
+            return True
+        return normalized == "нет" or normalized.startswith("нет ")
 
     def _strip_wake_prefix(self, text: str) -> str:
         """Remove a leading wake word/alias from a transcript (e.g. 'алиса стоп' -> 'стоп')."""
@@ -448,7 +520,7 @@ class VoiceAssistant:
         return " ".join(tokens).strip()
 
     def _transcribe(self, clip: Any) -> str:
-        return self.stt.transcribe(clip, language=self.language).strip()
+        return self._stt_transcribe(clip)
 
     def _emit_transcript(self, text: str) -> None:
         if self.on_transcript is not None:
@@ -487,7 +559,7 @@ class VoiceAssistant:
                 if not self._can_continue(extra_continue):
                     return None
                 self._report_wait(endpointer.wait_progress)
-                endpointer.feed(pcm16_to_float32(self.mic.read_chunk()))
+                endpointer.feed(pcm16_to_float32(self._read_chunk()))
                 self._report_wait(endpointer.wait_progress)
         finally:
             self._report_wait(None)
@@ -555,53 +627,103 @@ class VoiceAssistant:
         return "ignored"
 
     def _start_agent_monitor(self, agent: Any) -> dict[str, Any]:
-        """Listen for wake-word commands (stop/supplement/correction) while the agent works."""
+        """Listen for stop/update commands while the agent works."""
         stop_event = threading.Event()
         monitor_state: dict[str, Any] = {
             "stop": stop_event,
             "suspend": threading.Event(),
-            "mic_lock": threading.Lock(),
             "thread": None,
         }
+        has_control = callable(getattr(self.wake, "feed_control", None))
+
+        def log_monitor_error(label: str, exc: BaseException) -> None:
+            if stop_event.is_set():
+                return
+            print(f"[voice] interrupt monitor {label}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            try:
+                from ..desktop.activity import write_crash_log
+
+                write_crash_log(f"[interrupt monitor {label}] {type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
 
         def monitor() -> None:
             try:
                 self._open_mic()
                 self._flush_mic()
                 self.wake.reset()
-                while not stop_event.is_set():
-                    if not self._continue():
-                        break
-                    if monitor_state["suspend"].is_set():
-                        time.sleep(0.02)
-                        continue
-                    with monitor_state["mic_lock"]:
+            except Exception as exc:  # noqa: BLE001 - monitor must never crash the session
+                log_monitor_error("start error", exc)
+            while not stop_event.is_set():
+                if not self._continue():
+                    break
+                if monitor_state["suspend"].is_set():
+                    time.sleep(0.02)
+                    continue
+                try:
+                    with self._mic_lock:
                         if stop_event.is_set() or monitor_state["suspend"].is_set():
                             continue
-                        chunk = self.mic.read_chunk()
-                    if stop_event.is_set() or monitor_state["suspend"].is_set():
-                        continue
-                    if self.wake.feed(chunk):
-                        print("[voice] interrupt monitor: wake word detected", flush=True)
-                        self._stop_playback()
-                        text = self._capture_command_after_wake(
-                            extra_continue=lambda: not stop_event.is_set()
-                            and not monitor_state["suspend"].is_set()
-                        )
-                        if text and not stop_event.is_set():
-                            self._submit_agent_interrupt(agent, text)
-                        self.wake.reset()
-                        if not stop_event.is_set():
-                            self._set_state("thinking")
-            except Exception as exc:  # noqa: BLE001 - monitor must never crash the session
-                if not stop_event.is_set():
-                    print(f"[voice] interrupt monitor error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                        chunk = self._read_chunk()
+                except Exception as exc:  # noqa: BLE001 - keep monitor alive after mic glitches
+                    log_monitor_error("mic error", exc)
+                    if not stop_event.is_set():
+                        try:
+                            self._open_mic()
+                        except Exception:
+                            pass
+                        stop_event.wait(0.15)
+                    continue
+                if stop_event.is_set() or monitor_state["suspend"].is_set():
+                    continue
+                try:
+                    if has_control:
+                        control = self.wake.feed_control(chunk)
+                        if control and self._is_stop_command(control):
+                            print("[voice] interrupt monitor: direct stop word detected", flush=True)
+                            self._stop_playback()
+                            self._submit_agent_interrupt(agent, control)
+                            self.wake.reset()
+                            continue
+                except Exception as exc:  # noqa: BLE001
+                    log_monitor_error("control error", exc)
                     try:
-                        from ..desktop.activity import write_crash_log
-
-                        write_crash_log(f"[interrupt monitor] {type(exc).__name__}: {exc}")
-                    except Exception:  # noqa: BLE001
+                        self.wake.reset()
+                    except Exception:
                         pass
+                try:
+                    hit = self.wake.feed(chunk)
+                except Exception as exc:  # noqa: BLE001
+                    log_monitor_error("wake error", exc)
+                    try:
+                        self.wake.reset()
+                    except Exception:
+                        pass
+                    continue
+                if not hit:
+                    continue
+                print("[voice] interrupt monitor: wake word detected", flush=True)
+                self._stop_playback()
+                try:
+                    text = self._capture_command_after_wake(
+                        extra_continue=lambda: not stop_event.is_set()
+                        and not monitor_state["suspend"].is_set()
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log_monitor_error("capture error", exc)
+                    text = ""
+                if stop_event.is_set():
+                    break
+                if text:
+                    self._submit_agent_interrupt(agent, text)
+                if stop_event.is_set():
+                    break
+                try:
+                    self.wake.reset()
+                except Exception:
+                    pass
+                if not stop_event.is_set() and not monitor_state["suspend"].is_set():
+                    self._set_state("thinking")
 
         thread = threading.Thread(target=monitor, daemon=True, name="mydive-agent-interrupt-monitor")
         monitor_state["thread"] = thread
@@ -612,7 +734,17 @@ class VoiceAssistant:
         monitor["stop"].set()
         thread = monitor.get("thread")
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+            thread.join(timeout=10.0)
+            if thread.is_alive():
+                msg = "[voice] interrupt monitor did not stop in time"
+                print(msg, file=sys.stderr, flush=True)
+                try:
+                    from ..desktop.activity import write_crash_log
+
+                    write_crash_log(msg)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
         self._flush_mic()
 
     def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
@@ -657,9 +789,27 @@ class VoiceAssistant:
                     self._stop_playback()
                     done.wait(0.5)
                     return ("abort", None)
+                if self._stop_task_event.is_set():
+                    self._stop_playback()
+                    done.wait(0.5)
+                    return ("stopped", None)
                 if done.is_set():
                     return ("finished", None)
-                chunk = self.mic.read_chunk()
+                chunk = self._read_chunk()
+                if self._stop_task_event.is_set():
+                    self._stop_playback()
+                    done.wait(0.5)
+                    return ("stopped", None)
+                if callable(getattr(self.wake, "feed_control", None)):
+                    try:
+                        control = self.wake.feed_control(chunk)
+                    except Exception:  # noqa: BLE001
+                        control = ""
+                    if control and self._is_stop_command(control):
+                        self._stop_playback()
+                        done.wait(0.5)
+                        print("[voice] playback stopped by direct stop word.", flush=True)
+                        return ("stopped", None)
                 if self.wake.feed(chunk):
                     # The wake word interrupts speech immediately; then record the new command.
                     self._stop_playback()
@@ -687,7 +837,7 @@ class VoiceAssistant:
         while True:
             if not self._continue():
                 return ""
-            chunk = self.mic.read_chunk()
+            chunk = self._read_chunk()
             if self.wake.feed(chunk):
                 # Interrupt background notification speech if it was playing.
                 self._stop_playback()
@@ -711,18 +861,22 @@ class VoiceAssistant:
         text = self._listen_command()
         if not text:
             return False
+        self._stop_task_event.clear()
         processed = False
         while True:
             if not self._continue():
+                self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return processed
             cleaned = self._strip_wake_prefix(text) or text.strip()
             self._emit_transcript(cleaned)
             if self._is_stop_command(cleaned):
                 print("[voice] stop command.", flush=True)
+                self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
             processed = True
+            self._stop_task_event.clear()
             monitor = None
             cancelled = False
             if self.agent_interrupt_monitor and hasattr(self.agent, "inject_user_message"):
@@ -733,7 +887,11 @@ class VoiceAssistant:
                 def delayed_progress() -> None:
                     if progress_done.wait(self.progress_delay_s):
                         return
-                    if self._continue() and not self._user_interaction_active.is_set():
+                    if (
+                        self._continue()
+                        and not self._user_interaction_active.is_set()
+                        and not self._stop_task_event.is_set()
+                    ):
                         self._speak_progress_async("Думаю над задачей…")
 
                 threading.Thread(target=delayed_progress, daemon=True, name="mydive-progress-timer").start()
@@ -752,6 +910,7 @@ class VoiceAssistant:
                     self._stop_agent_monitor(monitor)
             if cancelled:
                 print("[voice] task stopped by user.", flush=True)
+                self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
             if answer:
@@ -762,16 +921,20 @@ class VoiceAssistant:
                     if outcome == "command" and next_text:
                         cleaned_next = self._strip_wake_prefix(next_text)
                         if not cleaned_next:
+                            self._stop_task_event.clear()
                             self._set_state("waiting_wake")
                             return processed
                         text = cleaned_next
                         continue
                     if outcome == "empty":
+                        self._stop_task_event.clear()
                         self._set_state("waiting_wake")
                         return processed
-                    if outcome == "abort":
+                    if outcome in {"abort", "stopped"}:
+                        self._stop_task_event.clear()
                         self._set_state("waiting_wake")
                         return processed
+            self._stop_task_event.clear()
             self._set_state("waiting_wake")
             return processed
 

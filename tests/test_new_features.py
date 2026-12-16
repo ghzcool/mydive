@@ -673,3 +673,394 @@ def test_settings_dialog_new_controls_and_whisper_progress(tmp_path: Path, monke
     dialog._whisper_timer.stop()
     dialog.close()
     app.processEvents()
+
+
+# --- v0.1.10 fixes: voice reliability, stop button, context actions, browser modes ---
+
+
+def test_voice_direct_stop_word_without_wake_phrase_cancels_running_tool():
+    from mydive.tools.base import Tool
+
+    class SlowTool(Tool):
+        name = "slow"
+        description = "slow"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.cancelled = False
+
+        def run(self):
+            self.started.set()
+            self.release.wait(timeout=3.0)
+            return ToolResult(text="slow done")
+
+        def cancel(self):
+            self.cancelled = True
+            self.release.set()
+
+    class TwoLLM(LLMClient):
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, tools=None, session_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(tool_calls=[ToolCall(id="c1", name="slow", arguments={})])
+            return LLMResponse(content="should not happen")
+
+    class WakeWithControl(FakeWake):
+        def __init__(self):
+            self.triggers = 1
+            self.control_calls = 0
+
+        def reset(self):
+            pass
+
+        def feed(self, pcm16):
+            if self.triggers > 0:
+                self.triggers -= 1
+                return True
+            return False
+
+        def feed_control(self, pcm16):
+            self.control_calls += 1
+            if self.triggers == 0:
+                return "стоп"
+            return ""
+
+    class TimedMic(FakeMic):
+        def read_chunk(self):
+            time.sleep(0.015)
+            return super().read_chunk()
+
+    slow = SlowTool()
+    registry = ToolRegistry()
+    registry.register(slow)
+    llm = TwoLLM()
+    speech = _chunk_bytes(0.3)
+    zero = _chunk_bytes(0.0)
+    chunks = [zero] + [speech] * 4 + [zero] * 4 + [zero] * 40
+    tts = FakeTTS()
+    stt = FakeSTT("запусти долгую задачу")
+    wake = WakeWithControl()
+    assistant = VoiceAssistant(
+        mic=TimedMic(chunks),
+        wake=wake,
+        stt=stt,
+        tts=tts,
+        player=FakePlayer(),
+        agent=Agent(llm, registry),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        agent_interrupt_monitor=True,
+    )
+    assert assistant.run_once() is True
+    assert slow.cancelled is True
+    assert llm.calls == 1
+    assert stt.calls == 1  # direct stop word was recognised without STT capture
+    assert tts.texts == []
+    assistant.close()
+
+
+def test_voice_read_chunk_reopens_microphone_after_error_and_stop_interrupts_ask_user():
+    class FlakyMic(FakeMic):
+        def __init__(self, chunks):
+            super().__init__(chunks)
+            self.start_calls = 0
+            self.stop_calls = 0
+            self.fail_next = True
+
+        def start(self):
+            self.start_calls += 1
+            super().start()
+
+        def stop(self):
+            self.stop_calls += 1
+            super().stop()
+
+        def read_chunk(self):
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("PortAudio stream broken")
+            return super().read_chunk()
+
+    mic = FlakyMic([_chunk_bytes(0.0)] * 100)
+    tts = FakeTTS()
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(),
+        stt=FakeSTT("x"),
+        tts=tts,
+        player=FakePlayer(),
+        agent=DummyAgent(),
+        audio_options={"clarify_timeout_s": 5.0, "clarify_silence_ms": 200},
+        speak_replies=True,
+    )
+    assistant._open_mic()
+    chunk = assistant._read_chunk()
+    assert isinstance(chunk, bytes)
+    assert mic.start_calls >= 2 and mic.stop_calls >= 1
+
+    outcome: dict[str, Any] = {}
+
+    def ask() -> None:
+        t0 = time.time()
+        outcome["answer"] = assistant.ask_user("Какой вариант?")
+        outcome["elapsed"] = time.time() - t0
+
+    assistant._stop_task_event.clear()
+    thread = threading.Thread(target=ask)
+    thread.start()
+    assert _wait_until(lambda: "Какой вариант?" in tts.texts)
+    time.sleep(0.05)
+    assistant.request_cancel()
+    thread.join(timeout=1.5)
+    assert not thread.is_alive()
+    assert outcome.get("answer") == ""
+    assert outcome.get("elapsed", 9) < 1.0
+
+
+def test_voice_stop_button_cancels_current_task_and_speaking():
+    class BlockingAgent:
+        def __init__(self):
+            self.cancelled = False
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def run(self, text):
+            self.started.set()
+            self.release.wait(timeout=2.0)
+            raise TaskCancelled()
+
+        def request_cancel(self):
+            self.cancelled = True
+            self.release.set()
+
+        def inject_user_message(self, *a, **k):
+            pass
+
+    from mydive.agent import TaskCancelled  # local import used by run
+
+    class SlowAgent(BlockingAgent):
+        def run(self, text):
+            self.started.set()
+            while not self.cancelled:
+                time.sleep(0.01)
+            raise TaskCancelled()
+
+    agent = SlowAgent()
+    speech = _chunk_bytes(0.3)
+    zero = _chunk_bytes(0.0)
+    mic = FakeMic([zero] + [speech] * 4 + [zero] * 4 + [zero] * 200)
+    wake = FakeWake()
+    wake.triggers = 1
+
+    class WakeOnce(FakeWake):
+        def __init__(self):
+            self.triggers = 1
+
+        def feed(self, pcm16):
+            if self.triggers > 0:
+                self.triggers -= 1
+                return True
+            return False
+
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=WakeOnce(),
+        stt=FakeSTT("долгая задача"),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=agent,
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        agent_interrupt_monitor=True,
+    )
+    thread = threading.Thread(target=assistant.run_once)
+    thread.start()
+    assert agent.started.wait(1.5)
+    assistant.request_cancel()
+    thread.join(timeout=2.5)
+    assert not thread.is_alive()
+    assert agent.cancelled is True
+    assistant.close()
+
+
+def test_log_window_context_buttons_and_settings_without_console(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from mydive.desktop.activity import ActivityLog, LogWindow
+
+    window = LogWindow(ActivityLog(tmp_path / "activity.log"))
+    events: list[str] = []
+    window.clear_context_requested.connect(lambda: events.append("clear"))
+    window.compact_context_requested.connect(lambda: events.append("compact"))
+    assert "Очистить контекст" in window._clear_context_button.text()
+    assert "Сжать контекст" in window._compact_context_button.text()
+    window._clear_context_button.click()
+    window._compact_context_button.click()
+    assert events == ["clear", "compact"]
+    window.close()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for name in ("config.toml", ".env.example"):
+        source = repo_root / name
+        if source.is_file():
+            (tmp_path / name).write_bytes(source.read_bytes())
+    (tmp_path / ".env").write_text("OPENCODE_API_KEY=x\n", encoding="utf-8")
+    config_path = tmp_path / "config.toml"
+    from mydive.desktop.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog(Config.load(config_path), config_path)
+    tab_names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
+    assert "Консоль" not in tab_names
+    assert "Автоматизация" in tab_names
+    dialog.close()
+    app.processEvents()
+
+
+def test_indicator_stop_and_log_buttons_and_paint(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from mydive.desktop.indicator import IndicatorWindow
+
+    class FakeMouseEvent:
+        def __init__(self, pos: QPointF, button=Qt.MouseButton.LeftButton):
+            self._pos = pos
+            self._button = button
+            self.accepted = False
+
+        def button(self):
+            return self._button
+
+        def position(self):
+            return self._pos
+
+        def globalPosition(self):
+            return self._pos
+
+        def accept(self):
+            self.accepted = True
+
+    window = IndicatorWindow()
+    window.set_state("acting", "browser")
+    window.set_actions(3, 200)
+    assert not window.grab().isNull()
+    stops: list[bool] = []
+    logs: list[bool] = []
+    window.stop_requested.connect(lambda: stops.append(True))
+    window.log_requested.connect(lambda: logs.append(True))
+    stop_event = FakeMouseEvent(window.stop_button_rect().center())
+    window.mousePressEvent(stop_event)
+    log_event = FakeMouseEvent(window.log_button_rect().center())
+    window.mousePressEvent(log_event)
+    assert stops == [True] and logs == [True]
+    assert window._drag_offset is None
+    window.close()
+    app.processEvents()
+
+
+def test_agent_clear_and_compact_context(tmp_path: Path):
+    from mydive.agent import Agent
+    from mydive.context import estimate_context_tokens
+
+    session = tmp_path / "session.json"
+    llm = ScriptedLLM(
+        [
+            LLMResponse(content="Первый ответ"),
+            LLMResponse(content="- User discussed task A; decision: B"),
+        ]
+    )
+    compactions: list[str] = []
+    agent = Agent(llm, ToolRegistry(), session_path=session, on_compaction=compactions.append)
+    assert agent.run("первая задача") == "Первый ответ"
+    assert len(agent.messages) > 1
+    compacted = agent.compact_context()
+    assert "Context compacted" in compacted
+    assert "User discussed task A" in agent._compacted_summary
+    assert any("User discussed task A" in m.get("content", "") for m in agent.messages[:1])
+    assert compactions and "Context compacted" in compactions[-1]
+    assert session.is_file()
+
+    cleared = agent.clear_context()
+    assert "очищен" in cleared.lower()
+    assert len(agent.messages) == 1 and agent.messages[0]["role"] == "system"
+    assert agent._compacted_summary == ""
+    payload = __import__("json").loads(session.read_text(encoding="utf-8"))
+    assert payload["messages"] == [] and payload["compacted_summary"] == ""
+    assert agent.compact_context().lower().startswith("контекст пуст") or "нечего" in agent.compact_context().lower()
+
+
+def test_service_cancel_clear_and_compact_actions(tmp_path: Path):
+    from mydive.config import Config
+    from mydive.desktop.service import AssistantService
+
+    class FakeAgent:
+        def __init__(self):
+            self.cleared = threading.Event()
+            self.compacted = threading.Event()
+            self.cancelled = False
+
+        def clear_context(self):
+            self.cleared.set()
+            return "Контекст сессии очищен."
+
+        def compact_context(self):
+            self.compacted.set()
+            return "Context compacted: 100 -> 20 tokens"
+
+        def request_cancel(self):
+            self.cancelled = True
+
+    class FakeAssistant:
+        def __init__(self, kwargs):
+            self.agent = FakeAgent()
+            self.cancelled = False
+            self.should_continue = kwargs["should_continue"]
+
+        def run_once(self):
+            while self.should_continue():
+                time.sleep(0.01)
+            return False
+
+        def request_cancel(self):
+            self.cancelled = True
+            self.agent.request_cancel()
+
+        def close(self):
+            pass
+
+    created: list[FakeAssistant] = []
+    messages: list[str] = []
+
+    def factory(cfg, **kwargs):
+        assistant = FakeAssistant(kwargs)
+        created.append(assistant)
+        return assistant
+
+    service = AssistantService(
+        Config({}, tmp_path),
+        on_context_action=messages.append,
+        assistant_factory=factory,
+    )
+    service.start()
+    try:
+        assert _wait_until(lambda: bool(created))
+        assert service.request_cancel() is True
+        assert created[0].cancelled is True and created[0].agent.cancelled is True
+        assert service.clear_context() is True
+        assert created[0].agent.cleared.wait(1.0)
+        assert service.compact_context() is True
+        assert created[0].agent.compacted.wait(1.0)
+        assert _wait_until(lambda: any("очищен" in m.lower() for m in messages))
+        assert _wait_until(lambda: any("compacted" in m.lower() for m in messages))
+    finally:
+        service.stop()

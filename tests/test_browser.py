@@ -139,7 +139,16 @@ class FakeContext:
 def make_tool_with_page(tmp_path: Path):
     page = FakePage()
     context = FakeContext(page)
-    tool = BrowserTool({"_root": str(tmp_path), "headless": True, "profile_dir": "profile"})
+    opened: list[str] = []
+    tool = BrowserTool(
+        {
+            "_root": str(tmp_path),
+            "headless": True,
+            "profile_dir": "profile",
+            "_open_browser": lambda url: opened.append(url) or True,
+        }
+    )
+    tool.opened_urls = opened  # type: ignore[attr-defined]
     tool._context = context
     return tool, page, context
 
@@ -174,7 +183,9 @@ def test_youtube_search_and_play(tmp_path: Path):
 
     played = tool.run(action="youtube_play", index=2)
     assert "Second video" in played.text
+    assert "visible browser" in played.text
     assert page.goto_calls[-1][0] == "https://www.youtube.com/watch?v=bbb"
+    assert tool.opened_urls[-1] == "https://www.youtube.com/watch?v=bbb"
     with pytest.raises(ValueError):
         tool.run(action="youtube_play", index=5)
 
@@ -242,13 +253,29 @@ def test_youtube_latest_uses_channel_videos(tmp_path: Path):
     result = tool.run(action="youtube_latest", query="Linus Tech Tips")
     assert "Newest LTT Video" in result.text
     assert "channel videos page" in result.text
+    assert "visible browser" in result.text
     goto_urls = [u for u, _ in page.goto_calls]
     assert goto_urls[0] == "https://www.youtube.com/results?search_query=Linus+Tech+Tips"
     assert goto_urls[1] == "https://www.youtube.com/@LinusTechTips/videos"
     assert goto_urls[-1] == "https://www.youtube.com/watch?v=newest"
+    assert tool.opened_urls[-1] == "https://www.youtube.com/watch?v=newest"
     assert tool._last_results and tool._last_results[0]["title"] == "Newest LTT Video"
     with pytest.raises(ValueError):
         tool.run(action="youtube_latest", query="")
+
+
+def test_open_visible_uses_user_browser_and_hidden_is_default(tmp_path: Path):
+    default_tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "profile"})
+    assert default_tool.headless is True
+    assert "open_visible" in default_tool.schema()["function"]["parameters"]["properties"]["action"]["enum"]
+    opened: list[str] = []
+    tool = BrowserTool(
+        {"_root": str(tmp_path), "profile_dir": "profile", "_open_browser": lambda url: opened.append(url) or True}
+    )
+    result = tool.run(action="open_visible", url="youtube.com")
+    assert "visible browser" in result.text and not result.is_error
+    assert opened == ["https://youtube.com"]
+    assert tool._context is None
 
 
 def test_generic_actions_and_close(tmp_path: Path):

@@ -163,6 +163,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "tools.screenshot.grid": _bool,
     "tools.screenshot.crosshair": _bool,
     "tools.screenshot.grid_step": _int_range(10, 1000),
+    "tools.browser.headless": _bool,
     # Skills
     "skills.auto_learn": _bool,
     # Desktop
@@ -211,7 +212,7 @@ class SettingsTool(Tool):
         "llm.reasoning_effort (''|none|minimal|low|medium|high|max; 'none' disables reasoning); "
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
         "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
-        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); skills.auto_learn (bool); "
+        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); tools.browser.headless (bool, hide MyDive's own browser); skills.auto_learn (bool); "
         "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
@@ -305,6 +306,7 @@ class SettingsTool(Tool):
                 "screenshot.max_width": cfg.get("tools.screenshot.max_width", 1600),
                 "screenshot.grid": cfg.get("tools.screenshot.grid", False),
                 "screenshot.crosshair": cfg.get("tools.screenshot.crosshair", False),
+                "browser.headless": cfg.get("tools.browser.headless", True),
             },
             "skills": {
                 "auto_learn": cfg.get("skills.auto_learn", True),

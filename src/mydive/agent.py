@@ -24,7 +24,8 @@ You decide which tools to call to accomplish the task and then give a short fina
 Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
 - The microphone stays open for barge-in while the answer is spoken: never say the wake word ("Алиса" or the configured wake phrase/aliases) in a final answer, or playback would interrupt itself.
-- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks in Chrome/Edge.
+- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks.
+- Browser modes: MyDive's `browser` tool has its own browser, hidden by default (menu option «Скрытый браузер»). Use the default hidden browser for background web tasks where you just need information or automation (search, weather/news lookup, reading page text, forms, screenshots) so the user does not see it. When the user asks to OPEN/SHOW/PLAY something for them (e.g. «открой ютуб», «включи сайт/видео/музыку»), use `browser` action="open_visible" with the URL (or `windows` action="open" for a plain URL) to open it in the user's own visible default browser; `youtube_play` and `youtube_latest` also open the resulting video in the user's visible browser.
 - Input = mouse and keyboard. For multi-step input sequences (click/hotkey/type/press/drag/scroll/wait), use the `input_queue` tool to execute the whole ordered queue in ONE call instead of calling `mouse`/`keyboard` one action at a time and waiting for a separate model step between each action. Use single `mouse`/`keyboard` calls only for isolated actions that depend on inspecting a fresh screenshot in between.
 - For YouTube requests: for "open the latest/last video from <channel>" use `browser` with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` then `youtube_play` with the matching index. For "like and close", call `like` then `close`. The `like` action requires the user to be signed in inside the persistent browser profile; report clearly if confirmation fails.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
@@ -103,6 +104,7 @@ class Agent:
         self.last_context_tokens = 0
         self._cancel_event = threading.Event()
         self._interrupt_event = threading.Event()
+        self._run_lock = threading.RLock()
         self._inbox: list[tuple[bool, str]] = []
         self._inbox_lock = threading.Lock()
         self.session_path = Path(session_path).expanduser() if session_path else None
@@ -314,7 +316,7 @@ class Agent:
             "messages": len(self.messages),
         }
 
-    def _compact(self) -> None:
+    def _compact(self, force: bool = False) -> str:
         """Summarize older turns with the LLM, keep recent turns, and re-inject memory."""
         starts = [
             i
@@ -330,15 +332,21 @@ class Agent:
         elif len(starts) > keep_turns:
             split = starts[-keep_turns]
         else:
-            split = starts[0]
+            split = len(self.messages) if force else starts[0]
         older = self.messages[1:split]
         recent = self.messages[split:]
         if not older:
-            # Not enough older context to summarize; trim middle tool noise as a fallback.
-            if len(self.messages) <= 4:
-                return
-            older = self.messages[1:-2]
-            recent = self.messages[-2:]
+            if force:
+                if len(self.messages) <= 1:
+                    return ""
+                older = self.messages[1:]
+                recent = []
+            else:
+                # Not enough older context to summarize; trim middle tool noise as a fallback.
+                if len(self.messages) <= 4:
+                    return ""
+                older = self.messages[1:-2]
+                recent = self.messages[-2:]
         prev_tokens = self.last_context_tokens
         parts: list[str] = []
         if self._compacted_summary:
@@ -386,6 +394,7 @@ class Agent:
                 self.on_compaction(message)
             except Exception:  # noqa: BLE001
                 pass
+        return message
 
     def adopt_session(self, other: "Agent") -> None:
         """Copy conversation state from another agent (e.g. after a settings reload)."""
@@ -397,10 +406,29 @@ class Agent:
         self.save_session()
 
     def reset(self) -> None:
-        self._clear_control()
-        self._compacted_summary = ""
-        self.messages = [{"role": "system", "content": self._system_content()}]
-        self._update_context_usage()
+        with self._run_lock:
+            self._clear_control()
+            self._compacted_summary = ""
+            self.messages = [{"role": "system", "content": self._system_content()}]
+            self._update_context_usage()
+            self.save_session()
+
+    def clear_context(self) -> str:
+        """Clear session context now (if a task is running, waits for it to finish)."""
+        with self._run_lock:
+            self.reset()
+            print("[context] session context cleared by user", flush=True)
+            return "Контекст сессии очищен."
+
+    def compact_context(self) -> str:
+        """Compact the session context now; returns a short status message."""
+        with self._run_lock:
+            if len(self.messages) <= 1:
+                return "Контекст пуст — сжимать нечего."
+            message = self._compact(force=True)
+            if not message:
+                return "Контекст уже пуст — сжимать нечего."
+            return message
 
     def close(self) -> None:
         """Release resources held by registered tools."""
@@ -472,6 +500,10 @@ class Agent:
         The task can be interrupted concurrently via request_cancel() (raises
         TaskCancelled) or updated via inject_user_message() (supplement/redirect).
         """
+        with self._run_lock:
+            return self._run_impl(user_text)
+
+    def _run_impl(self, user_text: str) -> str:
         self._clear_control()
         self.messages.append({"role": "user", "content": user_text})
         self._trim_history()

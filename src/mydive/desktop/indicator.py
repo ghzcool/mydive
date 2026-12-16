@@ -21,6 +21,8 @@ class IndicatorWindow(QWidget):
 
     moved = Signal(int, int)
     settings_requested = Signal()
+    stop_requested = Signal()
+    log_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -34,7 +36,10 @@ class IndicatorWindow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(DEFAULT_INDICATOR_WIDTH, 46)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setToolTip("MyDive — перетащите, чтобы переместить; двойной клик — настройки")
+        self.setToolTip(
+            "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
+            "кнопки справа: журнал и стоп"
+        )
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         self._state = "waiting_wake"
@@ -239,6 +244,16 @@ class IndicatorWindow(QWidget):
         self._phase = (self._phase + 0.08) % 1.0
         self.update()
 
+    def stop_button_rect(self) -> QRectF:
+        size = 20.0
+        top = (self.height() - 6.0 - size) / 2.0
+        return QRectF(self.width() - 8.0 - size, top, size, size)
+
+    def log_button_rect(self) -> QRectF:
+        stop = self.stop_button_rect()
+        size = 20.0
+        return QRectF(stop.left() - 4.0 - size, stop.top(), size, size)
+
     # --- painting -------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
         try:
@@ -286,17 +301,19 @@ class IndicatorWindow(QWidget):
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
         actions_text = self.actions_text()
-        right_reserved = 11.0
+        log_rect = self.log_button_rect()
+        stop_rect = self.stop_button_rect()
+        badge_left_limit = log_rect.left() - 6.0
         if actions_text:
             actions_font = QFont("Segoe UI", 8)
             painter.setFont(actions_font)
             actions_metrics = QFontMetrics(actions_font)
             badge_w = actions_metrics.horizontalAdvance(actions_text) + 12.0
             badge_rect = QRectF(
-                self.width() - 11.0 - badge_w,
-                8.0,
+                badge_left_limit - badge_w,
+                stop_rect.top() + 1.0,
                 badge_w,
-                float(self.height()) - 22.0,
+                18.0,
             )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 28))
@@ -307,10 +324,29 @@ class IndicatorWindow(QWidget):
                 int(Qt.AlignmentFlag.AlignCenter),
                 actions_text,
             )
-            right_reserved = 11.0 + badge_w + 6.0
+            badge_left_limit = badge_rect.left() - 4.0
+        # Journal button (list icon)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 26))
+        painter.drawRoundedRect(log_rect, 6.0, 6.0)
+        line_pen = QPen(QColor("#D5DEE8"), 1.3)
+        painter.setPen(line_pen)
+        for offset in (6.5, 10.0, 13.5):
+            painter.drawLine(
+                QPointF(log_rect.left() + 5.0, log_rect.top() + offset),
+                QPointF(log_rect.right() - 5.0, log_rect.top() + offset),
+            )
+        # Stop button (filled square)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(220, 68, 68, 220))
+        painter.drawRoundedRect(stop_rect, 6.0, 6.0)
+        painter.setBrush(QColor("#FFFFFF"))
+        center = stop_rect.center()
+        painter.drawRoundedRect(QRectF(center.x() - 3.8, center.y() - 3.8, 7.6, 7.6), 1.5, 1.5)
         painter.setFont(font)
         painter.setPen(QColor("#F3F6FA"))
-        text_rect = QRectF(37.0, -3.0, self.width() - 37.0 - right_reserved, float(self.height()) - 3.0)
+        text_left = 37.0
+        text_rect = QRectF(text_left, -3.0, max(10.0, badge_left_limit - text_left), float(self.height()) - 3.0)
         metrics = QFontMetrics(font)
         elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(max(10.0, text_rect.width())))
         painter.drawText(
@@ -353,6 +389,15 @@ class IndicatorWindow(QWidget):
     # --- mouse interaction ----------------------------------------------
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            if self.stop_button_rect().contains(pos):
+                self.stop_requested.emit()
+                event.accept()
+                return
+            if self.log_button_rect().contains(pos):
+                self.log_requested.emit()
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()

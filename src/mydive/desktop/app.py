@@ -52,6 +52,7 @@ from .indicator import (
 )
 from .service import AssistantService
 from .settings_dialog import SettingsDialog
+from .settings_store import save_settings
 from .state import display_text, state_info
 
 
@@ -115,6 +116,7 @@ class _Bridge(QObject):
     compacted = Signal(str)
     progress_changed = Signal(object)
     wait_progress_changed = Signal(object)
+    context_action = Signal(str)
     update_result = Signal(object)
     update_downloaded = Signal(object)
     resources_result = Signal(object)
@@ -165,6 +167,8 @@ class DesktopController(QObject):
         self.indicator.customContextMenuRequested.connect(self._show_indicator_menu)
         self.indicator.moved.connect(self._on_indicator_moved)
         self.indicator.settings_requested.connect(self.open_settings)
+        self.indicator.stop_requested.connect(self.stop_current_task)
+        self.indicator.log_requested.connect(self.open_log)
 
         self.bridge.state_changed.connect(self._on_state)
         self.bridge.transcript.connect(self._on_transcript)
@@ -175,6 +179,7 @@ class DesktopController(QObject):
         self.bridge.compacted.connect(self._on_compacted)
         self.bridge.progress_changed.connect(self._on_progress)
         self.bridge.wait_progress_changed.connect(self._on_wait_progress)
+        self.bridge.context_action.connect(self._on_context_action)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
         self.bridge.resources_result.connect(self._on_resources_result)
@@ -194,6 +199,7 @@ class DesktopController(QObject):
             on_compaction=self.bridge.compacted.emit,
             on_progress=lambda info: self.bridge.progress_changed.emit(info),
             on_wait_progress=lambda value: self.bridge.wait_progress_changed.emit(value),
+            on_context_action=self.bridge.context_action.emit,
         )
 
         self._apply_indicator_preferences()
@@ -575,6 +581,14 @@ class DesktopController(QObject):
         self.toggle_indicator_action.setCheckable(True)
         self.toggle_indicator_action.toggled.connect(self._set_indicator_visible)
 
+        self.hidden_browser_action = QAction("Скрытый браузер", self)
+        self.hidden_browser_action.setCheckable(True)
+        self.hidden_browser_action.setChecked(bool(self.cfg.get("tools.browser.headless", True)))
+        self.hidden_browser_action.setToolTip(
+            "Свой браузер MyDive для веб-задач работает скрытно; видимые ссылки и видео открываются в вашем браузере."
+        )
+        self.hidden_browser_action.toggled.connect(self._set_hidden_browser)
+
         self.pause_action = QAction("Пауза", self)
         self.pause_action.triggered.connect(self.toggle_pause)
 
@@ -592,6 +606,7 @@ class DesktopController(QObject):
         self.menu.addAction(self.update_action)
         self.menu.addAction(self.resources_action)
         self.menu.addAction(self.toggle_indicator_action)
+        self.menu.addAction(self.hidden_browser_action)
         self.menu.addAction(self.pause_action)
         self.menu.addSeparator()
         self.menu.addAction(self.quit_action)
@@ -607,6 +622,7 @@ class DesktopController(QObject):
         menu.addAction(self.update_action)
         menu.addAction(self.resources_action)
         menu.addAction(self.toggle_indicator_action)
+        menu.addAction(self.hidden_browser_action)
         menu.addAction(self.pause_action)
         menu.addSeparator()
         menu.addAction(self.quit_action)
@@ -633,8 +649,6 @@ class DesktopController(QObject):
         if self._log_window is not None:
             self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(state, detail)
-        if self._dialog is not None:
-            self._dialog.set_live_info(label, self._context_text())
         self._sync_indicator(state, initial=initial)
 
     def _context_text(self) -> str:
@@ -673,16 +687,16 @@ class DesktopController(QObject):
         self.tray.setToolTip(f"MyDive — {label} | Контекст: {self._context_percent}%")
         if self._log_window is not None:
             self._log_window.set_context(used_tokens, limit_tokens, ratio)
-        if self._dialog is not None:
-            self._dialog.set_live_info(
-                display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase),
-                self._context_text(),
-            )
 
     @_guard_slot
     def _on_compacted(self, message: str) -> None:
         self.activity.add(f"[context] {message}")
         self.tray.showMessage("MyDive — контекст", message, self._icon("waiting_wake"), 6000)
+
+    @_guard_slot
+    def _on_context_action(self, message: str) -> None:
+        self.activity.add(f"[context] {message}")
+        self.tray.showMessage("MyDive — контекст", message[:250], self._icon("waiting_wake"), 5000)
 
     @_guard_slot
     def _on_progress(self, info: Any) -> None:
@@ -755,9 +769,78 @@ class DesktopController(QObject):
             self._log_window.set_answer(self._last_answer)
             if self._context_limit:
                 self._log_window.set_context(self._context_used, self._context_limit, self._context_ratio)
+            self._log_window.clear_context_requested.connect(self.clear_context)
+            self._log_window.compact_context_requested.connect(self.compact_context)
         self._log_window.show()
         self._log_window.raise_()
         self._log_window.activateWindow()
+
+    @_guard_slot
+    def stop_current_task(self) -> None:
+        self.activity.add("[desktop] stop button pressed")
+        if self.service.request_cancel():
+            self.tray.showMessage(
+                "MyDive",
+                "Останавливаю текущую задачу…",
+                self._icon("paused"),
+                1500,
+            )
+        else:
+            self.activity.add("[desktop] no running assistant to stop")
+
+    @_guard_slot
+    def clear_context(self) -> None:
+        self.activity.add("[context] clear requested")
+        if not self.service.clear_context():
+            self.tray.showMessage(
+                "MyDive — контекст",
+                "Ассистент не запущен.",
+                self._icon("error"),
+                4000,
+            )
+
+    @_guard_slot
+    def compact_context(self) -> None:
+        self.activity.add("[context] compact requested")
+        if not self.service.compact_context():
+            self.tray.showMessage(
+                "MyDive — контекст",
+                "Ассистент не запущен.",
+                self._icon("error"),
+                4000,
+            )
+
+    @_guard_slot
+    def _set_hidden_browser(self, hidden: bool) -> None:
+        try:
+            save_settings(self.config_path, {"tools": {"browser": {"headless": bool(hidden)}}})
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] failed to save hidden browser setting: {exc}")
+            self.hidden_browser_action.blockSignals(True)
+            self.hidden_browser_action.setChecked(not bool(hidden))
+            self.hidden_browser_action.blockSignals(False)
+            self.tray.showMessage(
+                "MyDive — браузер",
+                f"Не удалось сохранить настройку: {exc}"[:250],
+                self._icon("error"),
+                5000,
+            )
+            return
+        try:
+            self.cfg = Config.load(self.config_path)
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] config reload failed: {exc}")
+        self.activity.add(f"[desktop] hidden browser {'enabled' if hidden else 'disabled'}")
+        try:
+            self.service.restart(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] service restart failed: {exc}")
+        self.tray.showMessage(
+            "MyDive — браузер",
+            "Скрытый браузер включён: веб-задачи выполняются невидимо." if hidden else "Скрытый браузер выключен.",
+            self._icon("waiting_wake"),
+            4000,
+        )
 
     @_guard_slot
     def open_settings(self) -> None:
@@ -766,12 +849,8 @@ class DesktopController(QObject):
             self._dialog.activateWindow()
             return
         self.cfg = Config.load(self.config_path)
-        dialog = SettingsDialog(self.cfg, self.config_path, activity=self.activity)
+        dialog = SettingsDialog(self.cfg, self.config_path)
         dialog.setWindowIcon(self._icon(self.indicator.state()))
-        dialog.set_live_info(
-            display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase),
-            self._context_text(),
-        )
         self._dialog = dialog
         try:
             result = dialog.exec()
@@ -813,6 +892,10 @@ class DesktopController(QObject):
         self._indicator_fade_ms = int(self.cfg.get("desktop.indicator_fade_ms", 450))
         self.indicator.set_pill_width(width)
         self.indicator.set_opacity_level(opacity)
+        if hasattr(self, "hidden_browser_action"):
+            self.hidden_browser_action.blockSignals(True)
+            self.hidden_browser_action.setChecked(bool(self.cfg.get("tools.browser.headless", True)))
+            self.hidden_browser_action.blockSignals(False)
         if self._log_window is not None:
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
         if hasattr(self, "bound_indicator"):

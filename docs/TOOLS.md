@@ -54,26 +54,28 @@ Delegate coding work to OpenCode CLI (`opencode run --format json`).
 - Missing project directories are created under `tools.opencode.projects_root`; sessions are stored per project in `.mydive/opencode_sessions.json` and reused automatically; background jobs notify via runtime callback (printed and spoken in voice mode).
 
 ### `browser`
-Playwright automation of installed Chrome/Edge with a persistent profile (`.mydive/browser-profile`, survives restarts and keeps logins).
+Playwright automation with MyDive's own browser/profile (`.mydive/browser-profile`, survives restarts and keeps logins). It is hidden by default (`headless = true`, with `--mute-audio`); the tray/indicator menu option «Скрытый браузер» toggles `tools.browser.headless` and saves it to `config.toml`. The hidden browser is for background web tasks (search, weather/news lookup, reading page text, forms, screenshots) so the user does not see it. When the user asks to show/open/play something for them, use `open_visible` (which launches the user's own visible default browser) or `youtube_play`/`youtube_latest` (which find the video in MyDive's browser and then open the video URL in the user's visible browser).
 
-- Config `[tools.browser]`: `headless` (default false), `channel` (`""` auto: Chrome then Edge), `profile_dir`, `timeout_ms`, `slow_mo_ms`.
+- Config `[tools.browser]`: `headless` (default true), `channel` (`""` auto: Chrome then Edge), `profile_dir`, `timeout_ms`, `slow_mo_ms`.
 - Actions:
-  - `open` (`url`) — navigate current page; returns title/URL.
-  - `youtube_search` (`query`) — searches YouTube, returns numbered titles + URLs (stored for `youtube_play`).
-  - `youtube_play` (`index`, default 1) — opens one of the stored search results.
-  - `youtube_latest` (`query`) — finds the matching channel, opens its `/videos` page (newest first) and opens the first video; falls back to top search results if no channel is found.
+  - `open` (`url`) — navigate MyDive's browser current page; returns title/URL.
+  - `open_visible` (`url`) — open the URL in the user's own visible default browser (no Playwright navigation); returns success/error.
+  - `youtube_search` (`query`) — searches YouTube in MyDive's browser, returns numbered titles + URLs (stored for `youtube_play`).
+  - `youtube_play` (`index`, default 1) — opens one of the stored search results and opens that video URL in the user's visible browser.
+  - `youtube_latest` (`query`) — finds the matching channel, opens its `/videos` page (newest first), opens the first video and opens that video URL in the user's visible browser; falls back to top search results if no channel is found.
   - `like` — clicks the YouTube like button only if `aria-pressed` is not already true (never unlikes); confirms `aria-pressed=true` afterwards or reports that sign-in may be required.
   - `text`, `click` (`selector` or `text`), `fill` (`selector`, `value`, `press_enter`), `press` (`key`), `page_screenshot` (returns JPEG attachment).
   - `close` closes the current tab; `close_browser` shuts the browser down. `Tool.close()` also closes it on reload/exit.
 
 ### Task control while the agent is working
 
-While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase (parallel to LLM/tool work):
+While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase and standalone control words (parallel to LLM/tool work). All mic reads share a reentrant lock, mic read errors reopen the stream, and monitor errors are logged per-iteration without killing the monitor:
 
-- «<wake>, стоп» → `Agent.request_cancel()`: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting.
+- «стоп», «остановись», «отмена», «хватит», «прекрати», «замолчи» (config `[wake.vosk] control_words`) → recognized directly without the wake phrase by the Vosk grammar control recognizer (`feed_control`) and immediately cancel (`Agent.request_cancel()`), no STT capture needed. The indicator red Stop button calls the same cancel path.
+- «<wake>, стоп» → also cancels: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting.
 - «<wake>, ещё нужно …» → `Agent.inject_user_message(text, interrupt=False)`: queued as a supplement and drained before the next LLM step (or before a final answer is accepted); the current tool keeps running.
-- «<wake>, не надо … вместо этого сделай …» → `Agent.inject_user_message(text, interrupt=True)`: current step/tool is interrupted/cancelled and the model continues with the correction.
-- Stop words: «стоп», «остановись», «замолчи», «хватит», «отмена» and similar; pure stop vs redirect is distinguished (e.g. «стоп, сделай другое» is a redirect).
+- «<wake>, не надо … вместо этого сделай …» / «<wake>, переделай …» / «<wake>, нет …» → `Agent.inject_user_message(text, interrupt=True)`: current step/tool is interrupted/cancelled and the model continues with the correction.
+- `ask_user` and voice confirmation wait loops are aborted by the Stop button or a stop word; direct stop words also stop answer playback.
 
 ### `memory`
 Persistent memory that survives new sessions and context compaction.
@@ -105,7 +107,7 @@ Speak a short progress/status update while continuing the task.
 Read/change MyDive settings by voice.
 
 - Args: `action` (`get`, `set`), `path`, `value`, or `changes` object `{path: value}`.
-- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps` (1–20000, actions budget per request, default 200), `llm.reasoning_effort` (`""|none|minimal|low|medium|high|max`; `none` disables reasoning), `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`, `voice.speak_progress`, `voice.progress_delay_s`, `voice.progress_interval_s`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.clarify_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `tools.screenshot.max_width` (0–10000, 0 = original), `tools.screenshot.grid`, `tools.screenshot.crosshair`, `tools.screenshot.grid_step`; `skills.auto_learn`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
+- Whitelisted, validated settings: `llm.active`, provider `model`/`base_url`, `llm.max_steps` (1–20000, actions budget per request, default 200), `llm.reasoning_effort` (`""|none|minimal|low|medium|high|max`; `none` disables reasoning), `llm.max_history_messages`, `llm.context_window_tokens`, `llm.compact_at_ratio`, `llm.compact_keep_turns`; `stt.active`, `stt.local_whisper.*` (model/device/compute_type/language), `stt.openai.*` (base_url/model/language); `tts.active` (`macvox|voxcpm2|openai|sapi|piper`), `tts.macvox.*` (base_url/voice/mode/format), `tts.voxcpm2.*` (script_path/mode/device/description), `tts.openai.*` (base_url/model/voice), `tts.sapi.voice`, `tts.piper.*` (voice/model_dir/device/speaker_id/length_scale); `wake.vosk.phrase`, `wake.vosk.aliases`, `wake.vosk.model_path`; `voice.speak_replies`, `voice.language`, `voice.speak_progress`, `voice.progress_delay_s`, `voice.progress_interval_s`; `audio.silence_ms`, `audio.start_timeout_s`, `audio.clarify_timeout_s`, `audio.max_command_s`, `audio.rms_threshold`, `audio.block_ms`, `audio.pre_roll_ms`; `tools.screenshot.max_width` (0–10000, 0 = original), `tools.screenshot.grid`, `tools.screenshot.crosshair`, `tools.screenshot.grid_step`; `tools.browser.headless` (hide MyDive's own browser); `skills.auto_learn`; `desktop.pause_hotkey`, `desktop.indicator_width` (180–460), `desktop.indicator_opacity` (0.25–1.0), `desktop.indicator_auto_hide` (bool).
 - Friendly aliases: `tts.voice` → active TTS provider's voice setting; `wake.phrase` → `wake.vosk.phrase`; `wake.aliases`; `audio.pause` / `audio.pause_ms` → `audio.silence_ms`; `audio.pause_after_wake` → `audio.start_timeout_s`; `context.window` → `llm.context_window_tokens`; `context.compact_at` → `llm.compact_at_ratio`.
 - Changes are written to `config.toml` via tomlkit (comments preserved) and signal the runtime to reload: the desktop service/console voice loop rebuilds providers and the wake detector, preserving session history and memory. The current reply is spoken with the old components; new settings apply from the next interaction.
 

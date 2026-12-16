@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import webbrowser
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
@@ -67,13 +68,19 @@ YOUTUBE_CHANNEL_JS = """() => {
 class BrowserTool(Tool):
     name = "browser"
     description = (
-        "Automate the user's installed Chrome/Edge via Playwright with a persistent profile "
-        "(logins survive between runs). Prefer this tool over screenshots for web tasks. "
-        "Actions: open(url), youtube_search(query) -> numbered results, youtube_play(index=1), "
-        "youtube_latest(query) opens the newest video of the matching channel, "
+        "Web automation with MyDive's OWN browser (Playwright, persistent profile, hidden by default via "
+        "the «Скрытый браузер» menu option). Use this hidden browser for background web tasks where you "
+        "just need information or automation (search, look up weather/news, read page text, fill forms, "
+        "page screenshots). When the user asks to OPEN/SHOW/PLAY something for them (e.g. 'открой ютуб', "
+        "'включи сайт/видео/музыку'), use action='open_visible'(url) to open it in the user's own visible "
+        "default browser, or use youtube_play/youtube_latest which open the resulting video in the user's "
+        "visible browser automatically. "
+        "Actions: open(url) navigates MyDive's browser, open_visible(url) opens the user's visible browser, "
+        "youtube_search(query) -> numbered results, youtube_play(index=1) opens the video in the user's "
+        "visible browser, youtube_latest(query) finds and opens the newest channel video visibly, "
         "like() toggles the YouTube like on the current video (checks it is not already liked), "
         "text(), click(selector or text), fill(selector, value, press_enter), press(key), "
-        "page_screenshot(), close() closes the current tab, close_browser() closes the browser."
+        "page_screenshot(), close() closes the current tab, close_browser() closes MyDive's browser."
     )
     parameters = {
         "type": "object",
@@ -82,6 +89,7 @@ class BrowserTool(Tool):
                 "type": "string",
                 "enum": [
                     "open",
+                    "open_visible",
                     "youtube_search",
                     "youtube_play",
                     "youtube_latest",
@@ -116,7 +124,9 @@ class BrowserTool(Tool):
         if not profile.is_absolute():
             profile = root / profile
         self.profile_dir = profile
-        self.headless = bool(self.options.get("headless", False))
+        self.headless = bool(self.options.get("headless", True))
+        opener = self.options.get("_open_browser")
+        self._open_browser = opener if callable(opener) else None
         self.channel = str(self.options.get("channel", "") or "").strip()
         self.timeout_ms = int(self.options.get("timeout_ms", 30000))
         self.slow_mo_ms = int(self.options.get("slow_mo_ms", 0))
@@ -162,7 +172,7 @@ class BrowserTool(Tool):
             "user_data_dir": str(self.profile_dir),
             "headless": self.headless,
             "no_viewport": True,
-            "args": [] if self.headless else ["--start-maximized"],
+            "args": ["--mute-audio"] if self.headless else ["--start-maximized"],
         }
         channel = self._pick_channel()
         if channel:
@@ -209,6 +219,24 @@ class BrowserTool(Tool):
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
         return url
+
+    def _open_user_browser(self, url: str) -> bool:
+        """Open a URL in the user's own default browser, visibly."""
+        target = self._norm_url(url)
+        try:
+            if self._open_browser is not None:
+                result = self._open_browser(target)
+                return result is not False
+            result = webbrowser.open(target, new=2)
+            if result is False:
+                try:
+                    os.startfile(target)  # type: ignore[attr-defined]
+                    return True
+                except Exception:  # noqa: BLE001
+                    return False
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     # --- actions --------------------------------------------------------
     def _dismiss_youtube_consent(self, page: Any) -> None:
@@ -277,9 +305,16 @@ class BrowserTool(Tool):
             title = page.title()
         except Exception:  # noqa: BLE001
             pass
+        opened_visible = self._open_user_browser(chosen["href"])
+        visible_note = (
+            "Opened in the user's visible browser."
+            if opened_visible
+            else "Could not launch the user's visible browser; use open_visible with this URL."
+        )
         return ToolResult(
             text=(
-                f"Opened YouTube video: {chosen['title']}\nurl: {chosen['href']}\npage title: {title or '(unknown)'}"
+                f"Opened YouTube video: {chosen['title']}\nurl: {chosen['href']}\n"
+                f"page title: {title or '(unknown)'}\n{visible_note}"
             )
         )
 
@@ -346,11 +381,18 @@ class BrowserTool(Tool):
         channel_name = ""
         if isinstance(channel, dict):
             channel_name = str(channel.get("name") or "")
+        opened_visible = self._open_user_browser(chosen["href"])
+        visible_note = (
+            "Opened in the user's visible browser."
+            if opened_visible
+            else "Could not launch the user's visible browser; use open_visible with this URL."
+        )
         return ToolResult(
             text=(
                 f"Opened the newest video for '{query}' from {source}"
                 + (f" (channel: {channel_name})" if channel_name else "")
-                + f": {chosen['title']}\nurl: {chosen['href']}\npage title: {title or '(unknown)'}"
+                + f": {chosen['title']}\nurl: {chosen['href']}\n"
+                + f"page title: {title or '(unknown)'}\n{visible_note}"
             )
         )
 
@@ -426,6 +468,14 @@ class BrowserTool(Tool):
             except Exception:  # noqa: BLE001
                 pass
             return ToolResult(text=f"Opened {url}\npage title: {page.title()}\nurl: {page.url}")
+        if action == "open_visible":
+            url = self._norm_url(kwargs.get("url"))
+            if not self._open_user_browser(url):
+                return ToolResult(
+                    text=f"Could not open {url} in the user's visible browser.",
+                    is_error=True,
+                )
+            return ToolResult(text=f"Opened {url} in the user's visible browser.")
         if action == "youtube_search":
             return self._youtube_search(str(kwargs.get("query", "")))
         if action == "youtube_play":

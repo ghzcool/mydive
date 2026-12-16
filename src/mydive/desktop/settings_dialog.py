@@ -293,13 +293,11 @@ class SettingsDialog(QDialog):
         cfg: Config,
         config_path: Path,
         parent: QWidget | None = None,
-        activity: Any = None,
     ):
         super().__init__(parent)
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
-        self.activity = activity
         self.automation_store = AutomationStore(cfg.resolve_path(cfg.get("automation.path", ".mydive/automations.json")))
         self.setWindowTitle("Настройки MyDive")
         self.resize(700, 650)
@@ -318,7 +316,6 @@ class SettingsDialog(QDialog):
         self._build_voice_tab()
         self._build_system_tab()
         self._build_automation_tab()
-        self._build_console_tab()
         self._build_about_tab()
         self._whisper_timer = QTimer(self)
         self._whisper_timer.setInterval(300)
@@ -1071,75 +1068,6 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Автоматизация", f"Не удалось переключить задачу:\n{exc}")
 
-    def _build_console_tab(self) -> None:
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
-        self._console_live = QLabel("Сейчас: Жду «Алиса»", tab)
-        font = self._console_live.font()
-        font.setPointSize(font.pointSize() + 2)
-        font.setBold(True)
-        self._console_live.setFont(font)
-        self._console_live.setWordWrap(True)
-        self._console_context = QLabel("Контекст сессии: —", tab)
-        self._console_context.setStyleSheet("color: #666;")
-        layout.addWidget(self._console_live)
-        layout.addWidget(self._console_context)
-        hint = QLabel("Живой вывод того, что происходит в программе прямо сейчас (как в терминале).", tab)
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666;")
-        layout.addWidget(hint)
-        self._console_view = QPlainTextEdit(tab)
-        self._console_view.setReadOnly(True)
-        self._console_view.setMaximumBlockCount(2500)
-        self._console_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        console_font = self._console_view.font()
-        console_font.setFamily("Consolas")
-        console_font.setPointSize(9)
-        self._console_view.setFont(console_font)
-        layout.addWidget(self._console_view, 1)
-        button_row = QHBoxLayout()
-        clear_btn = QPushButton("Очистить консоль", tab)
-        copy_btn = QPushButton("Копировать", tab)
-        clear_btn.clicked.connect(self._console_view.clear)
-        copy_btn.clicked.connect(lambda: self._copy_console())
-        button_row.addWidget(clear_btn)
-        button_row.addWidget(copy_btn)
-        button_row.addStretch(1)
-        layout.addLayout(button_row)
-        if self.activity is not None:
-            try:
-                for line in self.activity.lines():
-                    self._console_view.appendPlainText(line)
-                self.activity.line_added.connect(self._append_console_line)
-            except Exception:  # noqa: BLE001
-                pass
-        self.tabs.addTab(tab, "Консоль")
-
-    def _append_console_line(self, line: str) -> None:
-        try:
-            self._console_view.appendPlainText(line)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _copy_console(self) -> None:
-        try:
-            from PySide6.QtWidgets import QApplication
-
-            clipboard = QApplication.clipboard()
-            if clipboard is not None:
-                clipboard.setText(self._console_view.toPlainText())
-        except Exception:  # noqa: BLE001
-            pass
-
-    def set_live_info(self, state_text: str, context_text: str = "") -> None:
-        try:
-            self._console_live.setText(f"Сейчас: {state_text}")
-            if context_text:
-                self._console_context.setText(context_text)
-        except Exception:  # noqa: BLE001
-            pass
-
     def _build_about_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -1151,7 +1079,8 @@ class SettingsDialog(QDialog):
             "Во время выполнения задачи можно сказать: «кодовое слово, стоп» — остановить задачу; "
             "«кодовое слово, ещё нужно …» — дополнить задачу; «кодовое слово, не надо … вместо этого …» — изменить её.<br><br>"
             "Настройки сохраняются в <code>config.toml</code>. API-ключи сохраняются только в локальном <code>.env</code>.<br><br>"
-            "Индикатор можно перетаскивать; двойной клик открывает настройки, правый клик — меню (включая «Журнал…»)."
+            "Индикатор можно перетаскивать; двойной клик открывает настройки, правый клик — меню; "
+            "кнопки на индикаторе открывают журнал и останавливают текущую задачу. В журнале есть кнопки очистки и сжатия контекста."
         )
         text.setWordWrap(True)
         text.setTextFormat(Qt.TextFormat.RichText)

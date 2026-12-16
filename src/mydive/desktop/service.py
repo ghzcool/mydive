@@ -26,6 +26,7 @@ class AssistantService:
         on_compaction: Callable[[str], None] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_wait_progress: Callable[[float | None], None] | None = None,
+        on_context_action: Callable[[str], None] | None = None,
         assistant_factory: Callable[..., Any] | None = None,
     ):
         self.cfg = cfg
@@ -38,6 +39,7 @@ class AssistantService:
         self.on_compaction = on_compaction
         self.on_progress = on_progress
         self.on_wait_progress = on_wait_progress
+        self.on_context_action = on_context_action
         self._factory = assistant_factory or build_voice_assistant
         self._lock = threading.RLock()
         self._stop_event: threading.Event | None = None
@@ -172,6 +174,57 @@ class AssistantService:
                                 self.on_error(message)
                             except Exception:  # noqa: BLE001
                                 pass
+
+    def _emit_context_action(self, message: str) -> None:
+        if self.on_context_action is not None:
+            try:
+                self.on_context_action(message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _current_assistant(self) -> Any:
+        with self._lock:
+            return self._assistant
+
+    def request_cancel(self) -> bool:
+        """Cancel the current task/answer in the running voice assistant."""
+        assistant = self._current_assistant()
+        if assistant is None or not hasattr(assistant, "request_cancel"):
+            return False
+        try:
+            assistant.request_cancel()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _run_context_action(self, label: str, action: Callable[[Any], str]) -> bool:
+        assistant = self._current_assistant()
+        agent = getattr(assistant, "agent", None) if assistant is not None else None
+        if agent is None:
+            self._emit_context_action(f"Контекст недоступен: ассистент не запущен.")
+            return False
+
+        def worker() -> None:
+            try:
+                message = str(action(agent) or "")
+            except Exception as exc:  # noqa: BLE001
+                message = f"Ошибка {label}: {type(exc).__name__}: {exc}"
+                print(f"[desktop] {message}", file=sys.stderr, flush=True)
+            if message:
+                self._emit_context_action(message)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-context-action").start()
+        return True
+
+    def clear_context(self) -> bool:
+        return self._run_context_action(
+            "очистки контекста", lambda agent: str(agent.clear_context() or "Контекст сессии очищен.")
+        )
+
+    def compact_context(self) -> bool:
+        return self._run_context_action(
+            "сжатия контекста", lambda agent: str(agent.compact_context() or "Контекст сжат.")
+        )
 
     def pause(self) -> None:
         self._paused.set()

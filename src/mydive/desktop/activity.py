@@ -248,6 +248,9 @@ def install_activity_capture(log: ActivityLog) -> None:
 class LogWindow(QDialog):
     """Non-modal window with 'Сейчас' (live state) and 'Журнал' (terminal log) tabs."""
 
+    clear_context_requested = Signal()
+    compact_context_requested = Signal()
+
     def __init__(self, activity: ActivityLog, parent: QWidget | None = None):
         super().__init__(parent)
         self.activity = activity
@@ -287,6 +290,17 @@ class LogWindow(QDialog):
         form.addRow("Последний ответ:", self._answer_label)
         form.addRow("Контекст сессии:", self._context_label)
         form.addRow("", self._context_bar)
+        context_buttons = QWidget(now_tab)
+        context_buttons_layout = QHBoxLayout(context_buttons)
+        context_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self._clear_context_button = QPushButton("Очистить контекст", context_buttons)
+        self._clear_context_button.setToolTip("Забыть историю текущей сессии (память и навыки сохраняются).")
+        self._compact_context_button = QPushButton("Сжать контекст", context_buttons)
+        self._compact_context_button.setToolTip("Суммировать историю сессии, чтобы освободить окно контекста.")
+        context_buttons_layout.addWidget(self._clear_context_button)
+        context_buttons_layout.addWidget(self._compact_context_button)
+        context_buttons_layout.addStretch(1)
+        form.addRow("Контекст:", context_buttons)
         self.tabs.addTab(now_tab, "Сейчас")
 
         log_tab = QWidget(self)
@@ -320,6 +334,8 @@ class LogWindow(QDialog):
         clear_button.clicked.connect(self._guarded(self._clear))
         copy_button.clicked.connect(self._guarded(self._copy))
         folder_button.clicked.connect(self._guarded(self._open_folder))
+        self._clear_context_button.clicked.connect(self._guarded(self._clear_context))
+        self._compact_context_button.clicked.connect(self._guarded(self._compact_context))
 
     @staticmethod
     def _guarded(fn):
@@ -349,6 +365,12 @@ class LogWindow(QDialog):
 
     def _open_folder(self) -> None:
         open_folder(self.activity.log_dir())
+
+    def _clear_context(self) -> None:
+        self.clear_context_requested.emit()
+
+    def _compact_context(self) -> None:
+        self.compact_context_requested.emit()
 
     def set_wake_phrase(self, phrase: str | None) -> None:
         from .state import wake_display_name
