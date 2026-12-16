@@ -137,6 +137,24 @@ class VoiceAssistant:
                 with self._mic_lock:
                     if not self._mic_open:
                         self._open_mic()
+                    changed = getattr(self.mic, "default_input_changed", None)
+                    if callable(changed):
+                        try:
+                            switched = bool(changed())
+                        except Exception:  # noqa: BLE001
+                            switched = False
+                        if switched:
+                            print(
+                                "[voice] system default microphone changed; reopening input stream",
+                                flush=True,
+                            )
+                            self._close_mic()
+                            self._open_mic()
+                            self._flush_mic()
+                            try:
+                                self.wake.reset()
+                            except Exception:  # noqa: BLE001
+                                pass
                     return self.mic.read_chunk()
             except Exception as exc:  # noqa: BLE001 - recover from stale/broken input streams
                 last_exc = exc

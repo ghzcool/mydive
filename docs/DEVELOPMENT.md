@@ -2,7 +2,7 @@
 
 ## Environment
 
-- OS: Windows 10/11 (assistant runtime targets Windows; some modules are cross-platform).
+- OS: Windows 10/11 (assistant runtime targets Windows; some modules are cross-platform). Microphone selection/auto-follow uses `sounddevice`/PortAudio: `audio.input_device = ""` follows the Windows default input device; explicit device names are resolved from PortAudio's device list.
 - Python: 3.12 managed by `uv` (system Python may be newer; use the project virtualenv).
 - OpenCode CLI must be available on `PATH` for the `opencode` tool and OpenCode Go LLM module.
 - Git remote: `origin` → `git@github.com:ghzcool/mydive.git`.

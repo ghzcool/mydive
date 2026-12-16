@@ -100,6 +100,7 @@ def test_settings_tool_new_ranges_and_reasoning(tmp_path: Path):
             "tools.screenshot.crosshair": True,
             "voice.speak_progress": False,
             "audio.clarify_timeout_s": 7.5,
+            "audio.input_device": "USB Mic",
             "skills.auto_learn": False,
         },
     )
@@ -111,6 +112,7 @@ def test_settings_tool_new_ranges_and_reasoning(tmp_path: Path):
     assert cfg.get("tools.screenshot.crosshair") is True
     assert cfg.get("voice.speak_progress") is False
     assert cfg.get("audio.clarify_timeout_s") == pytest.approx(7.5)
+    assert cfg.get("audio.input_device") == "USB Mic"
     assert cfg.get("skills.auto_learn") is False
     with pytest.raises(ValueError, match="between 1 and 20000"):
         tool.run(action="set", path="llm.max_steps", value=20001)
@@ -1075,3 +1077,113 @@ def test_service_cancel_clear_and_compact_actions(tmp_path: Path):
         assert _wait_until(lambda: any("compacted" in m.lower() for m in messages))
     finally:
         service.stop()
+
+
+def test_microphone_default_follow_and_voice_reopens_on_default_change(monkeypatch):
+    from mydive.audio.capture import Microphone
+    import mydive.audio.capture as capture_mod
+
+    keys = [(1, "Old Mic", "WASAPI")]
+    monkeypatch.setattr(capture_mod, "system_default_input_key", lambda: keys[0])
+    mic = Microphone({"input_device": ""})
+    mic._using_default = True
+    mic._opened_default_key = keys[0]
+    mic._last_default_check = 0.0
+    assert mic.default_input_changed(min_interval_s=0) is False
+    keys[0] = (2, "New USB Mic", "WASAPI")
+    assert mic.default_input_changed(min_interval_s=0) is True
+
+    selected = Microphone({"input_device": "New USB Mic"})
+    selected._using_default = False
+    keys[0] = (3, "Other Mic", "WASAPI")
+    assert selected.default_input_changed(min_interval_s=0) is False
+
+    class DefaultChangeMic(FakeMic):
+        def __init__(self, chunks):
+            super().__init__(chunks)
+            self.start_calls = 0
+            self.stop_calls = 0
+            self.changes = [True, False]
+
+        def start(self):
+            self.start_calls += 1
+            super().start()
+
+        def stop(self):
+            self.stop_calls += 1
+            super().stop()
+
+        def default_input_changed(self):
+            return self.changes.pop(0) if self.changes else False
+
+    class CountingWake(FakeWake):
+        def __init__(self):
+            self.reset_calls = 0
+
+        def reset(self):
+            self.reset_calls += 1
+
+        def feed(self, pcm16):
+            return False
+
+    wake = CountingWake()
+    audio_mic = DefaultChangeMic([_chunk_bytes(0.0)] * 5)
+    assistant = VoiceAssistant(
+        mic=audio_mic,
+        wake=wake,
+        stt=FakeSTT("x"),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=DummyAgent(),
+        audio_options={},
+    )
+    assistant._open_mic()
+    chunk = assistant._read_chunk()
+    assert isinstance(chunk, bytes)
+    assert audio_mic.start_calls == 2 and audio_mic.stop_calls == 1
+    assert wake.reset_calls >= 1
+    assistant.close()
+
+
+def test_settings_dialog_microphone_selection(tmp_path: Path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    repo_root = Path(__file__).resolve().parents[1]
+    for name in ("config.toml", ".env.example"):
+        source = repo_root / name
+        if source.is_file():
+            (tmp_path / name).write_bytes(source.read_bytes())
+    (tmp_path / ".env").write_text("OPENCODE_API_KEY=x\n", encoding="utf-8")
+    config_path = tmp_path / "config.toml"
+    devices = [
+        {"index": 2, "name": "USB Mic", "hostapi": "WASAPI", "channels": 1},
+        {"index": 0, "name": "Built-in Mic", "hostapi": "MME", "channels": 2},
+    ]
+    monkeypatch.setattr("mydive.desktop.settings_dialog.list_input_devices", lambda: devices)
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.system_default_input_key",
+        lambda: (0, "Built-in Mic", "MME"),
+    )
+    from mydive.desktop.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog(Config.load(config_path), config_path)
+    combo = dialog._input_device
+    assert combo.itemData(0) == "" and "Системный по умолчанию" in combo.itemText(0)
+    assert combo.findData("USB Mic") >= 0
+    builtin_index = combo.findData("Built-in Mic")
+    assert builtin_index >= 0 and "системный по умолчанию" in combo.itemText(builtin_index).lower()
+    combo.setCurrentIndex(combo.findData("USB Mic"))
+    updates, _env = dialog._collect()
+    assert dialog._validate(updates) is None
+    assert updates["audio"]["input_device"] == "USB Mic"
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.start_whisper_download",
+        lambda root, model: {"state": "downloading"},
+    )
+    dialog.accept()
+    assert Config.load(config_path).get("audio.input_device") == "USB Mic"
+    dialog._whisper_timer.stop()
+    app.processEvents()

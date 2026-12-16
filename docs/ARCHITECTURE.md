@@ -90,7 +90,7 @@ See `docs/MODULES.md` for the exact config keys and a how-to for adding a module
 
 ## Audio
 
-- Capture format is 16 kHz mono int16 (`sounddevice.RawInputStream`).
+- Capture format is 16 kHz mono int16 (`sounddevice.RawInputStream`). `audio.input_device` empty selects the system default microphone and follows Windows default-device changes: `Microphone.default_input_changed()` compares `system_default_input_key()` (index/name/hostapi) every ~0.7 s; `VoiceAssistant._read_chunk()` reopens the stream and resets the wake recognizer when it changes. Settings lists input devices (`list_input_devices()`) with a refresh button; missing explicitly selected devices fall back to system default with a log warning.
 - `AudioClip` stores mono float32 PCM in `[-1, 1]` plus a sample rate; WAV encoding/decoding uses the standard library (`wave`, `numpy`).
 - `AudioPlayer` decodes 16-bit PCM WAV bytes and plays them with `sounddevice`; the microphone stream is not open during playback.
 - `Endpointer` is an energy-based VAD/end-of-speech detector with configurable RMS threshold, pre-roll, minimum speech duration, trailing silence and maximum duration. It is unit-tested without audio hardware.

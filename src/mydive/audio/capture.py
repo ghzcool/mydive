@@ -36,6 +36,65 @@ def resolve_device(value: Any, kind: str) -> int | None:
     raise ValueError(f"No {kind} device matches '{text}'")
 
 
+def list_input_devices() -> list[dict[str, Any]]:
+    """Return available audio input devices with index, name, host API and channels."""
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        try:
+            hostapis = sd.query_hostapis()
+        except Exception:  # noqa: BLE001
+            hostapis = []
+    except Exception:  # noqa: BLE001 - PortAudio unavailable / no devices
+        return []
+    result: list[dict[str, Any]] = []
+    for idx, dev in enumerate(devices):
+        try:
+            channels = int(dev.get("max_input_channels", 0) or 0)
+        except Exception:  # noqa: BLE001
+            channels = 0
+        if channels <= 0:
+            continue
+        host = ""
+        try:
+            hidx = int(dev.get("hostapi", 0) or 0)
+            if hostapis and 0 <= hidx < len(hostapis):
+                host = str(hostapis[hidx].get("name", "") or "")
+        except Exception:  # noqa: BLE001
+            host = ""
+        name = str(dev.get("name", "") or f"Input device {idx}")
+        result.append({"index": idx, "name": name, "hostapi": host, "channels": channels})
+    return result
+
+
+def system_default_input_key() -> tuple[int, str, str] | None:
+    """Return a key (index, name, hostapi) for the current system default input device."""
+    try:
+        import sounddevice as sd
+
+        info = sd.query_devices(kind="input")
+        if not isinstance(info, dict):
+            return None
+        try:
+            idx = int(info.get("index", -1))
+        except Exception:  # noqa: BLE001
+            idx = -1
+        name = str(info.get("name", "") or "")
+        host = ""
+        try:
+            hidx = int(info.get("hostapi", -1))
+            if hidx >= 0:
+                hostapis = sd.query_hostapis()
+                if 0 <= hidx < len(hostapis):
+                    host = str(hostapis[hidx].get("name", "") or "")
+        except Exception:  # noqa: BLE001
+            host = ""
+        return (idx, name, host)
+    except Exception:  # noqa: BLE001 - no input device / PortAudio unavailable
+        return None
+
+
 class Microphone:
     """Thin wrapper around sounddevice.RawInputStream for testable capture."""
 
@@ -46,13 +105,28 @@ class Microphone:
         self.block_frames = max(1, self.sample_rate * block_ms // 1000)
         self.device_option = options.get("input_device", "")
         self._stream = None
+        self._using_default = False
+        self._opened_default_key: tuple[int, str, str] | None = None
+        self._last_default_check = 0.0
 
     def start(self) -> None:
         if self._stream is not None:
             return
         import sounddevice as sd
 
-        device = resolve_device(self.device_option, "input")
+        device = None
+        if self.device_option not in (None, ""):
+            try:
+                device = resolve_device(self.device_option, "input")
+            except ValueError as exc:
+                print(
+                    f"[audio] selected microphone {self.device_option!r} not available ({exc}); "
+                    "using system default microphone",
+                    flush=True,
+                )
+                device = None
+        using_default = device is None
+        default_key = system_default_input_key() if using_default else None
         last_error: Exception | None = None
         for attempt in range(3):
             stream = None
@@ -66,6 +140,9 @@ class Microphone:
                 )
                 stream.start()
                 self._stream = stream
+                self._using_default = using_default
+                self._opened_default_key = default_key
+                self._last_default_check = time.monotonic()
                 return
             except Exception as exc:  # noqa: BLE001 - device may be busy right after a previous stream
                 last_error = exc
@@ -78,6 +155,22 @@ class Microphone:
                     time.sleep(0.12)
         if last_error is not None:
             raise last_error
+
+    def default_input_changed(self, min_interval_s: float = 0.7) -> bool:
+        """Return True when the system default input device changed while using the default microphone."""
+        if not self._using_default:
+            return False
+        now = time.monotonic()
+        if min_interval_s > 0 and (now - self._last_default_check) < min_interval_s:
+            return False
+        self._last_default_check = now
+        current = system_default_input_key()
+        if current is None:
+            return False
+        if self._opened_default_key is None:
+            self._opened_default_key = current
+            return False
+        return current != self._opened_default_key
 
     def read_chunk(self) -> bytes:
         if self._stream is None:
@@ -100,6 +193,8 @@ class Microphone:
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None
+        self._using_default = False
+        self._opened_default_key = None
         if stream is None:
             return
         try:

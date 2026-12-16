@@ -122,7 +122,7 @@ sample_rate = 16000
 
 [audio]
 sample_rate = 16000
-input_device = ""
+input_device = ""          # "" = system default microphone (auto-follows changes); or a device name/index
 output_device = ""
 silence_ms = 1200
 min_command_ms = 300

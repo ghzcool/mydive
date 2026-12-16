@@ -151,6 +151,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "voice.progress_delay_s": _float_range(0.0, 60.0),
     "voice.progress_interval_s": _float_range(0.0, 120.0),
     # Audio / pauses
+    "audio.input_device": _string,
     "audio.silence_ms": _int_range(300, 10000),
     "audio.start_timeout_s": _float_range(1.0, 30.0),
     "audio.clarify_timeout_s": _float_range(1.0, 60.0),
@@ -204,6 +205,7 @@ class SettingsTool(Tool):
         "Useful paths: tts.active (macvox|voxcpm2|openai|sapi|piper); tts.voice (friendly alias for the "
         "active provider's voice, e.g. tts.macvox.voice='bob', tts.sapi.voice='Irina', tts.piper.voice); "
         "tts.macvox.voice; tts.macvox.base_url; tts.voxcpm2.description; tts.piper.voice; "
+        "audio.input_device (microphone name; empty = system default microphone that automatically follows Windows default changes); "
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
         "voice.speak_replies (bool); voice.language; voice.speak_progress (bool); "
@@ -296,6 +298,7 @@ class SettingsTool(Tool):
                 "progress_interval_s": cfg.get("voice.progress_interval_s", 8.0),
             },
             "audio": {
+                "input_device": cfg.get("audio.input_device", ""),
                 "silence_ms": cfg.get("audio.silence_ms", 1200),
                 "start_timeout_s": cfg.get("audio.start_timeout_s", 3),
                 "clarify_timeout_s": cfg.get("audio.clarify_timeout_s", 10.0),

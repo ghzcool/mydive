@@ -46,6 +46,7 @@ from ..automation import (
     describe_next,
     describe_schedule,
 )
+from ..audio.capture import list_input_devices, system_default_input_key
 from ..config import Config
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
@@ -772,6 +773,54 @@ class SettingsDialog(QDialog):
         self._tts_stack = self._tts_pages["__stack__"]
         self.tabs.addTab(tab, "Синтез речи")
 
+    def _input_device_choices(self, current: str) -> list[tuple[str, str]]:
+        choices: list[tuple[str, str]] = [("", "Системный по умолчанию (следовать за системой)")]
+        default_name = ""
+        try:
+            key = system_default_input_key()
+            if key is not None:
+                default_name = str(key[1] or "")
+        except Exception:  # noqa: BLE001 - PortAudio may be unavailable
+            default_name = ""
+        try:
+            devices = list_input_devices()
+        except Exception:  # noqa: BLE001
+            devices = []
+        seen: set[str] = set()
+        for dev in devices:
+            name = str(dev.get("name", "") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            label = name
+            host = str(dev.get("hostapi", "") or "").strip()
+            if host:
+                label += f" — {host}"
+            if default_name and name == default_name:
+                label += " (системный по умолчанию)"
+            choices.append((name, label))
+        if current and current not in {value for value, _label in choices}:
+            choices.append((current, f"{current} (текущее)"))
+        return choices
+
+    def _populate_input_devices(self, current: str | None = None) -> None:
+        if current is None:
+            if hasattr(self, "_input_device"):
+                current = str(self._input_device.currentData() or "")
+            else:
+                current = str(self.cfg.get("audio.input_device", "") or "")
+        choices = self._input_device_choices(current)
+        combo = self._input_device
+        combo.blockSignals(True)
+        combo.clear()
+        for value, label in choices:
+            combo.addItem(label, value)
+        index = combo.findData(current)
+        if index < 0:
+            index = 0
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
     def _build_voice_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -779,6 +828,19 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        mic_row = QWidget(tab)
+        mic_layout = QHBoxLayout(mic_row)
+        mic_layout.setContentsMargins(0, 0, 0, 0)
+        self._input_device = QComboBox(mic_row)
+        self._input_device.setToolTip(
+            "Системный по умолчанию автоматически подхватывает смену микрофона в Windows и подключение нового микрофона."
+        )
+        self._input_device_refresh = QPushButton("Обновить список", mic_row)
+        self._input_device_refresh.clicked.connect(lambda: self._populate_input_devices())
+        mic_layout.addWidget(self._input_device, 1)
+        mic_layout.addWidget(self._input_device_refresh)
+        self._populate_input_devices(str(self.cfg.get("audio.input_device", "") or ""))
+        form.addRow("Микрофон:", mic_row)
         self._wake_phrase = self._line(self._val("wake", "vosk", "phrase"))
         self._wake_phrase.setPlaceholderText("например: алиса")
         aliases = self._val("wake", "vosk", "aliases")
@@ -850,7 +912,11 @@ class SettingsDialog(QDialog):
         self._rms_threshold.setValue(float(self.cfg.get("audio.rms_threshold", 0.02)))
         form.addRow("Порог громкости микрофона:", self._rms_threshold)
         layout.addLayout(form)
-        hint = QLabel("Ассистент постоянно слушает микрофон и ждёт кодовое слово; после него записывает команду до паузы.", tab)
+        hint = QLabel(
+            "Ассистент постоянно слушает микрофон и ждёт кодовое слово; после него записывает команду до паузы. "
+            "При выборе «Системный по умолчанию» смена микрофона в Windows и подключение нового микрофона подхватываются автоматически.",
+            tab,
+        )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
@@ -1173,6 +1239,7 @@ class SettingsDialog(QDialog):
             "speak_progress": bool(self._speak_progress.isChecked()),
         }
         updates["audio"] = {
+            "input_device": str(self._input_device.currentData() or ""),
             "start_timeout_s": float(self._start_timeout_s.value()),
             "clarify_timeout_s": float(self._clarify_timeout_s.value()),
             "silence_ms": int(self._silence_ms.value()),
