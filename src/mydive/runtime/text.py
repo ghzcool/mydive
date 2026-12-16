@@ -42,11 +42,24 @@ def console_notify(text: str) -> None:
     print(f"\n[notification] {text}", flush=True)
 
 
+def console_ask(question: str) -> str:
+    try:
+        return input(f"\n[вопрос] {question} ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
+def console_announce(text: str) -> None:
+    print(f"\n[say] {text}", flush=True)
+
+
 def run_ask(cfg: Config, text: str) -> str:
     on_call, on_result = console_events()
     agent = build_agent(
         cfg,
         confirm=console_confirm,
+        ask_user=console_ask,
+        announce=console_announce,
         on_tool_call=on_call,
         on_tool_result=on_result,
         notify=console_notify,
@@ -59,6 +72,8 @@ def run_chat(cfg: Config) -> int:
     agent = build_agent(
         cfg,
         confirm=console_confirm,
+        ask_user=console_ask,
+        announce=console_announce,
         on_tool_call=on_call,
         on_tool_result=on_result,
         notify=console_notify,
