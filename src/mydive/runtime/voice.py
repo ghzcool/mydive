@@ -427,9 +427,9 @@ class VoiceAssistant:
                 print(f"[ask] recognition error: {type(exc).__name__}: {exc}", flush=True)
                 return ""
             print(f"[ask] answer: {answer!r}", flush=True)
-            cleaned = self._strip_wake_prefix(answer)
-            if self._is_stop_command(cleaned):
-                print("[ask] stop command received; cancelling current task.", flush=True)
+            stripped = self._strip_wake_prefix(answer)
+            if stripped != answer and self._is_stop_command(stripped):
+                print("[ask] wake word + stop command received; cancelling current task.", flush=True)
                 self.request_cancel()
                 return ""
             return answer
@@ -634,7 +634,6 @@ class VoiceAssistant:
             "suspend": threading.Event(),
             "thread": None,
         }
-        has_control = callable(getattr(self.wake, "feed_control", None))
 
         def log_monitor_error(label: str, exc: BaseException) -> None:
             if stop_event.is_set():
@@ -676,21 +675,6 @@ class VoiceAssistant:
                     continue
                 if stop_event.is_set() or monitor_state["suspend"].is_set():
                     continue
-                try:
-                    if has_control:
-                        control = self.wake.feed_control(chunk)
-                        if control and self._is_stop_command(control):
-                            print("[voice] interrupt monitor: direct stop word detected", flush=True)
-                            self._stop_playback()
-                            self._submit_agent_interrupt(agent, control)
-                            self.wake.reset()
-                            continue
-                except Exception as exc:  # noqa: BLE001
-                    log_monitor_error("control error", exc)
-                    try:
-                        self.wake.reset()
-                    except Exception:
-                        pass
                 try:
                     hit = self.wake.feed(chunk)
                 except Exception as exc:  # noqa: BLE001
@@ -800,16 +784,6 @@ class VoiceAssistant:
                     self._stop_playback()
                     done.wait(0.5)
                     return ("stopped", None)
-                if callable(getattr(self.wake, "feed_control", None)):
-                    try:
-                        control = self.wake.feed_control(chunk)
-                    except Exception:  # noqa: BLE001
-                        control = ""
-                    if control and self._is_stop_command(control):
-                        self._stop_playback()
-                        done.wait(0.5)
-                        print("[voice] playback stopped by direct stop word.", flush=True)
-                        return ("stopped", None)
                 if self.wake.feed(chunk):
                     # The wake word interrupts speech immediately; then record the new command.
                     self._stop_playback()

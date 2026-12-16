@@ -73,6 +73,14 @@ def test_default_config_values():
     assert cfg.get("skills.auto_learn") is True
     assert cfg.get("tools.screenshot.max_width") == 1600
     assert cfg.get("tools.screenshot.grid_step") == 100
+    assert cfg.get("tools.browser.headless") is True
+    assert cfg.get("tools.browser.bridge_port") == 39217
+    assert cfg.get("wake.vosk.control_words") is None
+    manifest = root / "chrome-extension" / "manifest.json"
+    assert manifest.is_file()
+    manifest_data = __import__("json").loads(manifest.read_text(encoding="utf-8"))
+    assert manifest_data["name"] == "MyDive Browser Bridge"
+    assert "debugger" in manifest_data["permissions"] and "tabs" in manifest_data["permissions"]
 
 
 def test_settings_tool_new_ranges_and_reasoning(tmp_path: Path):
@@ -678,7 +686,7 @@ def test_settings_dialog_new_controls_and_whisper_progress(tmp_path: Path, monke
 # --- v0.1.10 fixes: voice reliability, stop button, context actions, browser modes ---
 
 
-def test_voice_direct_stop_word_without_wake_phrase_cancels_running_tool():
+def test_voice_monitor_requires_wake_phrase_before_stop():
     from mydive.tools.base import Tool
 
     class SlowTool(Tool):
@@ -709,12 +717,11 @@ def test_voice_direct_stop_word_without_wake_phrase_cancels_running_tool():
             self.calls += 1
             if self.calls == 1:
                 return LLMResponse(tool_calls=[ToolCall(id="c1", name="slow", arguments={})])
-            return LLMResponse(content="should not happen")
+            return LLMResponse(content="Готово.")
 
-    class WakeWithControl(FakeWake):
+    class WakeOnly(FakeWake):
         def __init__(self):
             self.triggers = 1
-            self.control_calls = 0
 
         def reset(self):
             pass
@@ -726,14 +733,11 @@ def test_voice_direct_stop_word_without_wake_phrase_cancels_running_tool():
             return False
 
         def feed_control(self, pcm16):
-            self.control_calls += 1
-            if self.triggers == 0:
-                return "стоп"
-            return ""
+            raise AssertionError("standalone control words must not be used without the wake phrase")
 
     class TimedMic(FakeMic):
         def read_chunk(self):
-            time.sleep(0.015)
+            time.sleep(0.01)
             return super().read_chunk()
 
     slow = SlowTool()
@@ -742,25 +746,32 @@ def test_voice_direct_stop_word_without_wake_phrase_cancels_running_tool():
     llm = TwoLLM()
     speech = _chunk_bytes(0.3)
     zero = _chunk_bytes(0.0)
-    chunks = [zero] + [speech] * 4 + [zero] * 4 + [zero] * 40
-    tts = FakeTTS()
-    stt = FakeSTT("запусти долгую задачу")
-    wake = WakeWithControl()
+    chunks = [zero] + [speech] * 4 + [zero] * 4 + [zero] * 100
     assistant = VoiceAssistant(
         mic=TimedMic(chunks),
-        wake=wake,
-        stt=stt,
-        tts=tts,
+        wake=WakeOnly(),
+        stt=FakeSTT("запусти задачу"),
+        tts=FakeTTS(),
         player=FakePlayer(),
         agent=Agent(llm, registry),
         audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
         agent_interrupt_monitor=True,
     )
-    assert assistant.run_once() is True
-    assert slow.cancelled is True
-    assert llm.calls == 1
-    assert stt.calls == 1  # direct stop word was recognised without STT capture
-    assert tts.texts == []
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        outcome["result"] = assistant.run_once()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert slow.started.wait(1.5)
+    time.sleep(0.15)
+    assert slow.cancelled is False  # a lone "стоп" without wake phrase must not cancel
+    slow.release.set()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
+    assert outcome.get("result") is True
+    assert llm.calls == 2
     assistant.close()
 
 

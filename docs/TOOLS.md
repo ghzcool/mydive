@@ -54,28 +54,30 @@ Delegate coding work to OpenCode CLI (`opencode run --format json`).
 - Missing project directories are created under `tools.opencode.projects_root`; sessions are stored per project in `.mydive/opencode_sessions.json` and reused automatically; background jobs notify via runtime callback (printed and spoken in voice mode).
 
 ### `browser`
-Playwright automation with MyDive's own browser/profile (`.mydive/browser-profile`, survives restarts and keeps logins). It is hidden by default (`headless = true`, with `--mute-audio`); the tray/indicator menu option «Скрытый браузер» toggles `tools.browser.headless` and saves it to `config.toml`. The hidden browser is for background web tasks (search, weather/news lookup, reading page text, forms, screenshots) so the user does not see it. When the user asks to show/open/play something for them, use `open_visible` (which launches the user's own visible default browser) or `youtube_play`/`youtube_latest` (which find the video in MyDive's browser and then open the video URL in the user's visible browser).
+Two-target browser tool. `target="own"` (default) uses MyDive's own Playwright browser/profile (`.mydive/browser-profile`, hidden headless with `--mute-audio` by default; menu option «Скрытый браузер» toggles `tools.browser.headless`) for background tasks/information (weather/news lookup, search, reading page text, forms, screenshots) where the user does not need to see the browser. `target="user"` operates the user's real open Chrome browser with their profile and logins through the **MyDive Browser Bridge** extension (DOM/CDP automation via `chrome.debugger`, no mouse simulation) for visible user tasks (turn on YouTube, add product to cart, logged-in sites). If the extension is not installed/connected, the tool returns Russian setup instructions and opens the extension folder + `chrome://extensions` once so the assistant can offer to install/link it; `action="install_extension"` opens that helper explicitly.
 
-- Config `[tools.browser]`: `headless` (default true), `channel` (`""` auto: Chrome then Edge), `profile_dir`, `timeout_ms`, `slow_mo_ms`.
-- Actions:
-  - `open` (`url`) — navigate MyDive's browser current page; returns title/URL.
-  - `open_visible` (`url`) — open the URL in the user's own visible default browser (no Playwright navigation); returns success/error.
-  - `youtube_search` (`query`) — searches YouTube in MyDive's browser, returns numbered titles + URLs (stored for `youtube_play`).
-  - `youtube_play` (`index`, default 1) — opens one of the stored search results and opens that video URL in the user's visible browser.
-  - `youtube_latest` (`query`) — finds the matching channel, opens its `/videos` page (newest first), opens the first video and opens that video URL in the user's visible browser; falls back to top search results if no channel is found.
-  - `like` — clicks the YouTube like button only if `aria-pressed` is not already true (never unlikes); confirms `aria-pressed=true` afterwards or reports that sign-in may be required.
+- Config `[tools.browser]`: `headless` (default true), `channel` (`""` auto: Chrome then Edge), `profile_dir`, `timeout_ms`, `slow_mo_ms`, `bridge_port` (default 39217; extension polls 39217–39220).
+- Args include `target` (`own` default / `user`), `new_tab` for user opens, and action arguments below.
+- Actions (same shape for both targets where applicable):
+  - `open` (`url`) — own: navigate MyDive's hidden browser page; user: open a new tab by default (`new_tab=false` navigates the active http(s) tab); returns title/URL.
+  - `open_visible` (`url`) — always user target: open a new visible tab in the user's Chrome/profile (requires the extension).
+  - `youtube_search` (`query`) — search YouTube and return numbered titles + URLs (stored per target for `youtube_play`).
+  - `youtube_play` (`index`, default 1) — open one of the stored results in that target's browser (user target navigates the search tab to the video).
+  - `youtube_latest` (`query`) — find the matching channel, open `/videos` (newest first) and the first video; fallback to top search results.
+  - `like` — click the YouTube like button only if `aria-pressed` is not already true (never unlikes); confirm `aria-pressed=true` or report that sign-in may be required.
   - `text`, `click` (`selector` or `text`), `fill` (`selector`, `value`, `press_enter`), `press` (`key`), `page_screenshot` (returns JPEG attachment).
-  - `close` closes the current tab; `close_browser` shuts the browser down. `Tool.close()` also closes it on reload/exit.
+  - `close` closes the current tab; `close_browser` closes MyDive's own browser or detaches the debugger from the user's browser (leaving user tabs open). `Tool.close()` cleans up on reload/exit.
+  - `install_extension` — copy/bundle the extension into `<data_dir>/chrome-extension`, open that folder and `chrome://extensions`, return installation instructions.
+- Extension installation: in Chrome open `chrome://extensions`, enable Developer mode, click «Загрузить распакованное» and select `<data_dir>/chrome-extension` (for example `%LOCALAPPDATA%\MyDive\chrome-extension` or the repo `chrome-extension/` folder). The extension (`manifest.json`, `background.js`) polls `http://127.0.0.1:39217..39220/poll` and uses `tabs` + `debugger` + `alarms` permissions; CDP commands are bridged to the active user tab. Close Chrome DevTools on a tab before attaching if Chrome reports an existing debugger.
 
 ### Task control while the agent is working
 
-While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase and standalone control words (parallel to LLM/tool work). All mic reads share a reentrant lock, mic read errors reopen the stream, and monitor errors are logged per-iteration without killing the monitor:
+While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase (parallel to LLM/tool work). All mic reads share a reentrant lock, mic read errors reopen the stream, and monitor errors are logged per-iteration without killing the monitor:
 
-- «стоп», «остановись», «отмена», «хватит», «прекрати», «замолчи» (config `[wake.vosk] control_words`) → recognized directly without the wake phrase by the Vosk grammar control recognizer (`feed_control`) and immediately cancel (`Agent.request_cancel()`), no STT capture needed. The indicator red Stop button calls the same cancel path.
-- «<wake>, стоп» → also cancels: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting.
+- «<wake>, стоп» (e.g. «компьютер, стоп») → `Agent.request_cancel()`: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting. **The wake phrase is required**: a bare «стоп» without the wake phrase is ignored (in the agent monitor, playback, and ask_user answers). The indicator red Stop button calls the same cancel path without voice.
 - «<wake>, ещё нужно …» → `Agent.inject_user_message(text, interrupt=False)`: queued as a supplement and drained before the next LLM step (or before a final answer is accepted); the current tool keeps running.
 - «<wake>, не надо … вместо этого сделай …» / «<wake>, переделай …» / «<wake>, нет …» → `Agent.inject_user_message(text, interrupt=True)`: current step/tool is interrupted/cancelled and the model continues with the correction.
-- `ask_user` and voice confirmation wait loops are aborted by the Stop button or a stop word; direct stop words also stop answer playback.
+- `ask_user` and voice confirmation wait loops are aborted by the Stop button or a wake-word stop command.
 
 ### `memory`
 Persistent memory that survives new sessions and context compaction.

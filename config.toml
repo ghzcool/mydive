@@ -119,8 +119,6 @@ model_path = "models/vosk-model-small-ru-0.22"
 phrase = "компьютер"
 aliases = ["компьютер"]
 sample_rate = 16000
-# Standalone control words recognized without the wake phrase while a task is running.
-control_words = ["стоп", "отмена", "отмени", "остановись", "останови", "хватит", "прекрати", "замолчи", "замолкни"]
 
 [audio]
 sample_rate = 16000
@@ -175,6 +173,7 @@ channel = ""               # "" = auto (Chrome, then Edge); or "chrome"/"msedge"
 profile_dir = ".mydive/browser-profile"
 timeout_ms = 30000
 slow_mo_ms = 0
+bridge_port = 39217        # localhost bridge for the user's Chrome extension (MyDive Browser Bridge)
 
 [tools.opencode]
 opencode_bin = "opencode"

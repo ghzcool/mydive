@@ -45,6 +45,7 @@ def run_selfcheck() -> int:
         "mydive.desktop.hotkey",
         "mydive.desktop.autostart",
         "mydive.tools.browser",
+        "mydive.tools.browser_bridge",
         "mydive.tools.opencode",
         "mydive.tools.screenshot",
         "mydive.wake.vosk_wake",
@@ -88,6 +89,12 @@ def run_selfcheck() -> int:
         cfg_path = data_dir / "config.toml"
         checks["config_toml"] = "ok" if cfg_path.is_file() else f"MISSING: {cfg_path}"
         if not cfg_path.is_file():
+            ok = False
+        from .tools.browser_bridge import extension_source_dir
+
+        ext_manifest = extension_source_dir() / "manifest.json"
+        checks["browser_extension"] = "ok" if ext_manifest.is_file() else f"MISSING: {ext_manifest}"
+        if not ext_manifest.is_file():
             ok = False
     except Exception:  # noqa: BLE001
         checks["setup"] = traceback.format_exc()[-1000:]

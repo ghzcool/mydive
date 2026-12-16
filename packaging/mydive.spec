@@ -7,7 +7,10 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).parent
 
-datas = [(str(ROOT / "config.example.toml"), ".")]
+datas = [
+    (str(ROOT / "config.example.toml"), "."),
+    (str(ROOT / "chrome-extension"), "chrome-extension"),
+]
 binaries = []
 hiddenimports = collect_submodules("mydive")
 

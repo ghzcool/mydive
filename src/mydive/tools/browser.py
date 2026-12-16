@@ -1,14 +1,23 @@
-"""Browser automation tool backed by Playwright and an installed Chrome/Edge browser."""
+"""Browser automation: MyDive's own Playwright browser and the user's Chrome via a bridge extension."""
 
 from __future__ import annotations
 
+import base64
+import json
 import os
-import webbrowser
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
 from .base import ImageAttachment, Tool, ToolResult
+from .browser_bridge import (
+    DEFAULT_BRIDGE_PORT,
+    extension_missing_message,
+    ensure_extension_dir,
+    get_bridge_server,
+    open_extension_install_helper,
+)
 
 YOUTUBE_LIKE_SELECTORS = [
     "like-button-view-model button",
@@ -64,23 +73,42 @@ YOUTUBE_CHANNEL_JS = """() => {
   return null;
 }"""
 
+_KEY_DEFS: dict[str, tuple[str, str, int, str]] = {
+    "Enter": ("Enter", "Enter", 13, "\r"),
+    "Tab": ("Tab", "Tab", 9, ""),
+    "Escape": ("Escape", "Escape", 27, ""),
+    "Backspace": ("Backspace", "Backspace", 8, ""),
+    "Delete": ("Delete", "Delete", 46, ""),
+    "ArrowDown": ("ArrowDown", "ArrowDown", 40, ""),
+    "ArrowUp": ("ArrowUp", "ArrowUp", 38, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
+    "PageDown": ("PageDown", "PageDown", 34, ""),
+    "PageUp": ("PageUp", "PageUp", 33, ""),
+    "Home": ("Home", "Home", 36, ""),
+    "End": ("End", "End", 35, ""),
+    "Space": (" ", "Space", 32, " "),
+}
+
 
 class BrowserTool(Tool):
     name = "browser"
     description = (
-        "Web automation with MyDive's OWN browser (Playwright, persistent profile, hidden by default via "
-        "the «Скрытый браузер» menu option). Use this hidden browser for background web tasks where you "
-        "just need information or automation (search, look up weather/news, read page text, fill forms, "
-        "page screenshots). When the user asks to OPEN/SHOW/PLAY something for them (e.g. 'открой ютуб', "
-        "'включи сайт/видео/музыку'), use action='open_visible'(url) to open it in the user's own visible "
-        "default browser, or use youtube_play/youtube_latest which open the resulting video in the user's "
-        "visible browser automatically. "
-        "Actions: open(url) navigates MyDive's browser, open_visible(url) opens the user's visible browser, "
-        "youtube_search(query) -> numbered results, youtube_play(index=1) opens the video in the user's "
-        "visible browser, youtube_latest(query) finds and opens the newest channel video visibly, "
-        "like() toggles the YouTube like on the current video (checks it is not already liked), "
-        "text(), click(selector or text), fill(selector, value, press_enter), press(key), "
-        "page_screenshot(), close() closes the current tab, close_browser() closes MyDive's browser."
+        "Browse the web. By default target='own' uses MyDive's OWN browser (Playwright, persistent profile, "
+        "hidden headless with muted audio by default via the «Скрытый браузер» menu option). Use target='own' "
+        "for background research/information tasks (weather, news, search, reading page text, screenshots) "
+        "where the user does not need to see the browser. Use target='user' to work in the USER'S real open "
+        "Chrome browser with the user's own profile and logins through the MyDive Browser Bridge extension "
+        "(DOM/CDP automation, no mouse simulation) whenever the user asks to see/do something in their browser "
+        "(e.g. turn on YouTube, add a product to cart, use logged-in sites). If the extension is not installed "
+        "or connected, the tool returns setup instructions; offer to install/link it and use "
+        "action='install_extension' to open the extension folder and chrome://extensions. "
+        "Actions: open(url) navigates/opens page, open_visible(url) opens a new tab in the user's browser, "
+        "youtube_search(query) -> numbered results, youtube_play(index=1), youtube_latest(query), "
+        "like() checks/toggles the YouTube like on the current page (never unlikes), text(), "
+        "click(selector or text), fill(selector, value, press_enter), press(key), page_screenshot(), "
+        "close() closes the current tab, close_browser() closes MyDive's browser or detaches from the user's, "
+        "install_extension() opens extension install helper."
     )
     parameters = {
         "type": "object",
@@ -101,10 +129,20 @@ class BrowserTool(Tool):
                     "page_screenshot",
                     "close",
                     "close_browser",
+                    "install_extension",
                 ],
                 "description": "Browser action to perform.",
             },
-            "url": {"type": "string", "description": "URL for action='open'."},
+            "target": {
+                "type": "string",
+                "enum": ["own", "user"],
+                "description": "'own' (default) = MyDive's hidden Playwright browser; 'user' = user's open Chrome with their profile via extension bridge.",
+            },
+            "url": {"type": "string", "description": "URL for action='open' / 'open_visible'."},
+            "new_tab": {
+                "type": "boolean",
+                "description": "For target='user' open: create a new tab (default true) or navigate the active tab (false).",
+            },
             "query": {"type": "string", "description": "Search query / channel name for youtube_search and youtube_latest."},
             "index": {"type": "integer", "description": "1-based result index for action='youtube_play' (default 1)."},
             "selector": {"type": "string", "description": "CSS selector for click/fill."},
@@ -119,22 +157,25 @@ class BrowserTool(Tool):
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
         self.options = dict(options or {})
-        root = Path(str(self.options.get("_root", "."))).expanduser()
+        self.root = Path(str(self.options.get("_root", "."))).expanduser()
         profile = Path(str(self.options.get("profile_dir", ".mydive/browser-profile"))).expanduser()
         if not profile.is_absolute():
-            profile = root / profile
+            profile = self.root / profile
         self.profile_dir = profile
         self.headless = bool(self.options.get("headless", True))
-        opener = self.options.get("_open_browser")
-        self._open_browser = opener if callable(opener) else None
         self.channel = str(self.options.get("channel", "") or "").strip()
         self.timeout_ms = int(self.options.get("timeout_ms", 30000))
         self.slow_mo_ms = int(self.options.get("slow_mo_ms", 0))
+        self.bridge_port = int(self.options.get("bridge_port", DEFAULT_BRIDGE_PORT))
+        self._bridge = self.options.get("_bridge")
+        self._install_offer_opened = False
+        self._user_used = False
         self._pw: Any = None
         self._context: Any = None
         self._last_results: list[dict[str, str]] = []
+        self._user_last_results: list[dict[str, str]] = []
 
-    # --- lifecycle ------------------------------------------------------
+    # --- own browser (Playwright, hidden by default) --------------------
     def _pick_channel(self) -> str:
         if self.channel:
             return self.channel
@@ -204,6 +245,14 @@ class BrowserTool(Tool):
 
     def close(self) -> None:
         self._reset()
+        if self._user_used:
+            bridge = self._bridge
+            try:
+                if bridge is not None and self._bridge_is_connected(bridge):
+                    bridge.run_command("detach_all", {}, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._user_used = False
 
     def cancel(self) -> None:
         try:
@@ -220,25 +269,7 @@ class BrowserTool(Tool):
             url = "https://" + url
         return url
 
-    def _open_user_browser(self, url: str) -> bool:
-        """Open a URL in the user's own default browser, visibly."""
-        target = self._norm_url(url)
-        try:
-            if self._open_browser is not None:
-                result = self._open_browser(target)
-                return result is not False
-            result = webbrowser.open(target, new=2)
-            if result is False:
-                try:
-                    os.startfile(target)  # type: ignore[attr-defined]
-                    return True
-                except Exception:  # noqa: BLE001
-                    return False
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-
-    # --- actions --------------------------------------------------------
+    # --- own browser actions -------------------------------------------
     def _dismiss_youtube_consent(self, page: Any) -> None:
         for text in ("Принять все", "Accept all", "Reject all", "Отклонить все"):
             try:
@@ -305,16 +336,9 @@ class BrowserTool(Tool):
             title = page.title()
         except Exception:  # noqa: BLE001
             pass
-        opened_visible = self._open_user_browser(chosen["href"])
-        visible_note = (
-            "Opened in the user's visible browser."
-            if opened_visible
-            else "Could not launch the user's visible browser; use open_visible with this URL."
-        )
         return ToolResult(
             text=(
-                f"Opened YouTube video: {chosen['title']}\nurl: {chosen['href']}\n"
-                f"page title: {title or '(unknown)'}\n{visible_note}"
+                f"Opened YouTube video: {chosen['title']}\nurl: {chosen['href']}\npage title: {title or '(unknown)'}"
             )
         )
 
@@ -381,18 +405,11 @@ class BrowserTool(Tool):
         channel_name = ""
         if isinstance(channel, dict):
             channel_name = str(channel.get("name") or "")
-        opened_visible = self._open_user_browser(chosen["href"])
-        visible_note = (
-            "Opened in the user's visible browser."
-            if opened_visible
-            else "Could not launch the user's visible browser; use open_visible with this URL."
-        )
         return ToolResult(
             text=(
                 f"Opened the newest video for '{query}' from {source}"
                 + (f" (channel: {channel_name})" if channel_name else "")
-                + f": {chosen['title']}\nurl: {chosen['href']}\n"
-                + f"page title: {title or '(unknown)'}\n{visible_note}"
+                + f": {chosen['title']}\nurl: {chosen['href']}\npage title: {title or '(unknown)'}"
             )
         )
 
@@ -457,8 +474,7 @@ class BrowserTool(Tool):
             page.wait_for_timeout(300)
         return ToolResult(text=f"Filled {selector}. Current page: {page.title()} ({page.url})")
 
-    def run(self, action: str, **kwargs: Any) -> ToolResult:
-        action = str(action).lower()
+    def _run_own(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
         if action == "open":
             url = self._norm_url(kwargs.get("url"))
             page = self._ensure_page()
@@ -468,14 +484,6 @@ class BrowserTool(Tool):
             except Exception:  # noqa: BLE001
                 pass
             return ToolResult(text=f"Opened {url}\npage title: {page.title()}\nurl: {page.url}")
-        if action == "open_visible":
-            url = self._norm_url(kwargs.get("url"))
-            if not self._open_user_browser(url):
-                return ToolResult(
-                    text=f"Could not open {url} in the user's visible browser.",
-                    is_error=True,
-                )
-            return ToolResult(text=f"Opened {url} in the user's visible browser.")
         if action == "youtube_search":
             return self._youtube_search(str(kwargs.get("query", "")))
         if action == "youtube_play":
@@ -524,3 +532,460 @@ class BrowserTool(Tool):
             self._reset()
             return ToolResult(text="Browser closed.")
         raise ValueError(f"Unsupported browser action: {action}")
+
+    # --- user's Chrome via extension bridge ----------------------------
+    @staticmethod
+    def _bridge_is_connected(bridge: Any) -> bool:
+        value = getattr(bridge, "is_connected", False)
+        try:
+            return bool(value() if callable(value) else value)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _get_bridge(self) -> Any:
+        if self._bridge is None:
+            self._bridge = get_bridge_server(self.bridge_port)
+        return self._bridge
+
+    def _extension_dir(self) -> Path:
+        return ensure_extension_dir(self.root)
+
+    def _open_install_helper(self) -> Path:
+        ext_dir = self._extension_dir()
+        opener = self.options.get("_open_extension_install")
+        try:
+            if callable(opener):
+                opener(ext_dir)
+            else:
+                open_extension_install_helper(ext_dir)
+        except Exception:  # noqa: BLE001
+            pass
+        return ext_dir
+
+    def _install_extension(self) -> ToolResult:
+        ext_dir = self._open_install_helper()
+        return ToolResult(text=extension_missing_message(ext_dir, opened=True))
+
+    def _missing_extension_result(self) -> ToolResult:
+        ext_dir = self._extension_dir()
+        opened = False
+        if not self._install_offer_opened:
+            self._install_offer_opened = True
+            self._open_install_helper()
+            opened = True
+        return ToolResult(text=extension_missing_message(ext_dir, opened=opened), is_error=True)
+
+    def _user_eval(self, bridge: Any, expression: str) -> Any:
+        result = bridge.run_command(
+            "cdp",
+            {
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": expression,
+                    "returnByValue": True,
+                    "awaitPromise": True,
+                    "userGesture": True,
+                },
+            },
+        )
+        if not isinstance(result, dict):
+            return result
+        if result.get("exceptionDetails"):
+            details = result["exceptionDetails"]
+            exc = details.get("exception") or {}
+            desc = exc.get("description") if isinstance(exc, dict) else ""
+            raise RuntimeError(str(details.get("text") or "JavaScript error") + (f": {desc}" if desc else ""))
+        remote = result.get("result") or {}
+        if isinstance(remote, dict) and remote.get("subtype") == "error":
+            raise RuntimeError(str(remote.get("description") or "JavaScript error"))
+        return remote.get("value") if isinstance(remote, dict) else None
+
+    def _user_page_info(self, bridge: Any) -> dict[str, str]:
+        value = self._user_eval(bridge, "({title: document.title || '', url: location.href || ''})")
+        if not isinstance(value, dict):
+            return {"title": "", "url": ""}
+        return {"title": str(value.get("title") or ""), "url": str(value.get("url") or "")}
+
+    def _user_open_page(self, bridge: Any, url: str, new_tab: bool = True) -> dict[str, Any]:
+        url = self._norm_url(url)
+        tab: dict[str, Any] | None = None
+        if not new_tab:
+            info = bridge.run_command("tabs_info", {})
+            current = info.get("tab") if isinstance(info, dict) else None
+            if isinstance(current, dict) and str(current.get("url") or "").startswith(("http://", "https://")):
+                tab = current
+        if tab is None:
+            res = bridge.run_command("tabs_create", {"url": url, "active": True})
+        else:
+            res = bridge.run_command("tabs_update", {"tab_id": tab["id"], "url": url, "active": True})
+        result_tab = res.get("tab") if isinstance(res, dict) else None
+        if not isinstance(result_tab, dict):
+            raise RuntimeError("browser extension did not return tab info")
+        return result_tab
+
+    def _user_dismiss_consent(self, bridge: Any) -> None:
+        script = (
+            "(() => { const texts = ['Принять все','Accept all','Reject all','Отклонить все']; "
+            "for (const b of document.querySelectorAll('button')) { "
+            "const t = String(b.innerText || b.getAttribute('aria-label') || '').trim(); "
+            "if (texts.includes(t)) { b.click(); return true; } } return false; })()"
+        )
+        try:
+            self._user_eval(bridge, script)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.3)
+
+    def _user_press_key(self, bridge: Any, key: str) -> None:
+        name = str(key or "")
+        if not name:
+            raise ValueError("key is required for action='press'")
+        if name in _KEY_DEFS:
+            key_name, code, vk, text = _KEY_DEFS[name]
+        elif len(name) == 1:
+            key_name = name
+            if name.isalpha():
+                code = "Key" + name.upper()
+                vk = ord(name.upper())
+            elif name.isdigit():
+                code = "Digit" + name
+                vk = ord(name)
+            else:
+                code = name
+                vk = ord(name)
+            text = name
+        else:
+            key_name, code, vk, text = name, name, 0, ""
+        down: dict[str, Any] = {
+            "type": "keyDown" if text else "rawKeyDown",
+            "key": key_name,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        if text:
+            down["text"] = text
+        up: dict[str, Any] = {
+            "type": "keyUp",
+            "key": key_name,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        bridge.run_command("cdp", {"method": "Input.dispatchKeyEvent", "params": down})
+        bridge.run_command("cdp", {"method": "Input.dispatchKeyEvent", "params": up})
+
+    def _user_open_action(self, bridge: Any, kwargs: dict[str, Any], *, visible: bool = False) -> ToolResult:
+        url = self._norm_url(kwargs.get("url"))
+        new_tab_raw = kwargs.get("new_tab")
+        new_tab = True if new_tab_raw is None else bool(new_tab_raw)
+        self._user_open_page(bridge, url, new_tab=new_tab)
+        info = self._user_page_info(bridge)
+        label = "the user's visible browser" if visible else "the user's browser"
+        return ToolResult(
+            text=(
+                f"Opened {url} in {label}.\npage title: {info.get('title') or '(unknown)'}\n"
+                f"url: {info.get('url') or url}"
+            )
+        )
+
+    def _user_youtube_search(self, bridge: Any, query: str) -> ToolResult:
+        query = str(query or "").strip()
+        if not query:
+            raise ValueError("query is required for action='youtube_search'")
+        url = "https://www.youtube.com/results?search_query=" + quote_plus(query)
+        self._user_open_page(bridge, url, new_tab=True)
+        self._user_dismiss_consent(bridge)
+        time.sleep(0.8)
+        raw = self._user_eval(bridge, f"({YOUTUBE_EXTRACT_JS})()") or []
+        results: list[dict[str, str]] = []
+        for item in raw if isinstance(raw, list) else []:
+            if isinstance(item, dict) and item.get("href") and item.get("title"):
+                results.append({"title": str(item["title"]), "href": str(item["href"])})
+        self._user_last_results = results
+        if not results:
+            info = self._user_page_info(bridge)
+            return ToolResult(
+                text=(
+                    "No YouTube results were found in the user's browser. The page may not have loaded, "
+                    f"a consent dialog may be blocking it, or the network is unavailable. Current page: "
+                    f"{info.get('title')} ({info.get('url')})"
+                )
+            )
+        lines = [f"YouTube results for '{query}' (in the user's browser):"]
+        for idx, item in enumerate(results, start=1):
+            lines.append(f"{idx}. {item['title']} — {item['href']}")
+        lines.append("Use youtube_play with index to play a result in the user's browser.")
+        return ToolResult(text="\n".join(lines))
+
+    def _user_youtube_play(self, bridge: Any, index: int) -> ToolResult:
+        if not self._user_last_results:
+            raise RuntimeError("No stored user-browser search results. Call browser action='youtube_search' with target='user' first.")
+        try:
+            idx = int(index or 1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("index must be an integer") from exc
+        if idx < 1 or idx > len(self._user_last_results):
+            raise ValueError(f"index {idx} is out of range (1..{len(self._user_last_results)})")
+        chosen = self._user_last_results[idx - 1]
+        self._user_open_page(bridge, chosen["href"], new_tab=False)
+        self._user_dismiss_consent(bridge)
+        time.sleep(0.6)
+        info = self._user_page_info(bridge)
+        return ToolResult(
+            text=(
+                f"Opened YouTube video in the user's browser: {chosen['title']}\nurl: {chosen['href']}\n"
+                f"page title: {info.get('title') or '(unknown)'}"
+            )
+        )
+
+    def _user_youtube_latest(self, bridge: Any, query: str) -> ToolResult:
+        query = str(query or "").strip()
+        if not query:
+            raise ValueError("query is required for action='youtube_latest'")
+        url = "https://www.youtube.com/results?search_query=" + quote_plus(query)
+        self._user_open_page(bridge, url, new_tab=True)
+        self._user_dismiss_consent(bridge)
+        time.sleep(0.8)
+        channel = None
+        try:
+            channel = self._user_eval(bridge, f"({YOUTUBE_CHANNEL_JS})()")
+        except Exception:  # noqa: BLE001
+            channel = None
+        source = "channel videos page"
+        if isinstance(channel, dict) and channel.get("href"):
+            channel_url = str(channel["href"]).split("?")[0].rstrip("/")
+            for suffix in ("/videos", "/shorts", "/live", "/playlists", "/podcasts", "/featured", "/about", "/community"):
+                if channel_url.endswith(suffix):
+                    channel_url = channel_url[: -len(suffix)]
+            channel_url += "/videos"
+            self._user_open_page(bridge, channel_url, new_tab=False)
+            self._user_dismiss_consent(bridge)
+            time.sleep(1.0)
+        else:
+            source = "top search results"
+        raw = self._user_eval(bridge, f"({YOUTUBE_EXTRACT_JS})()") or []
+        results: list[dict[str, str]] = []
+        for item in raw if isinstance(raw, list) else []:
+            if isinstance(item, dict) and item.get("href") and item.get("title"):
+                results.append({"title": str(item["title"]), "href": str(item["href"])})
+        if not results:
+            return ToolResult(
+                text=f"Could not find a video for '{query}' on YouTube in the user's browser.",
+                is_error=True,
+            )
+        self._user_last_results = results
+        chosen = results[0]
+        self._user_open_page(bridge, chosen["href"], new_tab=False)
+        self._user_dismiss_consent(bridge)
+        time.sleep(0.6)
+        info = self._user_page_info(bridge)
+        channel_name = str(channel.get("name") or "") if isinstance(channel, dict) else ""
+        return ToolResult(
+            text=(
+                f"Opened the newest video for '{query}' from {source}"
+                + (f" (channel: {channel_name})" if channel_name else "")
+                + f" in the user's browser: {chosen['title']}\nurl: {chosen['href']}\n"
+                + f"page title: {info.get('title') or '(unknown)'}"
+            )
+        )
+
+    def _user_like(self, bridge: Any) -> ToolResult:
+        find_js = (
+            "(() => { const sels = %s; for (const sel of sels) { const el = document.querySelector(sel); "
+            "if (!el) continue; return {found: true, selector: sel, pressed: el.getAttribute('aria-pressed'), "
+            "label: el.getAttribute('aria-label') || el.getAttribute('title') || ''}; } return {found: false}; })()"
+            % json.dumps(YOUTUBE_LIKE_SELECTORS, ensure_ascii=False)
+        )
+        before = self._user_eval(bridge, find_js) or {}
+        if not isinstance(before, dict) or not before.get("found"):
+            return ToolResult(
+                text=(
+                    "Could not find a YouTube like button on the current page in the user's browser. "
+                    "Make sure a video watch page is open (youtube_search + youtube_play)."
+                ),
+                is_error=True,
+            )
+        selector = str(before.get("selector") or "")
+        before_pressed = before.get("pressed")
+        before_label = str(before.get("label") or "")
+        if str(before_pressed).lower() == "true":
+            return ToolResult(text="The video is already liked (aria-pressed=true); no click performed.")
+        click_js = (
+            "(() => { const el = document.querySelector(%s); if (!el) return false; "
+            "el.scrollIntoView({block: 'center'}); el.click(); return true; })()" % json.dumps(selector)
+        )
+        if not self._user_eval(bridge, click_js):
+            return ToolResult(text="Could not click the like button in the user's browser.", is_error=True)
+        time.sleep(0.6)
+        attr_js = (
+            "(() => { const el = document.querySelector(%s); if (!el) return {found: false}; "
+            "return {found: true, pressed: el.getAttribute('aria-pressed'), "
+            "label: el.getAttribute('aria-label') || el.getAttribute('title') || ''}; })()"
+            % json.dumps(selector)
+        )
+        after = self._user_eval(bridge, attr_js) or {}
+        if not isinstance(after, dict):
+            after = {}
+        after_pressed = after.get("pressed")
+        after_label = str(after.get("label") or "")
+        if str(after_pressed).lower() == "true":
+            return ToolResult(text="Like clicked in the user's browser and confirmed (aria-pressed=true).")
+        return ToolResult(
+            text=(
+                "Clicked the like button in the user's browser, but the pressed state was not confirmed "
+                f"(before: aria-pressed={before_pressed}, label='{before_label}'; "
+                f"after: aria-pressed={after_pressed}, label='{after_label}'). "
+                "YouTube may require sign-in in the user's browser profile."
+            )
+        )
+
+    def _user_click(self, bridge: Any, selector: str | None, text: str | None) -> ToolResult:
+        if not selector and not text:
+            raise ValueError("selector or text is required for action='click'")
+        script = (
+            "(() => { const selector = %s; const text = %s; let el = null; "
+            "if (selector) { el = document.querySelector(selector); } "
+            "else if (text) { const needle = String(text).toLowerCase(); "
+            "const candidates = Array.from(document.querySelectorAll('button,a,[role=\"button\"],input[type=\"submit\"],input[type=\"button\"],label,span,div')); "
+            "el = candidates.find((e) => String(e.innerText || e.value || e.getAttribute('aria-label') || '').toLowerCase().includes(needle)) || null; } "
+            "if (!el) return {ok: false}; el.scrollIntoView({block: 'center'}); el.click(); return {ok: true}; })()"
+            % (json.dumps(selector), json.dumps(text))
+        )
+        result = self._user_eval(bridge, script) or {}
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError("Element not found in the user's browser")
+        time.sleep(0.3)
+        info = self._user_page_info(bridge)
+        return ToolResult(text=f"Clicked. Current page: {info.get('title')} ({info.get('url')})")
+
+    def _user_fill(self, bridge: Any, selector: str | None, value: Any, press_enter: bool) -> ToolResult:
+        if not selector:
+            raise ValueError("selector is required for action='fill'")
+        val = "" if value is None else str(value)
+        script = (
+            "(() => { const sel = %s; const value = %s; const el = document.querySelector(sel); "
+            "if (!el) return {ok: false}; el.focus(); "
+            "if (el.isContentEditable) { el.innerText = value; } "
+            "else { const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : "
+            "(el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype); "
+            "const desc = Object.getOwnPropertyDescriptor(proto, 'value'); "
+            "if (desc && desc.set) desc.set.call(el, value); else el.value = value; } "
+            "el.dispatchEvent(new Event('input', {bubbles: true})); "
+            "el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true}; })()"
+            % (json.dumps(selector), json.dumps(val))
+        )
+        result = self._user_eval(bridge, script) or {}
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError("Input element not found in the user's browser")
+        if press_enter:
+            self._user_press_key(bridge, "Enter")
+            time.sleep(0.3)
+        info = self._user_page_info(bridge)
+        return ToolResult(text=f"Filled {selector}. Current page: {info.get('title')} ({info.get('url')})")
+
+    def _user_text(self, bridge: Any) -> ToolResult:
+        value = self._user_eval(
+            bridge,
+            "(() => ({title: document.title || '', url: location.href || '', "
+            "text: document.body ? document.body.innerText : ''}))()",
+        )
+        if not isinstance(value, dict):
+            value = {}
+        body = " ".join(str(value.get("text") or "").split())
+        return ToolResult(
+            text=(
+                f"Title: {value.get('title') or ''}\nURL: {value.get('url') or ''}\n"
+                f"Text:\n{body[:4000]}"
+            )
+        )
+
+    def _user_page_screenshot(self, bridge: Any) -> ToolResult:
+        def capture() -> Any:
+            return bridge.run_command(
+                "cdp",
+                {"method": "Page.captureScreenshot", "params": {"format": "jpeg", "quality": 80, "fromSurface": True}},
+            )
+
+        try:
+            result = capture()
+        except Exception:
+            bridge.run_command("cdp", {"method": "Page.enable", "params": {}})
+            result = capture()
+        encoded = result.get("data") if isinstance(result, dict) else None
+        if not encoded:
+            raise RuntimeError("Chrome did not return a screenshot")
+        data = base64.b64decode(str(encoded))
+        info = self._user_page_info(bridge)
+        return ToolResult(
+            text=f"Page screenshot: {info.get('title')} ({info.get('url')})",
+            images=[ImageAttachment(data=data, mime="image/jpeg", label="page")],
+        )
+
+    def _user_close(self, bridge: Any) -> ToolResult:
+        info = bridge.run_command("tabs_info", {})
+        tab = info.get("tab") if isinstance(info, dict) else None
+        if not isinstance(tab, dict):
+            return ToolResult(text="No active tab in the user's browser.", is_error=True)
+        title = str(tab.get("title") or "")
+        bridge.run_command("tabs_close", {"tab_id": tab["id"]})
+        return ToolResult(text=f"Closed current tab in the user's browser ({title or 'page'}).")
+
+    def _run_user(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
+        bridge = self._get_bridge()
+        if not self._bridge_is_connected(bridge):
+            wait = getattr(bridge, "wait_connected", None)
+            if callable(wait):
+                try:
+                    wait(1.5)
+                except Exception:  # noqa: BLE001
+                    pass
+        if not self._bridge_is_connected(bridge):
+            return self._missing_extension_result()
+        self._user_used = True
+        try:
+            if action in {"open", "open_visible"}:
+                return self._user_open_action(bridge, kwargs, visible=(action == "open_visible"))
+            if action == "youtube_search":
+                return self._user_youtube_search(bridge, str(kwargs.get("query", "")))
+            if action == "youtube_play":
+                return self._user_youtube_play(bridge, kwargs.get("index", 1))
+            if action == "youtube_latest":
+                return self._user_youtube_latest(bridge, str(kwargs.get("query", "")))
+            if action == "like":
+                return self._user_like(bridge)
+            if action == "text":
+                return self._user_text(bridge)
+            if action == "click":
+                return self._user_click(bridge, kwargs.get("selector"), kwargs.get("text"))
+            if action == "fill":
+                return self._user_fill(
+                    bridge, kwargs.get("selector"), kwargs.get("value"), bool(kwargs.get("press_enter", False))
+                )
+            if action == "press":
+                key = kwargs.get("key")
+                if not key:
+                    raise ValueError("key is required for action='press'")
+                self._user_press_key(bridge, str(key))
+                return ToolResult(text=f"Pressed {key} in the user's browser.")
+            if action == "page_screenshot":
+                return self._user_page_screenshot(bridge)
+            if action == "close":
+                return self._user_close(bridge)
+            if action == "close_browser":
+                bridge.run_command("detach_all", {})
+                return ToolResult(text="Detached from the user's browser (tabs left open).")
+            raise ValueError(f"Unsupported browser action: {action}")
+        except Exception as exc:  # noqa: BLE001 - report bridge/page errors back to the model
+            return ToolResult(text=f"User browser error: {type(exc).__name__}: {exc}", is_error=True)
+
+    def run(self, action: str, **kwargs: Any) -> ToolResult:
+        action = str(action).lower()
+        if action == "install_extension":
+            return self._install_extension()
+        target = str(kwargs.get("target") or "").strip().lower()
+        if action == "open_visible" or target in {"user", "user_browser", "chrome", "user_chrome"}:
+            return self._run_user(action, kwargs)
+        if target in {"", "own", "hidden", "mydive", "self"}:
+            return self._run_own(action, kwargs)
+        raise ValueError("target must be 'own' or 'user'")

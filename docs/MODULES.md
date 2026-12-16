@@ -128,6 +128,7 @@ channel = ""                  # "" auto (Chrome then Edge); or "chrome"/"msedge"
 profile_dir = ".mydive/browser-profile"
 timeout_ms = 30000
 slow_mo_ms = 0
+bridge_port = 39217          # localhost bridge for the user's Chrome extension (ports 39217-39220 tried)
 
 [tts.piper]
 voice = "ru_RU-irina-medium"
@@ -138,7 +139,7 @@ noise_scale = 0.667
 noise_w_scale = 0.8
 ```
 
-Defaults (v0.1.10): wake phrase `компьютер` (aliases `["компьютер"]`; standalone `wake.vosk.control_words` for «стоп»/«отмена»/etc. recognized without wake phrase while a task runs), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»). `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
+Defaults (v0.1.11): wake phrase `компьютер` (aliases `["компьютер"]`; stop commands require the wake phrase + stop word, e.g. «компьютер, стоп»; a lone «стоп» is ignored), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»), `tools.browser.bridge_port = 39217` for the user's Chrome extension. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
 
 ## Extending with new modules
 

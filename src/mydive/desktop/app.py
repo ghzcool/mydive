@@ -156,6 +156,18 @@ class DesktopController(QObject):
         self.activity.add(
             f"[desktop] MyDive {__version__} started (pid={os.getpid()}, config={self.config_path})"
         )
+        self._browser_bridge = None
+        try:
+            from ..tools.browser_bridge import start_browser_bridge
+
+            self._browser_bridge = start_browser_bridge(
+                int(self.cfg.get("tools.browser.bridge_port", 39217))
+            )
+            self.activity.add(
+                f"[browser-bridge] listening on 127.0.0.1:{self._browser_bridge.port}"
+            )
+        except Exception as exc:  # noqa: BLE001 - bridge is optional; tool can report details
+            self.activity.add(f"[browser-bridge] not started: {exc}")
 
         self.indicator = IndicatorWindow()
         self.tray = QSystemTrayIcon(self)
