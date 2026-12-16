@@ -64,6 +64,7 @@ class VoiceAssistant:
         on_compaction: Callable[[str], None] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_wait_progress: Callable[[float | None], None] | None = None,
+        on_ready: Callable[[], None] | None = None,
         agent_interrupt_monitor: bool = False,
         speak_progress: bool = False,
         progress_delay_s: float = 5.0,
@@ -87,6 +88,8 @@ class VoiceAssistant:
         self.on_compaction = on_compaction
         self.on_progress = on_progress
         self.on_wait_progress = on_wait_progress
+        self.on_ready = on_ready
+        self._ready_emitted = False
         self.agent_interrupt_monitor = bool(agent_interrupt_monitor)
         self.speak_progress = bool(speak_progress)
         self.progress_delay_s = float(progress_delay_s)
@@ -298,6 +301,16 @@ class VoiceAssistant:
         except Exception:  # noqa: BLE001
             pass
         self._close_mic()
+
+    def _emit_ready_once(self) -> None:
+        if self._ready_emitted:
+            return
+        self._ready_emitted = True
+        if self.on_ready is not None:
+            try:
+                self.on_ready()
+            except Exception:  # noqa: BLE001 - UI callbacks must not break audio
+                pass
 
     def notify(self, text: str) -> None:
         """Speak/write an asynchronous notification (e.g. background OpenCode job finished)."""
@@ -826,6 +839,7 @@ class VoiceAssistant:
         self._open_mic()
         self._flush_mic()
         self.wake.reset()
+        self._emit_ready_once()
         while True:
             if not self._continue():
                 return ""
@@ -953,6 +967,7 @@ def build_voice_assistant(
     on_compaction: Callable[[str], None] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     on_wait_progress: Callable[[float | None], None] | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
 
@@ -1058,6 +1073,7 @@ def build_voice_assistant(
         on_compaction=on_compaction,
         on_progress=on_progress,
         on_wait_progress=on_wait_progress,
+        on_ready=on_ready,
         agent_interrupt_monitor=True,
         speak_progress=bool(cfg.get("voice.speak_progress", True)),
         progress_delay_s=float(cfg.get("voice.progress_delay_s", 5.0)),

@@ -49,6 +49,7 @@ class IndicatorWindow(QWidget):
         self._actions_used: int | None = None
         self._actions_total: int | None = None
         self._wait_progress: float | None = None
+        self._notice: str = ""
         self._phase = 0.0
         self._opacity_level = DEFAULT_INDICATOR_OPACITY
         self._drag_offset: QPoint | None = None
@@ -193,6 +194,24 @@ class IndicatorWindow(QWidget):
                 self._actions_total = None
         self.update()
 
+    def notice_text(self) -> str:
+        return self._notice
+
+    def set_notice(self, text: str) -> None:
+        """Show a temporary status notice (e.g. «Готов слушать»); empty clears it."""
+        value = " ".join(str(text or "").split())
+        if value == self._notice:
+            return
+        self._notice = value
+        if value:
+            self._phase = 0.0
+            if not self._timer.isActive():
+                self._timer.start()
+        elif not state_info(self._state).get("pulse"):
+            self._timer.stop()
+            self._phase = 0.5
+        self.update()
+
     def wait_progress(self) -> float | None:
         return self._wait_progress
 
@@ -230,8 +249,10 @@ class IndicatorWindow(QWidget):
         self._detail = detail or ""
         if state != "listening":
             self._wait_progress = None
+        if state != "waiting_wake":
+            self._notice = ""
         info = state_info(state)
-        if info.get("pulse"):
+        if info.get("pulse") or self._notice:
             self._phase = 0.0
             if not self._timer.isActive():
                 self._timer.start()
@@ -278,11 +299,13 @@ class IndicatorWindow(QWidget):
         painter.drawRoundedRect(rect, 22.0, 22.0)
 
         info = state_info(self._state)
-        color = QColor(str(info["color"]))
+        notice = self._notice
+        color = QColor("#2ecc71") if notice else QColor(str(info["color"]))
+        pulse = True if notice else bool(info.get("pulse"))
         cx = 20.0
         cy = (self.height() - 6.0) / 2.0
 
-        if info.get("pulse"):
+        if pulse:
             wave = 0.5 + 0.5 * math.sin(self._phase * 2.0 * math.pi)
             halo = QColor(color)
             halo.setAlpha(int(35 + 70 * wave))
@@ -297,7 +320,7 @@ class IndicatorWindow(QWidget):
         painter.setBrush(color)
         painter.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
 
-        text = display_text(self._state, self._detail, self._wake_phrase)
+        text = notice or display_text(self._state, self._detail, self._wake_phrase)
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
         actions_text = self.actions_text()

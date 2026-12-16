@@ -73,6 +73,7 @@ def test_default_config_values():
     assert cfg.get("skills.auto_learn") is True
     assert cfg.get("tools.screenshot.max_width") == 1600
     assert cfg.get("tools.screenshot.grid_step") == 100
+    assert cfg.get("desktop.indicator_ready_delay_ms") == 1800
     assert cfg.get("tools.browser.headless") is True
     assert cfg.get("tools.browser.bridge_port") == 39217
     assert cfg.get("wake.vosk.control_words") is None
@@ -1053,20 +1054,25 @@ def test_service_cancel_clear_and_compact_actions(tmp_path: Path):
 
     created: list[FakeAssistant] = []
     messages: list[str] = []
+    ready_events: list[bool] = []
 
     def factory(cfg, **kwargs):
         assistant = FakeAssistant(kwargs)
         created.append(assistant)
+        if callable(kwargs.get("on_ready")):
+            kwargs["on_ready"]()
         return assistant
 
     service = AssistantService(
         Config({}, tmp_path),
         on_context_action=messages.append,
+        on_ready=lambda: ready_events.append(True),
         assistant_factory=factory,
     )
     service.start()
     try:
         assert _wait_until(lambda: bool(created))
+        assert ready_events == [True]
         assert service.request_cancel() is True
         assert created[0].cancelled is True and created[0].agent.cancelled is True
         assert service.clear_context() is True
@@ -1186,4 +1192,121 @@ def test_settings_dialog_microphone_selection(tmp_path: Path, monkeypatch):
     dialog.accept()
     assert Config.load(config_path).get("audio.input_device") == "USB Mic"
     dialog._whisper_timer.stop()
+    app.processEvents()
+
+
+def test_voice_on_ready_emitted_once_when_listening_starts():
+    class ReadyWake(FakeWake):
+        def __init__(self):
+            self.triggers = 2
+
+        def reset(self):
+            pass
+
+        def feed(self, pcm16):
+            if self.triggers > 0:
+                self.triggers -= 1
+                return True
+            return False
+
+    ready: list[bool] = []
+    assistant = VoiceAssistant(
+        mic=FakeMic([_chunk_bytes(0.0)] * 50),
+        wake=ReadyWake(),
+        stt=FakeSTT("x"),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=DummyAgent(),
+        audio_options={"start_timeout_s": 0.1, "min_command_ms": 10, "silence_ms": 100},
+        on_ready=lambda: ready.append(True),
+    )
+    assert assistant._listen_command() == ""
+    assert ready == [True]
+    assert assistant._listen_command() == ""
+    assert ready == [True]  # once per assistant start, not on every listen loop
+    assistant.close()
+
+
+def test_desktop_ready_notice_shows_and_auto_hide_waits_for_ready(monkeypatch, tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from mydive.desktop.app import DesktopController
+    from mydive.desktop.indicator import IndicatorWindow
+
+    window = IndicatorWindow()
+    window.set_state("waiting_wake", "")
+    assert not window.grab().isNull()
+    window.set_notice("Готов слушать")
+    assert window.notice_text() == "Готов слушать"
+    assert not window.grab().isNull()
+    window.set_state("listening", "")
+    assert window.notice_text() == ""
+
+    scheduled: list[tuple[int, Any]] = []
+    import mydive.desktop.app as app_mod
+
+    class FakeTimer:
+        @staticmethod
+        def singleShot(ms, cb):
+            scheduled.append((ms, cb))
+
+    monkeypatch.setattr(app_mod, "QTimer", FakeTimer)
+
+    class FakeIndicator:
+        def __init__(self):
+            self.calls: list[tuple[Any, ...]] = []
+
+        def set_notice(self, text):
+            self.calls.append(("notice", text))
+
+        def cancel_fade(self):
+            self.calls.append(("cancel_fade",))
+
+        def show_with_fade(self, duration=180):
+            self.calls.append(("show", duration))
+
+        def fade_out(self, delay=0, duration=450):
+            self.calls.append(("fade_out", delay, duration))
+
+        def hide_now(self):
+            self.calls.append(("hide_now",))
+
+    class FakeActivity:
+        def __init__(self):
+            self.lines: list[str] = []
+
+        def add(self, line):
+            self.lines.append(line)
+
+    class FakeController:
+        def __init__(self):
+            self.activity = FakeActivity()
+            self.indicator = FakeIndicator()
+            self._indicator_enabled = True
+            self._indicator_auto_hide = True
+            self._indicator_ready_delay_ms = 1800
+            self._indicator_fade_ms = 450
+            self._indicator_hide_delay_ms = 1200
+
+        def _clear_ready_notice(self):
+            DesktopController._clear_ready_notice(self)
+
+    controller = FakeController()
+    # On initial startup placeholder state, auto-hide keeps indicator hidden until ready.
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=True)
+    assert ("hide_now",) in controller.indicator.calls
+    assert not any(call[0] == "show" for call in controller.indicator.calls)
+
+    DesktopController._on_ready_to_listen(controller)
+    assert ("notice", "Готов слушать") in controller.indicator.calls
+    assert ("show", 180) in controller.indicator.calls
+    assert ("fade_out", 1800, 450) in controller.indicator.calls
+    assert scheduled and scheduled[-1][0] == 1800 + 450 + 120
+    scheduled[-1][1]()
+    assert ("notice", "") in controller.indicator.calls
+    assert any("ready to listen" in line for line in controller.activity.lines)
+    window.close()
     app.processEvents()

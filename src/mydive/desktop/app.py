@@ -117,6 +117,7 @@ class _Bridge(QObject):
     progress_changed = Signal(object)
     wait_progress_changed = Signal(object)
     context_action = Signal(str)
+    ready = Signal()
     update_result = Signal(object)
     update_downloaded = Signal(object)
     resources_result = Signal(object)
@@ -143,6 +144,7 @@ class DesktopController(QObject):
         self._indicator_auto_hide = True
         self._indicator_hide_delay_ms = 1200
         self._indicator_fade_ms = 450
+        self._indicator_ready_delay_ms = 1800
         self._wake_phrase = "Алиса"
         self._available_update: UpdateInfo | None = None
         self._update_busy = False
@@ -192,6 +194,7 @@ class DesktopController(QObject):
         self.bridge.progress_changed.connect(self._on_progress)
         self.bridge.wait_progress_changed.connect(self._on_wait_progress)
         self.bridge.context_action.connect(self._on_context_action)
+        self.bridge.ready.connect(self._on_ready_to_listen)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
         self.bridge.resources_result.connect(self._on_resources_result)
@@ -212,6 +215,7 @@ class DesktopController(QObject):
             on_progress=lambda info: self.bridge.progress_changed.emit(info),
             on_wait_progress=lambda value: self.bridge.wait_progress_changed.emit(value),
             on_context_action=self.bridge.context_action.emit,
+            on_ready=self.bridge.ready.emit,
         )
 
         self._apply_indicator_preferences()
@@ -654,6 +658,7 @@ class DesktopController(QObject):
         self.tray.setIcon(icon)
         self.tray.setToolTip(f"MyDive — {label}{progress_suffix} | Контекст: {self._context_percent}%")
         self.header_action.setText(f"MyDive — {label}")
+        self.indicator.set_notice("")
         self.indicator.set_state(state, detail)
         if self._last_logged_state != (state, detail):
             self._last_logged_state = (state, detail)
@@ -677,13 +682,33 @@ class DesktopController(QObject):
             return
         if self._indicator_auto_hide and state == "waiting_wake":
             if initial:
-                self.indicator.show_with_fade(160)
-                self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
+                # Wait until the assistant is actually ready to listen (on_ready) before showing.
+                self.indicator.hide_now()
             elif self.indicator.isVisible() or self.indicator.is_fading_out():
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             self.indicator.cancel_fade()
             self.indicator.show_with_fade()
+
+    @_guard_slot
+    def _on_ready_to_listen(self) -> None:
+        self.activity.add("[desktop] assistant ready to listen")
+        if not self._indicator_enabled:
+            return
+        delay = max(0, self._indicator_ready_delay_ms)
+        self.indicator.set_notice("Готов слушать")
+        self.indicator.cancel_fade()
+        self.indicator.show_with_fade(180)
+        if self._indicator_auto_hide:
+            self.indicator.fade_out(delay, self._indicator_fade_ms)
+            hold_ms = delay + self._indicator_fade_ms + 120
+        else:
+            hold_ms = delay
+        QTimer.singleShot(hold_ms, self._clear_ready_notice)
+
+    @_guard_slot
+    def _clear_ready_notice(self) -> None:
+        self.indicator.set_notice("")
 
     @_guard_slot
     def _on_context(self, used_tokens: int, limit_tokens: int, ratio: float) -> None:
@@ -902,6 +927,7 @@ class DesktopController(QObject):
         self._indicator_auto_hide = bool(self.cfg.get("desktop.indicator_auto_hide", True))
         self._indicator_hide_delay_ms = int(self.cfg.get("desktop.indicator_hide_delay_ms", 1200))
         self._indicator_fade_ms = int(self.cfg.get("desktop.indicator_fade_ms", 450))
+        self._indicator_ready_delay_ms = int(self.cfg.get("desktop.indicator_ready_delay_ms", 1800))
         self.indicator.set_pill_width(width)
         self.indicator.set_opacity_level(opacity)
         if hasattr(self, "hidden_browser_action"):

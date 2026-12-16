@@ -154,6 +154,7 @@ indicator_width = 240         # on-screen indicator width in px (180-460)
 indicator_opacity = 0.85      # indicator opacity level 0.25-1.0
 indicator_auto_hide = true    # show indicator on state changes and fade out while waiting for the wake word
 indicator_hide_delay_ms = 1200
+indicator_ready_delay_ms = 1800  # show "Готов слушать" on startup/ready, then fade out
 indicator_fade_ms = 450
 
 [tools.screenshot]
