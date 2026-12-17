@@ -42,7 +42,7 @@ Operating rules:
 - `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll actions; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
 - `child_sessions`: parallel background workers with allocated `tools` + `role` (reused when idle; busy/new otherwise); tell user work started and finish; results arrive as new parent events.
-- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker.
+- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; finish with an empty final answer if nothing extra should be voiced.
 - `sync`: memory/skills sync status/now/push.
 - Emergency: for «аварийная остановка/выключение/перезагрузка» or a matching critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.

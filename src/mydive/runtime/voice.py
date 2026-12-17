@@ -314,6 +314,9 @@ class VoiceAssistant:
         self._current_tool_name = ""
         self._last_activity_message = ""
         self._state_name = "idle"
+        self._voice_input_lock = threading.Lock()
+        self._voice_input_depth = 0
+        self._voice_input_event = threading.Event()
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
@@ -597,6 +600,7 @@ class VoiceAssistant:
                     self._continue()
                     and not self._user_interaction_active.is_set()
                     and not self._stop_task_event.is_set()
+                    and self._wait_for_voice_input_idle()
                 ):
                     self._speak(message, cancel_event=self._stop_task_event)
             except Exception as exc:  # noqa: BLE001
@@ -735,7 +739,7 @@ class VoiceAssistant:
                 self.on_notification(text)
             except Exception:  # noqa: BLE001
                 pass
-        if self.speak_replies:
+        if self.speak_replies and self._wait_for_voice_input_idle():
             self._speak(text)
 
     def _make_endpointer(self) -> Endpointer:
@@ -771,17 +775,21 @@ class VoiceAssistant:
         """Read the microphone until the endpointer finishes, reporting waiting progress."""
         self._open_mic()
         self._flush_mic()
+        self._begin_voice_input()
         try:
-            while not endpointer.finished:
-                if not self._continue() or self._stop_task_event.is_set() or self._is_screen_locked():
-                    return None
-                self._report_wait(endpointer.wait_progress)
-                chunk = self._read_chunk()
-                endpointer.feed(pcm16_to_float32(chunk))
-                self._report_wait(endpointer.wait_progress)
+            try:
+                while not endpointer.finished:
+                    if not self._continue() or self._stop_task_event.is_set() or self._is_screen_locked():
+                        return None
+                    self._report_wait(endpointer.wait_progress)
+                    chunk = self._read_chunk()
+                    endpointer.feed(pcm16_to_float32(chunk))
+                    self._report_wait(endpointer.wait_progress)
+            finally:
+                self._report_wait(None)
+            return endpointer.clip() if not self._stop_task_event.is_set() else None
         finally:
-            self._report_wait(None)
-        return endpointer.clip() if not self._stop_task_event.is_set() else None
+            self._end_voice_input()
 
     def confirm(self, reason: str) -> bool:
         """Ask the user to confirm a dangerous action by voice (or console if speech is off)."""
@@ -994,28 +1002,54 @@ class VoiceAssistant:
                 return True
         return True
 
+    def _begin_voice_input(self) -> None:
+        with self._voice_input_lock:
+            self._voice_input_depth += 1
+            self._voice_input_event.set()
+
+    def _end_voice_input(self) -> None:
+        with self._voice_input_lock:
+            self._voice_input_depth = max(0, self._voice_input_depth - 1)
+            if self._voice_input_depth == 0:
+                self._voice_input_event.clear()
+
+    def _wait_for_voice_input_idle(self, timeout: float | None = None) -> bool:
+        """Wait while the user is actively speaking a command/question; never interrupt voice input."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while self._voice_input_event.is_set():
+            if not self._continue() or self._stop_task_event.is_set():
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
     def _record_command_open_mic(
         self,
         endpointer: Endpointer,
         extra_continue: Callable[[], bool] | None = None,
     ) -> Any:
         """Read chunks from a started microphone until the endpointer finishes."""
+        self._begin_voice_input()
         try:
-            while not endpointer.finished:
-                if not self._can_continue(extra_continue) or self._is_screen_locked():
-                    return None
-                self._report_wait(endpointer.wait_progress)
-                endpointer.feed(pcm16_to_float32(self._read_chunk()))
-                self._report_wait(endpointer.wait_progress)
+            try:
+                while not endpointer.finished:
+                    if not self._can_continue(extra_continue) or self._is_screen_locked():
+                        return None
+                    self._report_wait(endpointer.wait_progress)
+                    endpointer.feed(pcm16_to_float32(self._read_chunk()))
+                    self._report_wait(endpointer.wait_progress)
+            finally:
+                self._report_wait(None)
+            if endpointer.state == "timeout":
+                print("[voice] no speech detected.", flush=True)
+                return None
+            clip = endpointer.clip()
+            if clip is None:
+                print("[voice] command too short or silent.", flush=True)
+            return clip
         finally:
-            self._report_wait(None)
-        if endpointer.state == "timeout":
-            print("[voice] no speech detected.", flush=True)
-            return None
-        clip = endpointer.clip()
-        if clip is None:
-            print("[voice] command too short or silent.", flush=True)
-        return clip
+            self._end_voice_input()
 
     def _capture_command_after_wake(self, extra_continue: Callable[[], bool] | None = None) -> str:
         """Record a command after the wake word, tolerating pauses and wake-word-only fragments.
@@ -1086,6 +1120,9 @@ class VoiceAssistant:
         monitor_state: dict[str, Any] = {
             "stop": stop_event,
             "suspend": threading.Event(),
+            "draining": threading.Event(),
+            "capturing": threading.Event(),
+            "capture_text": "",
             "thread": None,
         }
 
@@ -1108,6 +1145,8 @@ class VoiceAssistant:
             except Exception as exc:  # noqa: BLE001 - monitor must never crash the session
                 log_monitor_error("start error", exc)
             while not stop_event.is_set():
+                if monitor_state["draining"].is_set() and not monitor_state["capturing"].is_set():
+                    break
                 if not self._continue():
                     break
                 if monitor_state["suspend"].is_set():
@@ -1144,6 +1183,7 @@ class VoiceAssistant:
                     continue
                 print("[voice] interrupt monitor: wake word detected", flush=True)
                 self._stop_playback()
+                monitor_state["capturing"].set()
                 try:
                     text = self._capture_command_after_wake(
                         extra_continue=lambda: not stop_event.is_set()
@@ -1153,7 +1193,12 @@ class VoiceAssistant:
                 except Exception as exc:  # noqa: BLE001
                     log_monitor_error("capture error", exc)
                     text = ""
+                finally:
+                    monitor_state["capturing"].clear()
                 if stop_event.is_set():
+                    break
+                if monitor_state["draining"].is_set():
+                    monitor_state["capture_text"] = str(text or "")
                     break
                 if text:
                     emergency = detect_emergency_command(text)
@@ -1181,11 +1226,28 @@ class VoiceAssistant:
         thread.start()
         return monitor_state
 
-    def _stop_agent_monitor(self, monitor: dict[str, Any]) -> None:
-        monitor["stop"].set()
+    def _stop_agent_monitor(self, monitor: dict[str, Any], *, cancel: bool = False) -> str:
+        """Finish the interrupt monitor, letting any in-progress voice input complete first."""
         thread = monitor.get("thread")
+        if cancel:
+            monitor["stop"].set()
+        else:
+            monitor["draining"].set()
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=10.0)
+            if cancel:
+                thread.join(timeout=10.0)
+            else:
+                opts = self.audio_options
+                max_cmd = float(opts.get("max_command_s", 60) or 60)
+                start_timeout = float(opts.get("start_timeout_s", 3) or 3)
+                deadline = time.monotonic() + max(10.0, max_cmd + start_timeout * 4 + 2.0)
+                while thread.is_alive() and time.monotonic() < deadline:
+                    if not self._continue():
+                        break
+                    thread.join(timeout=0.05)
+                if thread.is_alive():
+                    monitor["stop"].set()
+                    thread.join(timeout=2.0)
             if thread.is_alive():
                 msg = "[voice] interrupt monitor did not stop in time"
                 print(msg, file=sys.stderr, flush=True)
@@ -1195,8 +1257,30 @@ class VoiceAssistant:
                     write_crash_log(msg)
                 except Exception:  # noqa: BLE001
                     pass
-                return
         self._flush_mic()
+        return "" if cancel else str(monitor.get("capture_text") or "")
+
+    def _handle_post_task_monitor_text(self, agent: Any, text: str) -> tuple[str, str]:
+        """Handle a user utterance captured while the task was finishing."""
+        raw = str(text or "").strip()
+        if not raw:
+            return ("ignore", "")
+        cleaned = self._strip_wake_prefix(raw) or raw
+        emergency = detect_emergency_command(cleaned)
+        if emergency is not None:
+            try:
+                agent.request_cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            self._handle_emergency_command(emergency)
+            return ("emergency", cleaned)
+        if is_status_question(cleaned):
+            self._answer_status_question(agent)
+            return ("status", cleaned)
+        if self._is_stop_command(cleaned):
+            print("[voice] stop command after task finish.", flush=True)
+            return ("stop", cleaned)
+        return ("command", cleaned)
 
     def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
@@ -1373,6 +1457,7 @@ class VoiceAssistant:
             self._current_tool_name = ""
             monitor = None
             cancelled = False
+            captured_text = ""
             if self.agent_interrupt_monitor and hasattr(self.agent, "inject_user_message"):
                 monitor = self._start_agent_monitor(self.agent)
                 self._interrupt_monitor = monitor
@@ -1401,12 +1486,24 @@ class VoiceAssistant:
                 progress_done.set()
                 self._interrupt_monitor = None
                 if monitor is not None:
-                    self._stop_agent_monitor(monitor)
+                    captured_text = self._stop_agent_monitor(monitor, cancel=cancelled)
             if cancelled:
                 print("[voice] task stopped by user.", flush=True)
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
+            if captured_text:
+                kind, captured_clean = self._handle_post_task_monitor_text(self.agent, captured_text)
+                if kind == "command" and captured_clean:
+                    print(f"[voice] voice input finished after task; processing: {captured_clean}", flush=True)
+                    text = captured_clean
+                    is_parent_event = False
+                    self._stop_task_event.clear()
+                    continue
+                if kind in {"emergency", "stop"}:
+                    self._stop_task_event.clear()
+                    self._set_state("waiting_wake")
+                    return True
             if answer:
                 self._emit_answer(answer)
                 if self.speak_replies and self._continue():
