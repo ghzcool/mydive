@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .agent import Agent
+from .agent import Agent, default_system_prompt
 from .config import Config
 from .llm import create_llm
 from .memory import MemoryStore, SkillStore
@@ -27,6 +27,7 @@ def build_agent(
     persist_session: bool = True,
     llm=None,
     registry: ToolRegistry | None = None,
+    overlay: Any = None,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
@@ -36,13 +37,13 @@ def build_agent(
         on_settings_changed=on_settings_changed,
         ask_user=ask_user,
         announce=announce,
+        overlay=overlay,
     )
+    images_enabled = bool(cfg.get("images.enabled", True))
+    system_prompt = default_system_prompt(images_enabled=images_enabled)
     extra_prompt = str(cfg.get("agent.system_prompt_extra", "") or "").strip()
-    system_prompt = None
     if extra_prompt:
-        from .agent import default_system_prompt
-
-        system_prompt = default_system_prompt() + "\nAdditional user instructions:\n" + extra_prompt + "\n"
+        system_prompt = system_prompt + "\nAdditional user instructions:\n" + extra_prompt + "\n"
     memory_path = cfg.resolve_path(cfg.get("memory.path", ".mydive/memory.md"))
     skill_path = cfg.resolve_path(cfg.get("skills.path", ".mydive/skills.md"))
     return Agent(

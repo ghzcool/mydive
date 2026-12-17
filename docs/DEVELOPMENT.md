@@ -27,6 +27,10 @@ python -m mydive download-models   # downloads the Vosk Russian wake-word model 
 
 Dependency packs for the external resources release are built with `uv run python scripts\build_dependency_packs.py` (output `deps/<name>.zip`, ignored by git) and published with `scripts\publish_resources.py`; the desktop app extracts downloaded packs from `%LOCALAPPDATA%\MyDive\deps` through `mydive.deps`.
 
+Local Z-Image generation (`images.active = "zimage"`) needs the optional stable-diffusion.cpp Windows runtime (`sd-cli.exe`, `sd-server.exe`, `stable-diffusion.dll` and CUDA/cuBLAS DLLs) in `images.zimage.runtime_dir` (default `models/zimage/sdcpp`; not bundled, gitignored under `models/`). Z-Image model profiles (`q3_k_s`/`q4_k_s`/`q4_k_m`) are downloaded on demand from Hugging Face into `models/zimage` (Settings → «Генерация изображений» or automatically by the `imagegen` tool); they are never added to resources. Generated images are saved under `artifacts/images` (ignored by git). Overlay blocks (`desktop/overlay.py`, tool `overlay`) are tested offscreen like the indicator/settings tests.
+
+OpenRouter TTS (`tts.active = "openrouter"` or via the `speak` tool with `provider="openrouter"`) uses the shared `OPENROUTER_API_KEY` from `.env`; default model `fish-audio/s3-pro:free`, with `heygen/heygen-voice-1-turbo:free`, `fish-audio/s2.1-pro-free:free` or any custom OpenRouter speech model. Reference audio/image cloning and design accept local WAV/MP3/JPEG/PNG/WebP paths or public URLs; unit tests mock HTTP, live checks need a real key.
+
 ## Commands
 
 ```powershell

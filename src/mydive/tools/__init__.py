@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 from ..config import Config
 from .announce import AnnounceTool
@@ -10,15 +10,18 @@ from .ask_user import AskUserTool
 from .automations import AutomationTool
 from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
+from .imagegen import ImagegenTool
 from .input_queue import InputQueueTool
 from .keyboard import KeyboardTool
 from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
+from .overlay import OverlayTool
 from .screenshot import ScreenshotAreaTool, ScreenshotTool, ScreenMapping
 from .settings import SettingsTool
 from .shell import ShellTool
 from .skills import SkillsTool
+from .speak import SpeakTool
 from .system import SystemTool
 from .windows import WindowsTool
 
@@ -32,6 +35,9 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "shell": ShellTool,
     "opencode": OpenCodeTool,
     "browser": BrowserTool,
+    "imagegen": ImagegenTool,
+    "overlay": OverlayTool,
+    "speak": SpeakTool,
     "memory": MemoryTool,
     "skills": SkillsTool,
     "settings": SettingsTool,
@@ -48,12 +54,16 @@ def build_default_registry(
     on_settings_changed: Callable[[list[str]], None] | None = None,
     ask_user: Callable[[str], str] | None = None,
     announce: Callable[[str], None] | None = None,
+    overlay: Any = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     screen_map = ScreenMapping()
     disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
+    images_enabled = bool(cfg.get("images.enabled", True))
     for name, cls in BUILTIN_TOOL_CLASSES.items():
         if name in disabled:
+            continue
+        if name == "imagegen" and not images_enabled:
             continue
         options = dict(cfg.section(f"tools.{name}"))
         if name == "screenshot_area":
@@ -79,6 +89,12 @@ def build_default_registry(
             options["_ask"] = ask_user
         if name == "announce" and announce is not None:
             options["_announce"] = announce
+        if name == "imagegen":
+            options["_cfg"] = cfg
+        if name == "speak":
+            options["_cfg"] = cfg
+        if name in {"imagegen", "overlay"} and overlay is not None:
+            options["_overlay"] = overlay
         registry.register(cls(options))
     return registry
 

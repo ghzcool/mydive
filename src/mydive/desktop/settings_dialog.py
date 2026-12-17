@@ -48,6 +48,12 @@ from ..automation import (
 )
 from ..audio.capture import list_input_devices, system_default_input_key
 from ..config import Config
+from ..images.zimage_models import (
+    ZIMAGE_PROFILE_CHOICES,
+    format_bytes as format_image_bytes,
+    get_download_state as zimage_download_state,
+    start_download as start_zimage_download,
+)
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
 from .hotkey import parse_hotkey
@@ -100,6 +106,18 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "voice": "alloy",
         "api_key_env": "OPENAI_API_KEY",
     },
+    ("tts", "openrouter"): {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "fish-audio/s3-pro:free",
+        "voice": "",
+        "instructions": "",
+        "reference_audio": "",
+        "reference_text": "",
+        "reference_image": "",
+        "speed": 1.0,
+        "sample_rate": 44100,
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
     ("tts", "sapi"): {"voice": ""},
     ("tts", "piper"): {
         "voice": "ru_RU-irina-medium",
@@ -107,7 +125,33 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "device": "cpu",
         "length_scale": 1.0,
     },
+    ("images", "zimage"): {
+        "model_profile": "q4_k_s",
+        "models_dir": "models/zimage",
+        "runtime_dir": "models/zimage/sdcpp",
+    },
+    ("images", "openrouter"): {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "recraft/recraft-v4.1-flash-v2",
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
 }
+
+IMAGE_CHOICES = [
+    ("zimage", "Z-Image (локально, stable-diffusion.cpp)"),
+    ("openrouter", "OpenRouter (облако)"),
+]
+OPENROUTER_IMAGE_MODEL_PRESETS = [
+    "recraft/recraft-v4.1-flash-v2",
+    "google/gemini-3-pro-image",
+    "openai/gpt-image-2",
+    "black-forest-labs/flux.2-pro",
+    "bytedance-seed/seedream-4.5",
+    "qwen/qwen-image-3",
+    "x-ai/grok-imagine-image-2.0",
+    "recraft/recraft-v4.1",
+    "microsoft/mai-image-2.7",
+]
 
 LLM_CHOICES = [
     ("opencode", "OpenCode Go (подписка)"),
@@ -121,9 +165,41 @@ STT_CHOICES = [
 TTS_CHOICES = [
     ("macvox", "MacVox (HTTP API)"),
     ("piper", "Piper (локальный, быстрый, CPU)"),
+    ("openrouter", "OpenRouter (облако: Fish Audio, HeyGen и др.)"),
     ("voxcpm2", "VoxCPM2 (локальный скрипт)"),
     ("openai", "OpenAI-совместимый API (облако / сервер)"),
     ("sapi", "Windows SAPI (офлайн)"),
+]
+OPENROUTER_TTS_MODELS = [
+    "fish-audio/s3-pro:free",
+    "fish-audio/s2.1-pro-free:free",
+    "heygen/heygen-voice-1-turbo:free",
+]
+OPENROUTER_TTS_VOICES = [
+    "nadine",
+    "tabitha",
+    "bram",
+    "gareth",
+    "noelle",
+    "meredith",
+    "sabrina",
+    "lucian",
+    "weston",
+    "vincent",
+    "soren",
+    "elowen",
+    "jocelyn",
+    "marielle",
+    "corinne",
+    "kieran",
+    "hugh",
+    "ewan",
+    "jonah",
+    "iona",
+    "cecily",
+    "simon",
+    "felicity",
+    "rory",
 ]
 LANGUAGES = [
     ("", "Авто (определить язык)"),
@@ -307,6 +383,7 @@ class SettingsDialog(QDialog):
         self._llm_pages: dict[str, Any] = {}
         self._stt_pages: dict[str, Any] = {}
         self._tts_pages: dict[str, Any] = {}
+        self._images_pages: dict[str, Any] = {}
 
         root_layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
@@ -314,6 +391,7 @@ class SettingsDialog(QDialog):
         self._build_llm_tab()
         self._build_stt_tab()
         self._build_tts_tab()
+        self._build_images_tab()
         self._build_voice_tab()
         self._build_system_tab()
         self._build_automation_tab()
@@ -322,6 +400,10 @@ class SettingsDialog(QDialog):
         self._whisper_timer.setInterval(300)
         self._whisper_timer.timeout.connect(self._update_whisper_status)
         self._whisper_timer.start()
+        self._image_timer = QTimer(self)
+        self._image_timer.setInterval(400)
+        self._image_timer.timeout.connect(self._update_zimage_status)
+        self._image_timer.start()
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
         save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
@@ -728,6 +810,90 @@ class SettingsDialog(QDialog):
                 form.addRow("Голос:", voice)
                 form.addRow("API-ключ:", api_key)
                 return {"base_url": base_url, "model": model, "voice": voice, "api_key": api_key}
+            if value == "openrouter":
+                base_url = self._editable_combo(
+                    ["https://openrouter.ai/api/v1"], self._val("tts", value, "base_url")
+                )
+                model = self._editable_combo(
+                    OPENROUTER_TTS_MODELS, self._val("tts", value, "model")
+                )
+                model.setToolTip(
+                    "Модель OpenRouter TTS: fish-audio/s3-pro:free, fish-audio/s2.1-pro-free:free, "
+                    "heygen/heygen-voice-1-turbo:free или введите ID другой модели вручную."
+                )
+                voice_value = str(self._val("tts", value, "voice") or "")
+                voice = self._editable_combo(OPENROUTER_TTS_VOICES, voice_value)
+                if voice.lineEdit() is not None:
+                    voice.lineEdit().setPlaceholderText("по умолчанию / ID голоса (напр. nadine)")
+                instructions = self._line(self._val("tts", value, "instructions"))
+                instructions.setPlaceholderText("напр.: говори тепло и негромко, как сказочник")
+                reference_audio = self._editable_combo(
+                    ["", "artifacts/audio/sample.wav"],
+                    self._val("tts", value, "reference_audio"),
+                )
+                reference_audio.setToolTip(
+                    "Клонирование голоса: путь к локальному WAV/MP3 (до 15 МБ) или публичный https:// URL образца речи."
+                )
+                reference_text = self._line(self._val("tts", value, "reference_text"))
+                reference_text.setPlaceholderText("транскрипт образца речи (необязательно)")
+                reference_image = self._editable_combo(
+                    ["", "artifacts/images/portrait.png"],
+                    self._val("tts", value, "reference_image"),
+                )
+                reference_image.setToolTip(
+                    "Дизайн голоса по изображению или картинка сцены: путь к JPEG/PNG/WebP или https:// URL."
+                )
+                speed = QDoubleSpinBox(page)
+                speed.setRange(0.5, 2.0)
+                speed.setDecimals(2)
+                speed.setSingleStep(0.05)
+                speed.setValue(float(self._val("tts", value, "speed")))
+                speed.setToolTip("Множитель скорости для моделей, которые его поддерживают; HeyGen только 1.0.")
+                sample_rate = self._combo(
+                    [
+                        ("44100", "44100 Гц (Fish Audio / HeyGen)"),
+                        ("24000", "24000 Гц"),
+                        ("48000", "48000 Гц"),
+                        ("22050", "22050 Гц"),
+                        ("16000", "16000 Гц"),
+                    ],
+                    str(self._val("tts", value, "sample_rate") or 44100),
+                )
+                api_key = self._key_edit("tts", value)
+                form.addRow("Base URL:", base_url)
+                form.addRow("Модель TTS:", model)
+                form.addRow("Голос (готовый / ID):", voice)
+                form.addRow("Инструкции / интонация / дизайн:", instructions)
+                form.addRow("Референс для клонирования (WAV/MP3 или URL):", reference_audio)
+                form.addRow("Транскрипт референса:", reference_text)
+                form.addRow("Изображение для дизайна/сцены:", reference_image)
+                form.addRow("Скорость:", speed)
+                form.addRow("Частота PCM:", sample_rate)
+                form.addRow("API-ключ (OpenRouter):", api_key)
+                note = QLabel(
+                    "OpenRouter TTS (/audio/speech): готовые голоса, клонирование по референсу (WAV/MP3 путь "
+                    "или URL + необязательный транскрипт), дизайн/интонация через инструкции и изображение "
+                    "(поддерживается моделями вроде Seed Audio для дизайна или HeyGen для сцены вместе с "
+                    "референсом). В ответе возвращается PCM, который оборачивается в WAV. Ассистент может "
+                    "на лету использовать разные голоса/интонации/клоны через инструмент speak. Ключ "
+                    "OPENROUTER_API_KEY общий с OpenRouter LLM/генерацией изображений.",
+                    page,
+                )
+                note.setWordWrap(True)
+                note.setStyleSheet("color: #666;")
+                form.addRow("", note)
+                return {
+                    "base_url": base_url,
+                    "model": model,
+                    "voice": voice,
+                    "instructions": instructions,
+                    "reference_audio": reference_audio,
+                    "reference_text": reference_text,
+                    "reference_image": reference_image,
+                    "speed": speed,
+                    "sample_rate": sample_rate,
+                    "api_key": api_key,
+                }
             if value == "piper":
                 model_dir_text = str(self._val("tts", value, "model_dir") or "models/piper")
                 voice = self._combo(PIPER_VOICES, self._val("tts", value, "voice"))
@@ -772,6 +938,191 @@ class SettingsDialog(QDialog):
         self._tts_combo = self._tts_pages["__combo__"]
         self._tts_stack = self._tts_pages["__stack__"]
         self.tabs.addTab(tab, "Синтез речи")
+
+    def _build_images_tab(self) -> None:
+        def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
+            if value == "zimage":
+                profile = self._combo(ZIMAGE_PROFILE_CHOICES, self._val("images", value, "model_profile"))
+                models_dir = self._editable_combo(["models/zimage"], self._val("images", value, "models_dir"))
+                runtime_dir = self._editable_combo(
+                    ["models/zimage/sdcpp"], self._val("images", value, "runtime_dir")
+                )
+                status_label = QLabel(page)
+                status_label.setWordWrap(True)
+                progress = QProgressBar(page)
+                progress.setRange(0, 100)
+                progress.setTextVisible(False)
+                progress.setFixedHeight(12)
+                progress.setVisible(False)
+                buttons_row = QWidget(page)
+                buttons_layout = QHBoxLayout(buttons_row)
+                buttons_layout.setContentsMargins(0, 0, 0, 0)
+                download_btn = QPushButton("Скачать выбранную модель", buttons_row)
+                refresh_btn = QPushButton("Обновить статус", buttons_row)
+                buttons_layout.addWidget(download_btn)
+                buttons_layout.addWidget(refresh_btn)
+                buttons_layout.addStretch(1)
+                form.addRow("Модель Z-Image:", profile)
+                form.addRow("Папка моделей:", models_dir)
+                form.addRow("Папка runtime (stable-diffusion.cpp):", runtime_dir)
+                form.addRow("Готовность модели:", status_label)
+                form.addRow("", progress)
+                form.addRow("", buttons_row)
+                note = QLabel(
+                    "Модели Z-Image не входят в установщик: выбранный профиль скачивается с Hugging Face "
+                    "в папку моделей (кнопкой или автоматически при первой генерации). Для работы укажите "
+                    "папку runtime stable-diffusion.cpp с sd-cli.exe, sd-server.exe и DLL (Windows CUDA release).",
+                    page,
+                )
+                note.setWordWrap(True)
+                note.setStyleSheet("color: #666;")
+                form.addRow("", note)
+                self._zimage_profile = profile
+                self._zimage_models_dir = models_dir
+                self._zimage_runtime_dir = runtime_dir
+                self._zimage_status_label = status_label
+                self._zimage_progress = progress
+                self._zimage_download_btn = download_btn
+                profile.currentIndexChanged.connect(lambda _i=0: self._update_zimage_status())
+                models_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
+                runtime_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
+                download_btn.clicked.connect(self._download_zimage_clicked)
+                refresh_btn.clicked.connect(self._update_zimage_status)
+                self._update_zimage_status()
+                return {
+                    "model_profile": profile,
+                    "models_dir": models_dir,
+                    "runtime_dir": runtime_dir,
+                }
+            base_url = self._editable_combo(
+                ["https://openrouter.ai/api/v1"], self._val("images", value, "base_url")
+            )
+            model = self._editable_combo(
+                OPENROUTER_IMAGE_MODEL_PRESETS, self._val("images", value, "model")
+            )
+            api_key = self._key_edit("images", value)
+            form.addRow("Base URL:", base_url)
+            form.addRow("Модель генерации:", model)
+            form.addRow("API-ключ (OpenRouter):", api_key)
+            note = QLabel(
+                "Облачная генерация через OpenRouter Images API. Модель можно выбрать из списка или ввести "
+                "ID вручную; используется ключ OPENROUTER_API_KEY (тот же, что для LLM OpenRouter).",
+                page,
+            )
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #666;")
+            form.addRow("", note)
+            return {"base_url": base_url, "model": model, "api_key": api_key}
+
+        active = str(self.cfg.get("images.active", "zimage") or "zimage")
+        tab = self._provider_tab(
+            "Генерация изображений:",
+            IMAGE_CHOICES,
+            active,
+            self._images_pages,
+            builder,
+            "Модуль «текст → картинка»: локальный Z-Image-Turbo (stable-diffusion.cpp) или облачный OpenRouter. "
+            "Настройки каждого провайдера сохраняются отдельно.",
+        )
+        self._images_combo = self._images_pages["__combo__"]
+        self._images_stack = self._images_pages["__stack__"]
+        self._images_enabled = QCheckBox("Включить генерацию изображений", tab)
+        self._images_enabled.setChecked(bool(self.cfg.get("images.enabled", True)))
+        self._images_enabled.setToolTip(
+            "Если выключено, инструмент imagegen не подключается к ассистенту, и на просьбу нарисовать "
+            "картинку он отвечает, что генерация изображений отключена (включается в Настройки → "
+            "«Генерация изображений»)."
+        )
+        tab_layout = tab.layout()
+        if isinstance(tab_layout, QVBoxLayout):
+            tab_layout.insertWidget(0, self._images_enabled)
+        self.tabs.addTab(tab, "Генерация изображений")
+
+    def _image_models_path(self, text: str | None = None) -> Path:
+        if text is None:
+            text = self._text_of(self._zimage_models_dir)
+        value = str(text or "").strip() or "models/zimage"
+        return self.cfg.resolve_path(value)
+
+    def _download_zimage_clicked(self) -> None:
+        combo = getattr(self, "_zimage_profile", None)
+        if combo is None:
+            return
+        profile = str(combo.currentData() or "q4_k_s")
+        root = self._image_models_path()
+        try:
+            start_zimage_download(root, profile)
+        except Exception as exc:  # noqa: BLE001 - show download error in the status label
+            try:
+                label = self._zimage_status_label
+                label.setText(f"Не удалось начать загрузку модели «{profile}»: {exc}")
+                label.setStyleSheet("color: #c62828;")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._update_zimage_status()
+
+    def _update_zimage_status(self) -> None:
+        combo = getattr(self, "_zimage_profile", None)
+        label = getattr(self, "_zimage_status_label", None)
+        progress = getattr(self, "_zimage_progress", None)
+        models_edit = getattr(self, "_zimage_models_dir", None)
+        runtime_edit = getattr(self, "_zimage_runtime_dir", None)
+        if combo is None or label is None or progress is None or models_edit is None or runtime_edit is None:
+            return
+        profile = str(combo.currentData() or "q4_k_s")
+        try:
+            models_path = self._image_models_path(self._text_of(models_edit))
+            runtime_path = self.cfg.resolve_path(
+                self._text_of(runtime_edit).strip() or "models/zimage/sdcpp"
+            )
+            state = zimage_download_state(models_path, profile)
+        except Exception as exc:  # noqa: BLE001 - status label must never crash the dialog
+            label.setText(f"Не удалось проверить модель «{profile}»: {exc}")
+            label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+            return
+        status = str(state.get("state", "missing"))
+        runtime_ok = (runtime_path / "sd-cli.exe").is_file() and (runtime_path / "sd-server.exe").is_file()
+        runtime_note = "runtime ✓" if runtime_ok else "runtime не найден"
+        if status == "ready":
+            size = int(state.get("total") or 0)
+            label.setText(
+                f"Модель «{profile}» готова ✓ ({format_image_bytes(size)}) · {runtime_note}"
+            )
+            label.setStyleSheet("color: #2e7d32;" if runtime_ok else "color: #ef6c00;")
+            progress.setVisible(False)
+        elif status == "downloading":
+            downloaded = int(state.get("downloaded") or 0)
+            total = int(state.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(downloaded * 100 / total)))
+                progress.setRange(0, 100)
+                progress.setValue(percent)
+                label.setText(
+                    f"Скачивается модель «{profile}»: {percent}% "
+                    f"({format_image_bytes(downloaded)} из {format_image_bytes(total)}) · {runtime_note}"
+                )
+            else:
+                progress.setRange(0, 0)
+                label.setText(
+                    f"Скачивается модель «{profile}»: {format_image_bytes(downloaded)} · {runtime_note}"
+                )
+            label.setStyleSheet("color: #1565c0;")
+            progress.setVisible(True)
+        elif status == "error":
+            label.setText(
+                f"Ошибка загрузки модели «{profile}»: {state.get('error') or 'неизвестная ошибка'} · {runtime_note}"
+            )
+            label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+        else:
+            total = int(state.get("total") or 0)
+            label.setText(
+                f"Модель «{profile}» не загружена (нужно {format_image_bytes(total)}) · {runtime_note}"
+            )
+            label.setStyleSheet("color: #666;" if runtime_ok else "color: #ef6c00;")
+            progress.setVisible(False)
 
     def _input_device_choices(self, current: str) -> list[tuple[str, str]]:
         choices: list[tuple[str, str]] = [("", "Системный по умолчанию (следовать за системой)")]
@@ -1214,6 +1565,18 @@ class SettingsDialog(QDialog):
             "model": self._data_of(toa["model"]),
             "voice": self._data_of(toa["voice"]),
         }
+        tor = self._tts_pages["openrouter"]
+        tts_sections["openrouter"] = {
+            "base_url": self._text_of(tor["base_url"]),
+            "model": self._text_of(tor["model"]),
+            "voice": self._text_of(tor["voice"]),
+            "instructions": tor["instructions"].text().strip(),
+            "reference_audio": self._text_of(tor["reference_audio"]),
+            "reference_text": tor["reference_text"].text().strip(),
+            "reference_image": self._text_of(tor["reference_image"]),
+            "speed": round(float(tor["speed"].value()), 3),
+            "sample_rate": int(self._data_of(tor["sample_rate"]) or 44100),
+        }
         sapi = self._tts_pages["sapi"]
         tts_sections["sapi"] = {"voice": self._data_of(sapi["voice"])}
         piper = self._tts_pages["piper"]
@@ -1224,6 +1587,24 @@ class SettingsDialog(QDialog):
             "length_scale": round(float(piper["length_scale"].value()), 3),
         }
         updates["tts"] = tts_sections
+
+        images_active = str(self._images_combo.currentData())
+        images_sections: dict[str, Any] = {
+            "enabled": bool(self._images_enabled.isChecked()),
+            "active": images_active,
+        }
+        zimage_page = self._images_pages["zimage"]
+        images_sections["zimage"] = {
+            "model_profile": str(zimage_page["model_profile"].currentData() or "q4_k_s"),
+            "models_dir": self._text_of(zimage_page["models_dir"]),
+            "runtime_dir": self._text_of(zimage_page["runtime_dir"]),
+        }
+        openrouter_page = self._images_pages["openrouter"]
+        images_sections["openrouter"] = {
+            "base_url": self._text_of(openrouter_page["base_url"]),
+            "model": self._text_of(openrouter_page["model"]),
+        }
+        updates["images"] = images_sections
 
         aliases = [a.strip() for a in self._wake_aliases.text().split(",") if a.strip()]
         updates["wake"] = {
@@ -1289,8 +1670,21 @@ class SettingsDialog(QDialog):
             return "Выберите путь к скрипту VoxCPM2."
         if active == "openai" and (not tts[active].get("model") or not tts[active].get("base_url")):
             return "Выберите модель и Base URL для провайдера синтеза речи."
+        if active == "openrouter" and (not tts[active].get("model") or not tts[active].get("base_url")):
+            return "Выберите модель и Base URL для TTS OpenRouter."
         if active == "piper" and (not tts[active].get("voice") or not tts[active].get("model_dir")):
             return "Выберите голос Piper и папку моделей."
+        images = updates.get("images", {})
+        if bool(images.get("enabled", True)):
+            images_active = str(images.get("active", "zimage") or "zimage")
+            if images_active == "zimage":
+                zimage = images.get("zimage", {})
+                if not zimage.get("model_profile") or not zimage.get("models_dir") or not zimage.get("runtime_dir"):
+                    return "Выберите модель Z-Image и укажите папки моделей и runtime."
+            elif images_active == "openrouter":
+                openrouter = images.get("openrouter", {})
+                if not openrouter.get("base_url") or not openrouter.get("model"):
+                    return "Выберите модель и Base URL для генерации изображений через OpenRouter."
         if not updates["wake"]["vosk"].get("phrase"):
             return "Укажите кодовое слово для пробуждения."
         hotkey_spec = str(updates.get("desktop", {}).get("pause_hotkey", "") or "").strip()
@@ -1331,10 +1725,16 @@ class SettingsDialog(QDialog):
                 if state.get("state") in {"missing", "error"}:
                     start_whisper_download(root, model)
         self._whisper_timer.stop()
+        image_timer = getattr(self, "_image_timer", None)
+        if image_timer is not None:
+            image_timer.stop()
         super().accept()
 
     def done(self, result: int) -> None:  # noqa: D401 - Qt override
         timer = getattr(self, "_whisper_timer", None)
         if timer is not None:
             timer.stop()
+        image_timer = getattr(self, "_image_timer", None)
+        if image_timer is not None:
+            image_timer.stop()
         super().done(result)

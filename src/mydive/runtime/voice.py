@@ -38,6 +38,8 @@ PROGRESS_PHRASES = {
     "settings": "Меняю настройки.",
     "memory": "Запоминаю.",
     "skills": "Запоминаю навык.",
+    "imagegen": "Генерирую изображение.",
+    "overlay": "Показываю на экране.",
 }
 
 
@@ -1026,6 +1028,7 @@ def build_voice_assistant(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     on_wait_progress: Callable[[float | None], None] | None = None,
     on_ready: Callable[[], None] | None = None,
+    overlay: Any = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
 
@@ -1111,6 +1114,7 @@ def build_voice_assistant(
         on_settings_changed=settings_changed,
         on_context=context_changed,
         on_compaction=context_compacted,
+        overlay=overlay,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),

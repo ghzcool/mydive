@@ -54,6 +54,7 @@ def _cmd_doctor(cfg: Config, _args: argparse.Namespace) -> int:
         ("llm", "llm.active"),
         ("stt", "stt.active"),
         ("tts", "tts.active"),
+        ("images", "images.active"),
         ("wake", "wake.active"),
     ]
     for category, key in providers:
@@ -67,6 +68,7 @@ def _cmd_doctor(cfg: Config, _args: argparse.Namespace) -> int:
             (category == "llm" and active == "local")
             or (category == "tts" and active == "macvox")
             or (category == "stt" and active == "openai" and not env_name)
+            or (category == "images" and active == "zimage")
         )
         if env_name:
             if optional_env(env_name):
@@ -94,7 +96,13 @@ def _cmd_doctor(cfg: Config, _args: argparse.Namespace) -> int:
 
 
 def _cmd_modules(_cfg: Config, _args: argparse.Namespace) -> int:
-    groups = [("llm", "mydive.llm"), ("stt", "mydive.stt"), ("tts", "mydive.tts"), ("wake", "mydive.wake")]
+    groups = [
+        ("llm", "mydive.llm"),
+        ("stt", "mydive.stt"),
+        ("tts", "mydive.tts"),
+        ("images", "mydive.images"),
+        ("wake", "mydive.wake"),
+    ]
     for category, module_name in groups:
         try:
             module = importlib.import_module(module_name)

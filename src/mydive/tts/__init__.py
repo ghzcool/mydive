@@ -9,6 +9,7 @@ from ..plugins import load_provider
 from .base import TTSClient
 from .macvox import MacVoxTTS
 from .openai_speech import OpenAISpeechTTS
+from .openrouter import OpenRouterTTS
 from .piper import PiperTTS
 from .sapi import SapiTTS
 from .voxcpm2 import VoxCPM2TTS
@@ -17,6 +18,7 @@ BUILTINS: dict[str, Callable[[dict[str, Any]], TTSClient]] = {
     "macvox": MacVoxTTS,
     "voxcpm2": VoxCPM2TTS,
     "openai": OpenAISpeechTTS,
+    "openrouter": OpenRouterTTS,
     "sapi": SapiTTS,
     "piper": PiperTTS,
 }

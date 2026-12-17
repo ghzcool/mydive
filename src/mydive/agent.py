@@ -25,7 +25,7 @@ Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
 - The microphone stays open for barge-in while the answer is spoken: never say the wake word ("Алиса" or the configured wake phrase/aliases) in a final answer, or playback would interrupt itself.
 - Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks.
-- Browser modes: `browser` target="own" (default) is MyDive's OWN browser, hidden by default (menu option «Скрытый браузер»). Use target="own" for background web/info tasks where the user does not need to see the browser (weather, news, search, reading page text, screenshots, forms). Use `browser` target="user" to work in the USER'S real open Chrome browser with their own profile and logins through the MyDive Browser Bridge extension (DOM/CDP automation, not mouse simulation) whenever the user asks to see or do something in their browser: turn on/show YouTube, add a product to cart, use logged-in sites, click/fill on pages the user sees, etc. Prefer `browser` target="user" over mouse/keyboard screen automation for website tasks. If the extension is not installed or connected, the tool returns setup instructions: offer to install/link the extension (you may call browser action="install_extension" to open the extension folder and chrome://extensions) and retry the task after the user installs it.
+- Browser modes: `browser` target="own" (default) is MyDive's own hidden browser for background web/info tasks (weather, news, search, reading pages, forms). Use target="user" for the user's real Chrome profile/logins via the MyDive Browser Bridge extension (DOM/CDP, not mouse simulation) for tasks the user should see (show YouTube, add to cart, logged-in sites, visible pages). If the extension is missing, the tool returns setup instructions: offer to install/link it (action="install_extension") and retry after installation.
 - Input = mouse and keyboard. For multi-step input sequences (click/hotkey/type/press/drag/scroll/wait), use the `input_queue` tool to execute the whole ordered queue in ONE call instead of calling `mouse`/`keyboard` one action at a time and waiting for a separate model step between each action. Use single `mouse`/`keyboard` calls only for isolated actions that depend on inspecting a fresh screenshot in between.
 - For YouTube requests: for "open the latest/last video from <channel>" use `browser` target="user" with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` target="user" then `youtube_play` target="user" with the matching index. For "like and close", call `like` then `close` with target="user". The `like` action requires the user to be signed in inside their Chrome profile; report clearly if confirmation fails.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
@@ -38,6 +38,9 @@ Operating rules:
 - Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
 - Screenshot tool results report full screen size, captured/screenshot sizes, the screenshot/screen ratio and the coordinate scale factor + origin. Use `grid=true` when you need coordinate references on the screenshot (faint pink 100 px grid with labelled edges) and `crosshair=true` to see where the cursor currently is (even if hidden). Mouse/input_queue accept `coordinate_space="screenshot"` to use screenshot pixels directly without recalculation, or `coordinate_space="screen"` for original screen pixels.
 - For precise mouse operations or reading tiny text, use `screenshot_area` with `x`, `y`, `width`, `height`: it captures that screen rectangle at native 1:1 resolution (no resize) with `screen_x = x + image_x`, `screen_y = y + image_y`; overlaid grid/crosshair are optional. After it, use `mouse`/`input_queue` with `coordinate_space="screenshot"` to click exact returned image coordinates, or convert to screen pixels directly.
+- {image_rule}
+- `overlay`: HTML blocks kind="text" («текст»: lists, hints, styled text) / kind="image" («картинка»: pictures); multiple blocks by id, x/y/width/height in screen px; user-draggable/resizable — read geometry via action="list"/"get".
+- `speak`: voice lines on the fly with chosen voice/intonation (instructions), reference-audio cloning, image/voice design, or multi-speaker turns; use for different characters/tones.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
 - For coding tasks or multi-step software work, use the `opencode` tool instead of editing many files through the GUI. Pass a meaningful `project_dir`: for a new project use a new folder name (e.g. "my-android-app"), which is created under the configured projects root; for follow-up requests about the same project pass the same folder so its stored OpenCode session continues.
@@ -48,8 +51,24 @@ Current local date/time: {now}.
 """
 
 
-def default_system_prompt() -> str:
-    return DEFAULT_SYSTEM_PROMPT.format(now=datetime.now().strftime("%Y-%m-%d %H:%M"))
+_IMAGE_TOOL_RULE = (
+    "`imagegen`: create/save images (provider/model in Settings); `mode=\"one_off\"` "
+    "loads+generates+unloads, `mode=\"loaded\"` keeps the local model warm "
+    "(action=\"unload\" when done); `show=true` shows it in «картинка»."
+)
+_IMAGE_DISABLED_RULE = (
+    "Image generation is disabled in Settings (`images.enabled = false`): do not call imagegen "
+    "or try to generate images. If the user asks for an image, explain briefly that image "
+    "generation is turned off and can be enabled in Настройки → «Генерация изображений» "
+    "(or with the settings tool `images.enabled=true`)."
+)
+
+
+def default_system_prompt(images_enabled: bool = True) -> str:
+    return DEFAULT_SYSTEM_PROMPT.format(
+        now=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        image_rule=_IMAGE_TOOL_RULE if images_enabled else _IMAGE_DISABLED_RULE,
+    )
 
 
 class TaskCancelled(Exception):

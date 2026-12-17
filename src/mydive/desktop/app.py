@@ -50,6 +50,7 @@ from .indicator import (
     DEFAULT_INDICATOR_WIDTH,
     IndicatorWindow,
 )
+from .overlay import OverlayManager
 from .service import AssistantService
 from .settings_dialog import SettingsDialog
 from .settings_store import save_settings
@@ -171,6 +172,7 @@ class DesktopController(QObject):
         except Exception as exc:  # noqa: BLE001 - bridge is optional; tool can report details
             self.activity.add(f"[browser-bridge] not started: {exc}")
 
+        self.overlay = OverlayManager(root=self.cfg.root, on_change=self.activity.add)
         self.indicator = IndicatorWindow()
         self.tray = QSystemTrayIcon(self)
         self._build_actions()
@@ -216,6 +218,7 @@ class DesktopController(QObject):
             on_wait_progress=lambda value: self.bridge.wait_progress_changed.emit(value),
             on_context_action=self.bridge.context_action.emit,
             on_ready=self.bridge.ready.emit,
+            overlay=self.overlay,
         )
 
         self._apply_indicator_preferences()
@@ -347,6 +350,7 @@ class DesktopController(QObject):
                 cfg,
                 persist_session=False,
                 notify=lambda text: print(f"[notification] {text}", flush=True),
+                overlay=getattr(self, "overlay", None),
             )
             try:
                 answer = agent.run(task.prompt)
@@ -991,6 +995,10 @@ class DesktopController(QObject):
             self.tray.hide()
             if self._log_window is not None:
                 self._log_window.close()
+            try:
+                self.overlay.close_all()
+            except Exception:  # noqa: BLE001
+                pass
             self.indicator.close()
             self.app.quit()
 

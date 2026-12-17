@@ -42,17 +42,47 @@ Interface (`mydive.tts.base`):
 ```python
 class TTSClient(ABC):
     def synthesize(self, text: str, voice: str | None = None) -> bytes: ...  # WAV bytes
+    def synthesize_with_options(self, text: str, **options) -> bytes: ...   # optional per-call style/voice
+    def close(self) -> None: ...
 ```
+
+`synthesize_with_options` accepts `voice` for every provider; `openrouter` also supports `instructions`, `model`, `reference_audio`, `reference_text`, `reference_image`, `speed`, `sample_rate` and `turns` (multi-speaker list). Other providers raise a clear error for unsupported advanced options.
 
 | Active name | Type | Config section | Notes |
 |---|---|---|---|
 | `macvox` | Cloud/LAN HTTP API (default) | `[tts.macvox]` | `base_url` (default `http://10.100.1.77:8080`), `voice` (default `hazel`), `mode` (`clone`), `format` (`wav`), `api_key_env` (`MACVOX_API_KEY`, optional). Resolves voice name via `GET /api/voices`, falls back to the known hazel UUID; synthesizes via `POST /api/tts`. |
 | `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode` (`design`/`reference`, empty = script default), `device` (`cuda`/`cpu`), `description`, `reference`, `style`, `quiet` (default true), `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
 | `openai` | Cloud or local OpenAI-compatible `/audio/speech` | `[tts.openai]` | `base_url`, `model`, `voice`, `api_key_env` (`OPENAI_API_KEY`), optional `response_format` (`wav`). |
+| `openrouter` | Cloud OpenRouter `/api/v1/audio/speech` (Fish Audio, HeyGen and other speech models) | `[tts.openrouter]` | `base_url` (`https://openrouter.ai/api/v1`), `model` (default `fish-audio/s3-pro:free`; Settings editable combo presets include `fish-audio/s3-pro:free`, `fish-audio/s2.1-pro-free:free`, `heygen/heygen-voice-1-turbo:free`, and any custom model slug can be typed), `voice` (ready voice ID, e.g. HeyGen `nadine`, `tabitha`, `bram`, ...; empty = omit/provider default), `instructions` (delivery/intonation/voice-design instructions for models that accept them; Fish Audio prepends them), `reference_audio` + `reference_text` (stateless voice cloning: local WAV/MP3 path or public URL encoded as `input_audio` in `input_references` plus optional `text` transcript; max 15 MiB decoded), `reference_image` (local JPEG/PNG/WebP or URL as `image_url` for image-based voice design or HeyGen scene conditioning with reference audio), `speed` (0.5–2.0 where supported, omitted at 1.0; HeyGen only supports 1.0 and raises a clear error otherwise), `sample_rate` (PCM rate wrapped into WAV; Fish Audio/HeyGen default 44100), `api_key_env = "OPENROUTER_API_KEY"` (shared with OpenRouter LLM/image modules), `timeout_s = 120`. Requests `response_format: "pcm"` and wraps raw 16-bit mono PCM as WAV for `AudioPlayer` (WAV responses are passed through). Supports per-call overrides via `synthesize_with_options` and `turns` multi-speaker input (`[{text, voice?, instructions?}]`) for models like Fish Audio; HeyGen uses bracketed audio tags (`[sad]`, `[whispers]`, `[laughs]`) and ignores `instructions`; Fish Audio also understands bracketed directions in text (`[whispering] ...`). The `speak` tool exposes all per-call options to the agent on the fly. |
 | `piper` | Fast local neural TTS (ONNX, CPU) | `[tts.piper]` | `voice` (default `ru_RU-irina-medium`; `ru_RU-dmitri-medium` also bundled), `model_dir` (`models/piper`), `device` (`cpu` default / `cuda`), optional `length_scale` (0.5–2.0, default 1.0), `noise_scale`, `noise_w_scale`, `speaker_id`. Uses optional group `piper` (`piper-tts`). Models are downloaded by `python -m mydive download-models piper` and installed with the Windows installer. Cold load ~2–3 s once, then warm synthesis ~0.7 s for a short phrase on CPU (~2× real time) with ~60 MB per voice. |
 | `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; when empty, a voice matching the text language is chosen automatically (Russian voice for Cyrillic text). Uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
 
 Changing the active TTS is a one-line edit: `[tts] active = "macvox"` → `"voxcpm2"` (or any other registered name). No code changes are needed.
+
+## Image generation modules
+
+Interface (`mydive.images.base`):
+
+```python
+class ImageClient(ABC):
+    def generate(self, prompt, *, width=None, height=None, steps=None, seed=None,
+                 negative_prompt="", mode="auto") -> ImageGenerationResult: ...
+    def load_model(self) -> str: ...        # preload/keep local model ready
+    def unload_model(self) -> str: ...      # free local model/server
+    def download_model(self) -> str: ...    # download model files only
+    def status(self) -> dict: ...
+    def close(self) -> None: ...
+    def cancel(self) -> None: ...
+```
+
+`ImageGenerationResult` contains `data: bytes`, `mime`, `prompt`, `width`, `height`, `seed`, `provider`, `mode`, `meta`. `create_image_client(cfg)` selects `[images] active` (built-ins `zimage`, `openrouter`; entry points `mydive.images`; dotted path `pkg.mod:Class`). The `imagegen` agent tool lazily creates/caches clients, accepts an optional `provider` override, saves results under `images.output_dir` and can show them in the «картинка» overlay.
+
+| Active name | Type | Config section | Notes |
+|---|---|---|---|
+| `zimage` | Local Z-Image-Turbo via stable-diffusion.cpp (GPU/CUDA or CPU) | `[images.zimage]` | Default `model_profile = "q4_k_s"`; choices in Settings: `q3_k_s` (~6.0 GB total), `q4_k_s` (recommended ~7.4 GB), `q4_k_m` (~7.8 GB). Model files are NOT bundled in resources/installer: `zimage_models.py` downloads the chosen profile on demand from public Hugging Face repos (`jayn7/Z-Image-Turbo-GGUF` diffusion model, `unsloth/Qwen3-4B-Instruct-2507-GGUF` text encoder, `Comfy-Org/Z-Image-Turbo` VAE `ae.safetensors`) into `models_dir` (default `models/zimage`) with resumable `.part` files, size and SHA-256 verification; background download progress/readiness is shown in Settings. `runtime_dir` (default `models/zimage/sdcpp`) must point to a stable-diffusion.cpp Windows runtime containing `sd-cli.exe`, `sd-server.exe` and DLLs (`stable-diffusion.dll`, CUDA/cuBLAS DLLs). Modes: `one_off` runs `sd-cli.exe` (loads models, generates, exits/unloads; logs to temporary file); `loaded` starts/reuses `sd-server.exe` on `127.0.0.1` (auto free port or `server_port`; models stay in memory/VRAM; `POST /sdapi/v1/txt2img`; much faster repeats) and `imagegen action="unload"` stops it; `auto` reuses a running server else one-off. Defaults: `width = height = 1024`, `steps = 9`, `cfg_scale = 1.0`, `sampling_method = "res_multistep"`, `scheduler = "simple"`, `rng = sampler_rng = "cuda"`, `offload_to_cpu = true`, `server_start_timeout_s = 180`, `generation_timeout_s = 600`, `threads = 0`. |
+| `openrouter` | Cloud OpenRouter Image API | `[images.openrouter]` | `base_url` (`https://openrouter.ai/api/v1`), `model` (default `recraft/recraft-v4.1-flash-v2`; editable combo in Settings with popular presets such as `google/gemini-3-pro-image`, `openai/gpt-image-2`, `black-forest-labs/flux.2-pro`, `bytedance-seed/seedream-4.5`, `qwen/qwen-image-3`), `api_key_env = "OPENROUTER_API_KEY"` (shared with the OpenRouter LLM module; loaded from `.env`), `timeout_s = 300`. Sends `POST /images` with `model`, `prompt`, `response_format: "b64_json"`, `n: 1`, optional `size: "WxH"` when width/height are given and optional `seed`; decodes `b64_json` (or downloads URL output if returned); returns usage/generation metadata. No local model; `load_model`/`unload_model`/`download_model` are informational no-ops. |
+
+Common `[images]` keys: `enabled = true` (master switch; when `false` the `imagegen` tool is not registered/exposed to the agent, the system prompt tells the model image generation is disabled and not to try it, and it explains to the user that the feature is off and can be enabled in Settings), `active = "zimage"` (or `"openrouter"`, or `"pkg.module:Class"`), `output_dir = "artifacts/images"` (generated files saved with timestamp/seed names unless `output_path` is passed).
 
 ## Wake-word modules
 
@@ -131,6 +161,19 @@ timeout_ms = 30000
 slow_mo_ms = 0
 bridge_port = 39217          # localhost bridge for the user's Chrome extension (ports 39217-39220 tried)
 
+[tts.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "fish-audio/s3-pro:free"  # or fish-audio/s2.1-pro-free:free | heygen/heygen-voice-1-turbo:free | custom model
+voice = ""                       # ready voice ID (e.g. nadine for HeyGen); empty = default/cloning
+instructions = ""                # delivery/intonation/voice design instructions
+reference_audio = ""             # voice cloning: local WAV/MP3 path or https:// URL (max 15 MiB)
+reference_text = ""              # optional transcript of reference_audio
+reference_image = ""             # voice design/scene image: local JPEG/PNG/WebP path or https:// URL
+speed = 1.0                      # 0.5-2.0 where supported (HeyGen only 1.0)
+sample_rate = 44100              # PCM rate for returned raw audio
+api_key_env = "OPENROUTER_API_KEY"
+timeout_s = 120
+
 [tts.piper]
 voice = "ru_RU-irina-medium"
 model_dir = "models/piper"
@@ -138,16 +181,45 @@ device = "cpu"
 length_scale = 1.0
 noise_scale = 0.667
 noise_w_scale = 0.8
+
+[images]
+enabled = true                 # false = turn image generation off (no imagegen tool; agent explains it is disabled)
+active = "zimage"              # zimage | openrouter | "pkg.module:Class"
+output_dir = "artifacts/images"
+
+[images.zimage]
+model_profile = "q4_k_s"       # q3_k_s | q4_k_s | q4_k_m
+models_dir = "models/zimage"   # downloaded on demand from Hugging Face; gitignored
+runtime_dir = "models/zimage/sdcpp"  # stable-diffusion.cpp runtime dir (sd-cli.exe, sd-server.exe, DLLs)
+width = 1024
+height = 1024
+steps = 9
+cfg_scale = 1.0
+sampling_method = "res_multistep"
+scheduler = "simple"
+rng = "cuda"
+sampler_rng = "cuda"
+offload_to_cpu = true
+server_port = 0                # 0 = auto free localhost port
+server_start_timeout_s = 180
+generation_timeout_s = 600
+threads = 0
+
+[images.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "recraft/recraft-v4.1-flash-v2"
+api_key_env = "OPENROUTER_API_KEY"
+timeout_s = 300
 ```
 
-Defaults (v0.1.14): startup ready notice (`desktop.indicator_ready_delay_ms = 1800`) appears as «Готов слушать» when the assistant is ready, then fades out; wake-word detection is disabled while the Windows screen is locked and automatically resumes after unlock. Wake phrase `компьютер` (aliases `["компьютер"]`; stop commands require the wake phrase + stop word, e.g. «компьютер, стоп»; a lone «стоп» is ignored), `audio.input_device = ""` (system default microphone, auto-follows Windows default mic changes / newly connected default mic by reopening the input stream; Settings has a microphone selector with «Системный по умолчанию» plus all input devices and a refresh button), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»), `tools.browser.bridge_port = 39217` for the user's Chrome extension. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields.
+Defaults (v0.1.14): startup ready notice (`desktop.indicator_ready_delay_ms = 1800`) appears as «Готов слушать» when the assistant is ready, then fades out; wake-word detection is disabled while the Windows screen is locked and automatically resumes after unlock. Wake phrase `компьютер` (aliases `["компьютер"]`; stop commands require the wake phrase + stop word, e.g. «компьютер, стоп»; a lone «стоп» is ignored), `audio.input_device = ""` (system default microphone, auto-follows Windows default mic changes / newly connected default mic by reopening the input stream; Settings has a microphone selector with «Системный по умолчанию» plus all input devices and a refresh button), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»), `tools.browser.bridge_port = 39217` for the user's Chrome extension. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields. Experimental v0.1.15 image generation defaults: `images.enabled = true`, `images.active = "zimage"`, `images.output_dir = "artifacts/images"`, `images.zimage.model_profile = "q4_k_s"`, `models_dir = "models/zimage"`, `runtime_dir = "models/zimage/sdcpp"`, `width = height = 1024`, `steps = 9`, `images.openrouter.model = "recraft/recraft-v4.1-flash-v2"` (Recraft V4.1 Flash V2; OpenRouter client is capability-aware: when the model does not support `size`/`seed`, width/height are mapped to the nearest `aspect_ratio` value and unsupported fields are omitted). Experimental OpenRouter TTS defaults live in `[tts.openrouter]` (`model = "fish-audio/s3-pro:free"`, `sample_rate = 44100`, `speed = 1.0`, empty voice/instructions/reference fields, `api_key_env = "OPENROUTER_API_KEY"`); the active TTS provider stays `macvox` unless the user selects `openrouter` in Settings or via `tts.active`.
 
 ## Extending with new modules
 
-1. Create a class implementing the category's base class (e.g. `LLMClient`, `TTSClient`, `STTClient`, `WakeWordDetector`).
+1. Create a class implementing the category's base class (e.g. `LLMClient`, `TTSClient`, `STTClient`, `ImageClient`, `WakeWordDetector`).
 2. Make it loadable in one of two ways:
    - add it to the built-in registry in `src/mydive/<category>/__init__.py`, or
-   - ship/install a Python package exposing an entry point in the group `mydive.llm`, `mydive.stt`, `mydive.tts` or `mydive.wake`, or
+   - ship/install a Python package exposing an entry point in the group `mydive.llm`, `mydive.stt`, `mydive.tts`, `mydive.images` or `mydive.wake`, or
    - set `active = "my_pkg.my_module:MyClass"` in `config.toml`; the factory imports the class directly.
 3. Add a matching `[<category>.<name>]` section with its options. Modules receive an options dict (`base_url`, `model`, keys, etc.) and resolve secrets from environment variables through `api_key_env`.
 4. Document the new module in the table above.

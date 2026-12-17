@@ -29,8 +29,10 @@ class AssistantService:
         on_context_action: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
         assistant_factory: Callable[..., Any] | None = None,
+        overlay: Any = None,
     ):
         self.cfg = cfg
+        self.overlay = overlay
         self.on_state = on_state
         self.on_transcript = on_transcript
         self.on_answer = on_answer
@@ -94,20 +96,22 @@ class AssistantService:
 
         previous_agent = None
         while not stop_event.is_set():
+            factory_kwargs: dict[str, Any] = {
+                "on_state": state,
+                "on_transcript": self.on_transcript,
+                "on_answer": self.on_answer,
+                "on_notification": self.on_notification,
+                "on_context": self.on_context,
+                "on_compaction": self.on_compaction,
+                "on_progress": self.on_progress,
+                "on_wait_progress": self.on_wait_progress,
+                "on_ready": self.on_ready,
+                "should_continue": should_continue,
+            }
+            if self.overlay is not None:
+                factory_kwargs["overlay"] = self.overlay
             try:
-                assistant = self._factory(
-                    self.cfg,
-                    on_state=state,
-                    on_transcript=self.on_transcript,
-                    on_answer=self.on_answer,
-                    on_notification=self.on_notification,
-                    on_context=self.on_context,
-                    on_compaction=self.on_compaction,
-                    on_progress=self.on_progress,
-                    on_wait_progress=self.on_wait_progress,
-                    on_ready=self.on_ready,
-                    should_continue=should_continue,
-                )
+                assistant = self._factory(self.cfg, **factory_kwargs)
             except Exception as exc:  # noqa: BLE001 - surface startup errors in the UI
                 message = f"{type(exc).__name__}: {exc}"
                 print(f"[desktop] failed to start voice assistant: {message}", file=sys.stderr, flush=True)

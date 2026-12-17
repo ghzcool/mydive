@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from ..config import Config
 from ..desktop.settings_store import save_settings
+from ..images.zimage_models import resolve_profile as resolve_zimage_profile
 from .base import Tool, ToolResult
 
 
@@ -86,6 +87,14 @@ def _aliases(value: Any) -> list[str]:
     return [item for item in items if item]
 
 
+def _zimage_profile(value: Any) -> str:
+    text = str(value).strip().lower()
+    try:
+        return resolve_zimage_profile(text)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _hotkey(value: Any) -> str:
     text = str(value).strip().lower()
     if not text:
@@ -123,7 +132,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "stt.openai.model": _nonempty_str,
     "stt.openai.language": _string,
     # TTS
-    "tts.active": _enum("macvox", "voxcpm2", "openai", "sapi", "piper"),
+    "tts.active": _enum("macvox", "voxcpm2", "openai", "openrouter", "sapi", "piper"),
     "tts.macvox.base_url": _nonempty_str,
     "tts.macvox.voice": _nonempty_str,
     "tts.macvox.mode": _nonempty_str,
@@ -135,6 +144,16 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "tts.openai.base_url": _nonempty_str,
     "tts.openai.model": _nonempty_str,
     "tts.openai.voice": _nonempty_str,
+    "tts.openrouter.base_url": _nonempty_str,
+    "tts.openrouter.model": _nonempty_str,
+    "tts.openrouter.voice": _string,
+    "tts.openrouter.instructions": _string,
+    "tts.openrouter.reference_audio": _string,
+    "tts.openrouter.reference_text": _string,
+    "tts.openrouter.reference_image": _string,
+    "tts.openrouter.speed": _float_range(0.5, 2.0),
+    "tts.openrouter.sample_rate": _int_range(8000, 48000),
+    "tts.openrouter.timeout_s": _float_range(5.0, 600.0),
     "tts.sapi.voice": _string,
     "tts.piper.voice": _nonempty_str,
     "tts.piper.model_dir": _nonempty_str,
@@ -165,6 +184,20 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "tools.screenshot.crosshair": _bool,
     "tools.screenshot.grid_step": _int_range(10, 1000),
     "tools.browser.headless": _bool,
+    # Image generation
+    "images.enabled": _bool,
+    "images.active": _enum("zimage", "openrouter"),
+    "images.output_dir": _nonempty_str,
+    "images.zimage.model_profile": _zimage_profile,
+    "images.zimage.models_dir": _nonempty_str,
+    "images.zimage.runtime_dir": _nonempty_str,
+    "images.zimage.width": _int_range(64, 4096),
+    "images.zimage.height": _int_range(64, 4096),
+    "images.zimage.steps": _int_range(1, 100),
+    "images.zimage.cfg_scale": _float_range(0.0, 30.0),
+    "images.zimage.offload_to_cpu": _bool,
+    "images.openrouter.base_url": _nonempty_str,
+    "images.openrouter.model": _nonempty_str,
     # Skills
     "skills.auto_learn": _bool,
     # Desktop
@@ -190,6 +223,7 @@ ALIASES = {
 _ACTIVE_VOICE_PATH = {
     "macvox": "tts.macvox.voice",
     "openai": "tts.openai.voice",
+    "openrouter": "tts.openrouter.voice",
     "sapi": "tts.sapi.voice",
     "voxcpm2": "tts.voxcpm2.description",
 }
@@ -202,9 +236,12 @@ class SettingsTool(Tool):
         "or action='set' with 'path' and 'value' (or 'changes' as an object of path->value) to change them. "
         "Use this for voice requests like changing the TTS voice/provider, pause after the wake word, "
         "wake phrase/aliases, STT or LLM provider/model, context window or compaction threshold. "
-        "Useful paths: tts.active (macvox|voxcpm2|openai|sapi|piper); tts.voice (friendly alias for the "
+        "Useful paths: tts.active (macvox|voxcpm2|openai|openrouter|sapi|piper); tts.voice (friendly alias for the "
         "active provider's voice, e.g. tts.macvox.voice='bob', tts.sapi.voice='Irina', tts.piper.voice); "
         "tts.macvox.voice; tts.macvox.base_url; tts.voxcpm2.description; tts.piper.voice; "
+        "tts.openrouter.model (fish-audio/s3-pro:free | fish-audio/s2.1-pro-free:free | heygen/heygen-voice-1-turbo:free or custom OpenRouter TTS model); "
+        "tts.openrouter.voice; tts.openrouter.instructions; tts.openrouter.reference_audio; tts.openrouter.reference_text; "
+        "tts.openrouter.reference_image; tts.openrouter.speed (0.5-2.0); tts.openrouter.sample_rate; tts.openrouter.base_url; "
         "audio.input_device (microphone name; empty = system default microphone that automatically follows Windows default changes); "
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
@@ -214,7 +251,12 @@ class SettingsTool(Tool):
         "llm.reasoning_effort (''|none|minimal|low|medium|high|max; 'none' disables reasoning); "
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
         "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
-        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); tools.browser.headless (bool, hide MyDive's own browser); skills.auto_learn (bool); "
+        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); tools.browser.headless (bool, hide MyDive's own browser); "
+        "images.enabled (bool, master switch for image generation; false removes imagegen from the agent and it explains that image generation is off); "
+        "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
+        "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
+        "images.zimage.runtime_dir; images.openrouter.model; images.openrouter.base_url; images.output_dir; "
+        "skills.auto_learn (bool); "
         "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
@@ -283,6 +325,14 @@ class SettingsTool(Tool):
                 "macvox.base_url": cfg.get("tts.macvox.base_url", ""),
                 "voxcpm2.description": cfg.get("tts.voxcpm2.description", ""),
                 "openai.voice": cfg.get("tts.openai.voice", ""),
+                "openrouter.model": cfg.get("tts.openrouter.model", "fish-audio/s3-pro:free"),
+                "openrouter.voice": cfg.get("tts.openrouter.voice", ""),
+                "openrouter.instructions": cfg.get("tts.openrouter.instructions", ""),
+                "openrouter.reference_audio": cfg.get("tts.openrouter.reference_audio", ""),
+                "openrouter.reference_text": cfg.get("tts.openrouter.reference_text", ""),
+                "openrouter.reference_image": cfg.get("tts.openrouter.reference_image", ""),
+                "openrouter.speed": cfg.get("tts.openrouter.speed", 1.0),
+                "openrouter.sample_rate": cfg.get("tts.openrouter.sample_rate", 44100),
                 "sapi.voice": cfg.get("tts.sapi.voice", ""),
                 "piper.voice": cfg.get("tts.piper.voice", ""),
             },
@@ -310,6 +360,19 @@ class SettingsTool(Tool):
                 "screenshot.grid": cfg.get("tools.screenshot.grid", False),
                 "screenshot.crosshair": cfg.get("tools.screenshot.crosshair", False),
                 "browser.headless": cfg.get("tools.browser.headless", True),
+            },
+            "images": {
+                "enabled": cfg.get("images.enabled", True),
+                "active": cfg.get("images.active", "zimage"),
+                "output_dir": cfg.get("images.output_dir", "artifacts/images"),
+                "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
+                "zimage.models_dir": cfg.get("images.zimage.models_dir", "models/zimage"),
+                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", "models/zimage/sdcpp"),
+                "zimage.width": cfg.get("images.zimage.width", 1024),
+                "zimage.height": cfg.get("images.zimage.height", 1024),
+                "zimage.steps": cfg.get("images.zimage.steps", 9),
+                "openrouter.model": cfg.get("images.openrouter.model", "recraft/recraft-v4.1-flash-v2"),
+                "openrouter.base_url": cfg.get("images.openrouter.base_url", "https://openrouter.ai/api/v1"),
             },
             "skills": {
                 "auto_learn": cfg.get("skills.auto_learn", True),

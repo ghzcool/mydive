@@ -100,6 +100,19 @@ api_key_env = "OPENAI_API_KEY"
 response_format = "wav"
 timeout_s = 120
 
+[tts.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "fish-audio/s3-pro:free"  # fish-audio/s3-pro:free | fish-audio/s2.1-pro-free:free | heygen/heygen-voice-1-turbo:free | any OpenRouter speech model
+voice = ""                       # ready voice ID (e.g. nadine for HeyGen); empty = provider default / cloning
+instructions = ""                # delivery/intonation or voice-design instructions (models that support it)
+reference_audio = ""             # voice cloning: local WAV/MP3 path or https:// URL
+reference_text = ""              # optional transcript of reference_audio
+reference_image = ""             # voice design/scene image: local JPEG/PNG/WebP path or https:// URL
+speed = 1.0                      # 0.5-2.0 where supported (HeyGen supports only 1.0)
+sample_rate = 44100              # PCM rate for returned raw audio (Fish Audio/HeyGen default 44100)
+api_key_env = "OPENROUTER_API_KEY"
+timeout_s = 120
+
 [tts.sapi]
 voice = ""
 
@@ -110,6 +123,35 @@ device = "cpu"                 # cpu = fast and low-resource; cuda optional
 length_scale = 1.0             # 0.85-1.0 = a bit faster speech
 noise_scale = 0.667
 noise_w_scale = 0.8
+
+[images]
+enabled = true                 # false = turn image generation off (imagegen tool is not offered; agent explains it is disabled)
+active = "zimage"              # zimage (local Z-Image) | openrouter (cloud) | "pkg.module:Class"
+output_dir = "artifacts/images"
+
+[images.zimage]
+model_profile = "q4_k_s"       # q3_k_s (~6.0 GB) | q4_k_s (recommended ~7.4 GB) | q4_k_m (~7.8 GB)
+models_dir = "models/zimage"   # downloaded on demand from Hugging Face; not bundled with the app
+runtime_dir = "models/zimage/sdcpp"  # stable-diffusion.cpp runtime: sd-cli.exe, sd-server.exe and DLLs
+width = 1024
+height = 1024
+steps = 9
+cfg_scale = 1.0
+sampling_method = "res_multistep"
+scheduler = "simple"
+rng = "cuda"
+sampler_rng = "cuda"
+offload_to_cpu = true
+server_port = 0                # 0 = pick a free localhost port; fixed port when > 0
+server_start_timeout_s = 180
+generation_timeout_s = 600
+threads = 0
+
+[images.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "recraft/recraft-v4.1-flash-v2"
+api_key_env = "OPENROUTER_API_KEY"
+timeout_s = 300
 
 [wake]
 active = "vosk"
