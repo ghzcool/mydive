@@ -37,6 +37,9 @@ def run_selfcheck() -> int:
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
+        "PySide6.QtMultimedia",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineCore",
         "tomlkit",
         "sounddevice",
         "numpy",
@@ -90,6 +93,19 @@ def run_selfcheck() -> int:
         "mydive.memory",
         "mydive.tools.memory",
         "mydive.tools.settings",
+        "mydive.sync",
+        "mydive.sync.folder",
+        "mydive.sync.webdav",
+        "mydive.sync.s3",
+        "mydive.sync.git",
+        "mydive.sync.manager",
+        "mydive.webui",
+        "mydive.child_sessions",
+        "mydive.tools.webui",
+        "mydive.tools.sync",
+        "mydive.tools.child_sessions",
+        "mydive.guide",
+        "mydive.tts.piper_voices",
     ]
     for name in modules:
         try:
@@ -125,6 +141,12 @@ def run_selfcheck() -> int:
         cfg_path = data_dir / "config.toml"
         checks["config_toml"] = "ok" if cfg_path.is_file() else f"MISSING: {cfg_path}"
         if not cfg_path.is_file():
+            ok = False
+        from .guide import user_guide_index
+
+        guide_index = user_guide_index()
+        checks["user_guide"] = "ok" if guide_index.is_file() else f"MISSING: {guide_index}"
+        if not guide_index.is_file():
             ok = False
         from .tools.browser_bridge import extension_source_dir
 

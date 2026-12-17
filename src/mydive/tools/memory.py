@@ -46,7 +46,18 @@ class MemoryTool(Tool):
         path = Path(str(self.options.get("path", ".mydive/memory.md"))).expanduser()
         if not path.is_absolute():
             path = root / path
-        self.store = MemoryStore(path)
+        cfg = self.options.get("_cfg")
+
+        def on_change() -> None:
+            if cfg is not None and bool(cfg.get("sync.on_change", True)):
+                try:
+                    from ..sync import schedule_document_push
+
+                    schedule_document_push(cfg, "memory")
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self.store = MemoryStore(path, on_change=on_change if cfg is not None else None)
 
     def run(self, action: str, content: str | None = None, index: int | None = None) -> ToolResult:
         action = str(action).lower()

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import threading
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDateTime, Qt, QTime, QTimer
+from PySide6.QtCore import QDateTime, Qt, QTime, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -19,6 +22,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -26,8 +30,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QFrame,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -56,6 +62,9 @@ from ..images.zimage_models import (
     start_download as start_zimage_download,
 )
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
+from ..memory import MemoryStore, SkillStore
+from ..sync import SYNC_CHOICES, resolve_store_paths, sync_all, sync_status
+from ..tts import piper_voices as piper_voice_store
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
 from .hotkey import parse_hotkey
 from .settings_store import save_settings
@@ -244,6 +253,16 @@ PIPER_VOICES = [
     ("ru_RU-dmitri-medium", "ru_RU-dmitri-medium — Дмитрий (мужской)"),
     ("ru_RU-denis-medium", "ru_RU-denis-medium — Денис"),
     ("ru_RU-ruslan-medium", "ru_RU-ruslan-medium — Руслан"),
+    ("uk_UA-ukrainian_tts-medium", "uk_UA-ukrainian_tts-medium — украинский"),
+    ("en_US-lessac-medium", "en_US-lessac-medium — English (US)"),
+    ("en_US-amy-medium", "en_US-amy-medium — English (US)"),
+    ("en_GB-alan-medium", "en_GB-alan-medium — English (UK)"),
+    ("de_DE-thorsten-medium", "de_DE-thorsten-medium — Deutsch"),
+    ("fr_FR-siwis-medium", "fr_FR-siwis-medium — Français"),
+    ("es_ES-davefx-medium", "es_ES-davefx-medium — Español"),
+    ("it_IT-riccardo-x_low", "it_IT-riccardo-x_low — Italiano"),
+    ("pl_PL-darkman-medium", "pl_PL-darkman-medium — Polski"),
+    ("tr_TR-dfki-medium", "tr_TR-dfki-medium — Türkçe"),
 ]
 OPENAI_TTS_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
 REASONING_CHOICES = [
@@ -269,7 +288,7 @@ class AutomationEditDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(560, 430)
+        self.resize(580, 480)
         self._task = task
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -312,11 +331,16 @@ class AutomationEditDialog(QDialog):
         self._type.currentIndexChanged.connect(self._stack.setCurrentIndex)
         self._speak = QCheckBox("Озвучивать результат голосом", self)
         self._speak.setChecked(True)
+        self._persist_session = QCheckBox(
+            "Сохранять сессию между запусками (история и автосжатие на 70%)", self
+        )
+        self._persist_session.setChecked(True)
         form.addRow("Название:", self._title)
         form.addRow("Задача:", self._prompt)
         form.addRow("Расписание:", self._type)
         form.addRow("", self._stack)
         form.addRow("", self._speak)
+        form.addRow("", self._persist_session)
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
         save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
@@ -343,6 +367,7 @@ class AutomationEditDialog(QDialog):
                     self._time.setTime(t)
             self._interval.setValue(max(1, int(task.interval_minutes or 60)))
             self._speak.setChecked(bool(task.speak))
+            self._persist_session.setChecked(bool(getattr(task, 'persist_session', True)))
 
     def collect(self) -> dict[str, Any]:
         prompt = self._prompt.toPlainText().strip()
@@ -355,6 +380,7 @@ class AutomationEditDialog(QDialog):
             "prompt": prompt,
             "schedule_type": schedule_type,
             "speak": bool(self._speak.isChecked()),
+            "persist_session": bool(self._persist_session.isChecked()),
         }
         if schedule_type == "once":
             result["run_at"] = self._run_at.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
@@ -374,25 +400,45 @@ class AutomationEditDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
+    settings_saved = Signal()
+
     def __init__(
         self,
         cfg: Config,
         config_path: Path,
         parent: QWidget | None = None,
+        *,
+        child_manager: Any = None,
+        initial_tab: str | None = None,
     ):
         super().__init__(parent)
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
+        self.child_manager = child_manager
+        self._sync_result: dict[str, Any] | None = None
+        self._sync_busy = False
+        self._sync_secret_fields: list[tuple[QLineEdit, QLineEdit]] = []
         self.automation_store = AutomationStore(cfg.resolve_path(cfg.get("automation.path", ".mydive/automations.json")))
         self.setWindowTitle("Настройки MyDive")
-        self.resize(700, 650)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            width = max(520, min(820, avail.width() - 60))
+            height = max(420, min(760, avail.height() - 60))
+            self.resize(width, height)
+        else:
+            self.resize(780, 720)
         self._sapi_cache: list[str] | None = None
         self._key_fields: list[tuple[str, str, str, QLineEdit]] = []
         self._llm_pages: dict[str, Any] = {}
         self._stt_pages: dict[str, Any] = {}
         self._tts_pages: dict[str, Any] = {}
         self._images_pages: dict[str, Any] = {}
+        self._tab_keys: list[str] = []
+        self._initial_store_paths = resolve_store_paths(cfg)
+        self._initial_memory = MemoryStore(self._initial_store_paths["memory"]).load()
+        self._initial_skills = SkillStore(self._initial_store_paths["skills"]).load()
 
         root_layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
@@ -401,9 +447,12 @@ class SettingsDialog(QDialog):
         self._build_stt_tab()
         self._build_tts_tab()
         self._build_images_tab()
+        self._build_memory_tab()
+        self._build_sync_tab()
         self._build_voice_tab()
         self._build_system_tab()
         self._build_automation_tab()
+        self._build_children_tab()
         self._build_about_tab()
         self._whisper_timer = QTimer(self)
         self._whisper_timer.setInterval(300)
@@ -413,14 +462,37 @@ class SettingsDialog(QDialog):
         self._image_timer.setInterval(400)
         self._image_timer.timeout.connect(self._update_zimage_status)
         self._image_timer.start()
+        self._piper_timer = QTimer(self)
+        self._piper_timer.setInterval(350)
+        self._piper_timer.timeout.connect(self._update_piper_download_status)
+        self._piper_timer.start()
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(300)
+        self._sync_timer.timeout.connect(self._update_sync_status_from_worker)
+        self._sync_timer.start()
+        self._automation_timer = QTimer(self)
+        self._automation_timer.setInterval(400)
+        self._automation_timer.timeout.connect(self._update_automation_session_result)
+        self._automation_timer.start()
+        if self.child_manager is not None:
+            self._children_timer = QTimer(self)
+            self._children_timer.setInterval(800)
+            self._children_timer.timeout.connect(self._refresh_children)
+            self._children_timer.start()
+        if initial_tab:
+            self.select_tab(initial_tab)
 
+        self._save_status_label = QLabel("", self)
+        self._save_status_label.setWordWrap(True)
+        self._save_status_label.setStyleSheet("color: #2e7d32;")
+        root_layout.addWidget(self._save_status_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
         save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
         if save_button is not None:
             save_button.setText("Сохранить")
         cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_button is not None:
-            cancel_button.setText("Отмена")
+            cancel_button.setText("Закрыть")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root_layout.addWidget(buttons)
@@ -438,6 +510,15 @@ class SettingsDialog(QDialog):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         return page, form
+
+    def _add_tab(self, tab: QWidget, title: str) -> None:
+        scroll = QScrollArea(self.tabs)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(tab)
+        self.tabs.addTab(scroll, title)
 
     def _line(self, value: Any = "") -> QLineEdit:
         edit = QLineEdit(self)
@@ -640,7 +721,7 @@ class SettingsDialog(QDialog):
         context_note.setWordWrap(True)
         context_note.setStyleSheet("color: #666;")
         tab.layout().addWidget(context_note)
-        self.tabs.addTab(tab, "LLM")
+        self._add_tab(tab, "LLM")
 
     def _build_stt_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
@@ -706,7 +787,7 @@ class SettingsDialog(QDialog):
         )
         self._stt_combo = self._stt_pages["__combo__"]
         self._stt_stack = self._stt_pages["__stack__"]
-        self.tabs.addTab(tab, "Распознавание речи")
+        self._add_tab(tab, "Распознавание речи")
 
     def _on_whisper_model_changed(self, _index: int = 0) -> None:
         combo = getattr(self, "_whisper_model_combo", None)
@@ -905,29 +986,106 @@ class SettingsDialog(QDialog):
                 }
             if value == "piper":
                 model_dir_text = str(self._val("tts", value, "model_dir") or "models/piper")
-                voice = self._combo(PIPER_VOICES, self._val("tts", value, "voice"))
+                resolved_dir = self.cfg.resolve_path(model_dir_text)
+                installed_ids = piper_voice_store.installed_voices(resolved_dir)
+                presets = [vid for vid, _label in PIPER_VOICES]
+                for vid in installed_ids:
+                    if vid not in presets:
+                        presets.append(vid)
+                current_voice = str(self._val("tts", value, "voice") or "ru_RU-irina-medium")
+                voice = self._editable_combo(presets, current_voice)
+                voice.setToolTip("Голос Piper. Можно выбрать из списка или ввести ID голоса и скачать его ниже.")
                 model_dir = self._editable_combo(["models/piper"], model_dir_text)
-                device = self._combo([("cpu", "CPU (быстро, минимум ресурсов)"), ("cuda", "CUDA (если доступна)")], self._val("tts", value, "device"))
+                device = self._combo(
+                    [("cpu", "CPU (быстро, достаточно процессора)"), ("cuda", "CUDA (если есть видеокарта)")],
+                    self._val("tts", value, "device"),
+                )
                 length_scale = QDoubleSpinBox(page)
                 length_scale.setRange(0.5, 2.0)
                 length_scale.setDecimals(2)
                 length_scale.setSingleStep(0.05)
                 length_scale.setValue(float(self._val("tts", value, "length_scale")))
-                length_scale.setToolTip("Меньше 1.0 — быстрее речь.")
+                length_scale.setToolTip("Медленность речи: 1.0 — обычная; чем выше значение, тем медленнее речь (0.5 — быстро, 2.0 — медленно).")
                 form.addRow("Голос:", voice)
                 form.addRow("Папка моделей:", model_dir)
                 form.addRow("Устройство:", device)
-                form.addRow("Скорость речи (length_scale):", length_scale)
-                installed = []
-                resolved_dir = self.cfg.resolve_path(model_dir_text)
-                for vid, _label in PIPER_VOICES:
-                    mark = "✓" if (resolved_dir / f"{vid}.onnx").is_file() else "—"
-                    installed.append(f"{vid}: {mark}")
-                note = QLabel("Piper — быстрый локальный синтез (CPU). Наличие голосов в папке: " + ", ".join(installed), page)
-                note.setWordWrap(True)
-                note.setStyleSheet("color: #666;")
-                form.addRow("", note)
-                return {"voice": voice, "model_dir": model_dir, "device": device, "length_scale": length_scale}
+                form.addRow("Медленность речи (length_scale):", length_scale)
+                installed_note = QLabel(page)
+                installed_note.setWordWrap(True)
+                installed_note.setStyleSheet("color: #666;")
+                form.addRow("", installed_note)
+                download_row = QWidget(page)
+                dl_layout = QHBoxLayout(download_row)
+                dl_layout.setContentsMargins(0, 0, 0, 0)
+                download_voice = self._editable_combo(
+                    presets,
+                    str(self._val("tts", value, "voice") or "ru_RU-denis-medium"),
+                )
+                download_voice.setToolTip(
+                    "Выберите голос или введите ID голоса Piper (например en_US-lessac-medium) и нажмите «Скачать голос»."
+                )
+                download_button = QPushButton("Скачать голос", page)
+                dl_layout.addWidget(download_voice, 1)
+                dl_layout.addWidget(download_button)
+                form.addRow("Дополнительные голоса Piper:", download_row)
+                download_status = QLabel("Голоса Piper скачиваются с Hugging Face в папку моделей.", page)
+                download_status.setWordWrap(True)
+                download_status.setStyleSheet("color: #666;")
+                download_progress = QProgressBar(page)
+                download_progress.setRange(0, 0)
+                download_progress.setFixedHeight(10)
+                download_progress.setTextVisible(False)
+                download_progress.setVisible(False)
+                form.addRow("", download_status)
+                form.addRow("", download_progress)
+                page_data: dict[str, Any] = {
+                    "voice": voice,
+                    "model_dir": model_dir,
+                    "device": device,
+                    "length_scale": length_scale,
+                    "download_voice": download_voice,
+                    "download_button": download_button,
+                    "download_status": download_status,
+                    "download_progress": download_progress,
+                    "installed_note": installed_note,
+                }
+
+                def update_installed_note() -> None:
+                    target = self.cfg.resolve_path(self._text_of(model_dir) or "models/piper")
+                    installed_list = piper_voice_store.installed_voices(target)
+                    parts = [f"{vid}: {'✓' if vid in installed_list else '-'}" for vid in presets[:10]]
+                    extra = [vid for vid in installed_list if vid not in presets[:10]]
+                    parts.extend(f"{vid}: ✓" for vid in extra)
+                    installed_note.setText(
+                        "Piper — быстрый локальный синтез речи (CPU). Голоса: " + ", ".join(parts)
+                    )
+
+                page_data["update_installed_note"] = update_installed_note
+                update_installed_note()
+
+                def on_download() -> None:
+                    chosen = self._text_of(download_voice)
+                    if not chosen:
+                        download_status.setText("Укажите ID голоса, например ru_RU-denis-medium.")
+                        download_status.setStyleSheet("color: #c62828;")
+                        return
+                    target_dir = self.cfg.resolve_path(self._text_of(model_dir) or "models/piper")
+                    try:
+                        piper_voice_store.start_voice_download(target_dir, chosen)
+                    except Exception as exc:  # noqa: BLE001
+                        download_status.setText(f"Ошибка: {exc}")
+                        download_status.setStyleSheet("color: #c62828;")
+                        return
+                    page_data["_last_download_dir"] = target_dir
+                    page_data["_last_download_voice"] = chosen
+                    download_status.setText(f"Скачивание голоса «{chosen}»...")
+                    download_status.setStyleSheet("color: #1565c0;")
+                    download_progress.setVisible(True)
+                    download_progress.setRange(0, 0)
+
+                download_button.clicked.connect(on_download)
+                model_dir.currentTextChanged.connect(lambda _text: update_installed_note())
+                return page_data
             # sapi
             choices = [("", "Авто (русский голос для кириллицы)")] + [(name, name) for name in self._sapi_voice_names()]
             current_sapi = str(self._val("tts", value, "voice") or "")
@@ -946,7 +1104,7 @@ class SettingsDialog(QDialog):
         )
         self._tts_combo = self._tts_pages["__combo__"]
         self._tts_stack = self._tts_pages["__stack__"]
-        self.tabs.addTab(tab, "Синтез речи")
+        self._add_tab(tab, "Синтез речи")
 
     def _build_images_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
@@ -1063,7 +1221,7 @@ class SettingsDialog(QDialog):
         if isinstance(tab_layout, QVBoxLayout):
             tab_layout.insertWidget(0, self._images_enabled)
             tab_layout.insertLayout(1, max_pixels_form)
-        self.tabs.addTab(tab, "Генерация изображений")
+        self._add_tab(tab, "Генерация изображений")
 
     def _image_models_path(self, text: str | None = None) -> Path:
         if text is None:
@@ -1201,6 +1359,597 @@ class SettingsDialog(QDialog):
         combo.setCurrentIndex(index)
         combo.blockSignals(False)
 
+    def _open_guide(self) -> None:
+        try:
+            from ..guide import open_user_guide
+
+            if not open_user_guide(self):
+                QMessageBox.information(
+                    self,
+                    "Инструкция",
+                    "Не удалось открыть инструкцию. Файл: docs/user_guide/index.html",
+                )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.information(self, "Инструкция", f"Не удалось открыть инструкцию: {exc}")
+
+    def select_tab(self, name: str) -> None:
+        mapping = {
+            "llm": 0,
+            "stt": 1,
+            "tts": 2,
+            "images": 3,
+            "memory": 4,
+            "sync": 5,
+            "voice": 6,
+            "system": 7,
+            "automation": 8,
+            "children": 9,
+            "about": 10,
+        }
+        key = str(name or "").strip().lower()
+        index = mapping.get(key)
+        if index is None or index < 0 or index >= self.tabs.count():
+            return
+        self.tabs.setCurrentIndex(index)
+
+    def _update_piper_download_status(self) -> None:
+        page = self._tts_pages.get("piper")
+        if not isinstance(page, dict):
+            return
+        voice = str(page.get("_last_download_voice") or "").strip()
+        target_dir = page.get("_last_download_dir")
+        if not voice or target_dir is None:
+            return
+        state = piper_voice_store.get_voice_state(target_dir, voice)
+        status_label = page.get("download_status")
+        progress = page.get("download_progress")
+        if status_label is None:
+            return
+        status = str(state.get("state") or "missing")
+        resolved = str(state.get("resolved_voice") or voice)
+        if status == "downloading":
+            status_label.setText(f"Скачивание голоса «{voice}»...")
+            status_label.setStyleSheet("color: #1565c0;")
+            if progress is not None:
+                progress.setVisible(True)
+                progress.setRange(0, 0)
+        elif status == "ready":
+            status_label.setText(f"Голос «{resolved}» установлен: {state.get('path') or target_dir}")
+            status_label.setStyleSheet("color: #2e7d32;")
+            if progress is not None:
+                progress.setVisible(False)
+            update_note = page.get("update_installed_note")
+            if callable(update_note):
+                update_note()
+            voice_combo = page.get("voice")
+            if voice_combo is not None and hasattr(voice_combo, "findData"):
+                if voice_combo.findData(resolved) < 0:
+                    voice_combo.addItem(resolved, resolved)
+            page["_last_download_voice"] = ""
+        elif status == "error":
+            status_label.setText(f"Не удалось скачать голос «{voice}»: {state.get('error') or 'ошибка'}")
+            status_label.setStyleSheet("color: #c62828;")
+            if progress is not None:
+                progress.setVisible(False)
+            page["_last_download_voice"] = ""
+
+    def _build_memory_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(14, 14, 14, 14)
+        hint = QLabel(
+            "Здесь можно посмотреть и отредактировать долговременную память и выученные навыки. "
+            "Пишите по одной записи на строку; пустые строки игнорируются. Изменения сохраняются кнопкой «Сохранить».",
+            tab,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #555;")
+        layout.addWidget(hint)
+        self._memory_paths_label = QLabel(tab)
+        self._memory_paths_label.setWordWrap(True)
+        self._memory_paths_label.setStyleSheet("color: #666;")
+        self._memory_paths_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self._memory_paths_label)
+        paths_text = (
+            f"Память: {self._initial_store_paths['memory']}\n"
+            f"Навыки: {self._initial_store_paths['skills']}"
+        )
+        self._memory_paths_label.setText(paths_text)
+        memory_label = QLabel("Долговременная память (факты, имя, предпочтения):", tab)
+        layout.addWidget(memory_label)
+        self._memory_edit = QPlainTextEdit(tab)
+        self._memory_edit.setPlaceholderText("Одна запись на строку, например:\nПользователя зовут Павел\nОтвечать кратко и по-русски")
+        self._memory_edit.setPlainText("\n".join(self._initial_memory))
+        layout.addWidget(self._memory_edit, 1)
+        skills_label = QLabel("Выученные общие навыки:", tab)
+        layout.addWidget(skills_label)
+        self._skills_edit = QPlainTextEdit(tab)
+        self._skills_edit.setPlaceholderText("Одна запись на строку — общие полезные приёмы и правила.")
+        self._skills_edit.setPlainText("\n".join(self._initial_skills))
+        layout.addWidget(self._skills_edit, 1)
+        self._add_tab(tab, "Память и навыки")
+
+    @staticmethod
+    def _sync_env_password_edit(env_value: str, placeholder: str) -> QLineEdit:
+        edit = QLineEdit()
+        edit.setEchoMode(QLineEdit.EchoMode.Password)
+        edit.setPlaceholderText(placeholder)
+        if env_value and os.environ.get(env_value):
+            edit.setPlaceholderText(f"задано в {env_value} (пусто — не менять)")
+        return edit
+
+    def _build_sync_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(14, 14, 14, 14)
+        hint = QLabel(
+            "Синхронизация памяти и навыков между компьютерами. «Папка на диске» хранит файлы прямо в выбранной "
+            "папке — подойдёт папка Google Drive, OneDrive, Dropbox, Яндекс.Диска или сетевая папка. "
+            "WebDAV, S3 и Git — облачные модули; можно добавить свой модуль через точку расширения mydive.sync.",
+            tab,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #555;")
+        layout.addWidget(hint)
+        top_form = QFormLayout()
+        active = str(self.cfg.get("sync.active", "local") or "local")
+        self._sync_combo = self._combo(SYNC_CHOICES, active)
+        top_form.addRow("Способ синхронизации:", self._sync_combo)
+        files_value = self.cfg.get("sync.files", ["memory", "skills"])
+        if isinstance(files_value, str):
+            files_list = [p.strip().lower() for p in files_value.split(",") if p.strip()]
+        elif isinstance(files_value, (list, tuple)):
+            files_list = [str(p).strip().lower() for p in files_value]
+        else:
+            files_list = ["memory", "skills"]
+        files_row = QWidget(tab)
+        files_layout = QHBoxLayout(files_row)
+        files_layout.setContentsMargins(0, 0, 0, 0)
+        self._sync_file_memory = QCheckBox("Память", files_row)
+        self._sync_file_memory.setChecked("memory" in files_list)
+        self._sync_file_skills = QCheckBox("Навыки", files_row)
+        self._sync_file_skills.setChecked("skills" in files_list)
+        files_layout.addWidget(self._sync_file_memory)
+        files_layout.addWidget(self._sync_file_skills)
+        files_layout.addStretch(1)
+        top_form.addRow("Что синхронизировать:", files_row)
+        self._sync_on_startup = QCheckBox("Синхронизировать при запуске", tab)
+        self._sync_on_startup.setChecked(bool(self.cfg.get("sync.on_startup", True)))
+        self._sync_on_change = QCheckBox("Отправлять изменения сразу после сохранения памяти/навыков", tab)
+        self._sync_on_change.setChecked(bool(self.cfg.get("sync.on_change", True)))
+        top_form.addRow("", self._sync_on_startup)
+        top_form.addRow("", self._sync_on_change)
+        self._sync_interval = QSpinBox(tab)
+        self._sync_interval.setRange(1, 1440)
+        self._sync_interval.setSuffix(" мин")
+        self._sync_interval.setValue(int(float(self.cfg.get("sync.interval_minutes", 10) or 10)))
+        top_form.addRow("Периодическая синхронизация:", self._sync_interval)
+        layout.addLayout(top_form)
+
+        self._sync_stack = QStackedWidget(tab)
+        self._sync_pages: dict[str, dict[str, Any]] = {}
+
+        # local
+        local_page = QWidget(tab)
+        local_layout = QVBoxLayout(local_page)
+        local_label = QLabel(
+            "Без синхронизации: память и навыки хранятся только в папке .mydive на этом компьютере.",
+            local_page,
+        )
+        local_label.setWordWrap(True)
+        local_layout.addWidget(local_label)
+        local_layout.addStretch(1)
+        self._sync_pages["local"] = {}
+        self._sync_stack.addWidget(local_page)
+
+        # folder
+        folder_page = QWidget(tab)
+        folder_form = QFormLayout(folder_page)
+        folder_form.setContentsMargins(0, 8, 0, 0)
+        folder_row = QWidget(folder_page)
+        folder_row_layout = QHBoxLayout(folder_row)
+        folder_row_layout.setContentsMargins(0, 0, 0, 0)
+        folder_path = QLineEdit(folder_row)
+        folder_path.setText(str(self.cfg.get("sync.folder.folder_path", "") or ""))
+        folder_path.setPlaceholderText("Например: G:/My Drive/MyDive или C:/Users/Имя/OneDrive/MyDive")
+        browse_btn = QPushButton("Выбрать…", folder_row)
+        folder_row_layout.addWidget(folder_path, 1)
+        folder_row_layout.addWidget(browse_btn)
+        folder_form.addRow("Папка для хранения:", folder_row)
+        folder_note = QLabel(
+            "Файлы memory.md и skills.md будут лежать прямо в этой папке. Если в папке уже включена синхронизация "
+            "(Google Drive, OneDrive, Dropbox, Яндекс.Диск), они автоматически попадут в облако.",
+            folder_page,
+        )
+        folder_note.setWordWrap(True)
+        folder_note.setStyleSheet("color: #666;")
+        folder_form.addRow("", folder_note)
+        self._sync_pages["folder"] = {"folder_path": folder_path}
+        self._sync_stack.addWidget(folder_page)
+
+        def choose_folder() -> None:
+            start = folder_path.text().strip() or str(Path.home())
+            chosen = QFileDialog.getExistingDirectory(self, "Выберите папку для синхронизации", start)
+            if chosen:
+                folder_path.setText(chosen)
+
+        browse_btn.clicked.connect(choose_folder)
+
+        # webdav
+        webdav_page = QWidget(tab)
+        wd_form = QFormLayout(webdav_page)
+        wd_form.setContentsMargins(0, 8, 0, 0)
+        wd_url = self._editable_combo(
+            ["https://webdav.yandex.ru", "https://cloud.example.com/remote.php/dav/files/USER"],
+            self.cfg.get("sync.webdav.base_url", ""),
+        )
+        wd_dir = self._line(self.cfg.get("sync.webdav.remote_dir", "MyDive"))
+        wd_user = self._line(self.cfg.get("sync.webdav.username", ""))
+        wd_pass_env = self._line(self.cfg.get("sync.webdav.password_env", "SYNC_WEBDAV_PASSWORD"))
+        wd_pass = self._sync_env_password_edit(str(wd_pass_env.text().strip()), "пароль WebDAV")
+        self._sync_secret_fields.append((wd_pass_env, wd_pass))
+        wd_timeout = QSpinBox(webdav_page)
+        wd_timeout.setRange(5, 300)
+        wd_timeout.setSuffix(" с")
+        wd_timeout.setValue(int(float(self.cfg.get("sync.webdav.timeout_s", 30) or 30)))
+        wd_form.addRow("Base URL WebDAV:", wd_url)
+        wd_form.addRow("Папка на сервере:", wd_dir)
+        wd_form.addRow("Логин:", wd_user)
+        wd_form.addRow("Имя переменной пароля:", wd_pass_env)
+        wd_form.addRow("Пароль (в .env):", wd_pass)
+        wd_form.addRow("Таймаут:", wd_timeout)
+        wd_note = QLabel(
+            "Подходит для Nextcloud, ownCloud, Яндекс.Диска (WebDAV), Synology и других WebDAV-серверов. "
+            "Пароль хранится только в локальном .env.",
+            webdav_page,
+        )
+        wd_note.setWordWrap(True)
+        wd_note.setStyleSheet("color: #666;")
+        wd_form.addRow("", wd_note)
+        self._sync_pages["webdav"] = {
+            "base_url": wd_url,
+            "remote_dir": wd_dir,
+            "username": wd_user,
+            "password_env": wd_pass_env,
+            "timeout_s": wd_timeout,
+        }
+        self._sync_stack.addWidget(webdav_page)
+
+        # s3
+        s3_page = QWidget(tab)
+        s3_form = QFormLayout(s3_page)
+        s3_form.setContentsMargins(0, 8, 0, 0)
+        s3_endpoint = self._editable_combo(
+            ["https://s3.amazonaws.com", "http://127.0.0.1:9000", "https://storage.yandexcloud.net"],
+            self.cfg.get("sync.s3.endpoint", ""),
+        )
+        s3_bucket = self._line(self.cfg.get("sync.s3.bucket", ""))
+        s3_prefix = self._line(self.cfg.get("sync.s3.prefix", "mydive"))
+        s3_region = self._line(self.cfg.get("sync.s3.region", "us-east-1"))
+        s3_key_env = self._line(self.cfg.get("sync.s3.access_key_env", "SYNC_S3_ACCESS_KEY"))
+        s3_secret_env = self._line(self.cfg.get("sync.s3.secret_key_env", "SYNC_S3_SECRET_KEY"))
+        s3_token_env = self._line(self.cfg.get("sync.s3.session_token_env", "SYNC_S3_SESSION_TOKEN"))
+        s3_access = self._sync_env_password_edit(str(s3_key_env.text().strip()), "access key")
+        s3_secret = self._sync_env_password_edit(str(s3_secret_env.text().strip()), "secret key")
+        self._sync_secret_fields.append((s3_key_env, s3_access))
+        self._sync_secret_fields.append((s3_secret_env, s3_secret))
+        s3_path_style = QCheckBox("Path-style URL (MinIO, R2 и большинство S3-совместимых хранилищ)", s3_page)
+        s3_path_style.setChecked(bool(self.cfg.get("sync.s3.path_style", True)))
+        s3_timeout = QSpinBox(s3_page)
+        s3_timeout.setRange(5, 300)
+        s3_timeout.setSuffix(" с")
+        s3_timeout.setValue(int(float(self.cfg.get("sync.s3.timeout_s", 30) or 30)))
+        s3_form.addRow("Endpoint:", s3_endpoint)
+        s3_form.addRow("Bucket:", s3_bucket)
+        s3_form.addRow("Prefix (папка):", s3_prefix)
+        s3_form.addRow("Region:", s3_region)
+        s3_form.addRow("Имя переменной Access Key:", s3_key_env)
+        s3_form.addRow("Access Key (в .env):", s3_access)
+        s3_form.addRow("Имя переменной Secret Key:", s3_secret_env)
+        s3_form.addRow("Secret Key (в .env):", s3_secret)
+        s3_form.addRow("Имя переменной Session Token:", s3_token_env)
+        s3_form.addRow("", s3_path_style)
+        s3_form.addRow("Таймаут:", s3_timeout)
+        s3_note = QLabel("Подходит для AWS S3, MinIO, Cloudflare R2 и других S3-совместимых сервисов. Ключи хранятся только в .env.", s3_page)
+        s3_note.setWordWrap(True)
+        s3_note.setStyleSheet("color: #666;")
+        s3_form.addRow("", s3_note)
+        self._sync_pages["s3"] = {
+            "endpoint": s3_endpoint,
+            "bucket": s3_bucket,
+            "prefix": s3_prefix,
+            "region": s3_region,
+            "access_key_env": s3_key_env,
+            "secret_key_env": s3_secret_env,
+            "session_token_env": s3_token_env,
+            "path_style": s3_path_style,
+            "timeout_s": s3_timeout,
+        }
+        self._sync_stack.addWidget(s3_page)
+
+        # git
+        git_page = QWidget(tab)
+        git_form = QFormLayout(git_page)
+        git_form.setContentsMargins(0, 8, 0, 0)
+        git_url = self._line(self.cfg.get("sync.git.repo_url", ""))
+        git_url.setPlaceholderText("git@github.com:user/mydive-memory.git или https://...")
+        git_dir = self._editable_combo([".mydive/sync-repo"], self.cfg.get("sync.git.repo_dir", ".mydive/sync-repo"))
+        git_remote = self._line(self.cfg.get("sync.git.remote", "origin"))
+        git_branch = self._line(self.cfg.get("sync.git.branch", "main"))
+        git_remote_dir = self._line(self.cfg.get("sync.git.remote_dir", "mydive"))
+        git_timeout = QSpinBox(git_page)
+        git_timeout.setRange(5, 600)
+        git_timeout.setSuffix(" с")
+        git_timeout.setValue(int(float(self.cfg.get("sync.git.timeout_s", 60) or 60)))
+        git_form.addRow("URL репозитория:", git_url)
+        git_form.addRow("Локальная папка клона:", git_dir)
+        git_form.addRow("Remote:", git_remote)
+        git_form.addRow("Ветка:", git_branch)
+        git_form.addRow("Папка в репозитории:", git_remote_dir)
+        git_form.addRow("Таймаут:", git_timeout)
+        git_note = QLabel(
+            "Файлы памяти и навыков коммитятся и отправляются в приватный Git-репозиторий. Для доступа используйте "
+            "настроенный SSH-ключ или git credential helper.",
+            git_page,
+        )
+        git_note.setWordWrap(True)
+        git_note.setStyleSheet("color: #666;")
+        git_form.addRow("", git_note)
+        self._sync_pages["git"] = {
+            "repo_url": git_url,
+            "repo_dir": git_dir,
+            "remote": git_remote,
+            "branch": git_branch,
+            "remote_dir": git_remote_dir,
+            "timeout_s": git_timeout,
+        }
+        self._sync_stack.addWidget(git_page)
+
+        layout.addWidget(self._sync_stack, 1)
+        index = self._sync_combo.findData(active)
+        self._sync_stack.setCurrentIndex(max(0, index))
+        self._sync_combo.currentIndexChanged.connect(self._sync_stack.setCurrentIndex)
+
+        sync_controls = QHBoxLayout()
+        self._sync_now_button = QPushButton("Синхронизировать сейчас", tab)
+        self._sync_now_button.clicked.connect(self._sync_now_clicked)
+        self._sync_status_label = QLabel(tab)
+        self._sync_status_label.setWordWrap(True)
+        self._sync_status_label.setStyleSheet("color: #555;")
+        self._sync_status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        sync_controls.addWidget(self._sync_now_button)
+        sync_controls.addWidget(self._sync_status_label, 1)
+        layout.addLayout(sync_controls)
+        self._refresh_sync_status_label()
+        self._add_tab(tab, "Синхронизация")
+
+    def _format_sync_status(self, info: dict[str, Any]) -> str:
+        active = str(info.get("active") or "local")
+        label = str(info.get("label") or active)
+        paths = info.get("local_paths") or {}
+        lines = [f"Сейчас: {label}"]
+        if "error" in info:
+            lines.append(f"Ошибка конфигурации: {info['error']}")
+        if paths:
+            lines.append(f"Память: {paths.get('memory', '')}")
+            lines.append(f"Навыки: {paths.get('skills', '')}")
+        provider = info.get("provider_status")
+        if isinstance(provider, dict):
+            if provider.get("folder_path"):
+                lines.append(f"Папка: {provider.get('folder_path')}")
+            elif provider.get("base_url"):
+                lines.append(f"WebDAV: {provider.get('base_url')} /{provider.get('remote_dir', '')}")
+            elif provider.get("endpoint"):
+                lines.append(f"S3: {provider.get('endpoint')} / {provider.get('bucket')}/{provider.get('prefix', '')}")
+            elif provider.get("repo_url"):
+                lines.append(f"Git: {provider.get('repo_url')} ({provider.get('branch', '')})")
+        lines.append(f"При запуске: {'да' if info.get('on_startup') else 'нет'}; при изменении: {'да' if info.get('on_change') else 'нет'}; период: {info.get('interval_minutes', 0)} мин")
+        return "\n".join(lines)
+
+    def _refresh_sync_status_label(self) -> None:
+        try:
+            info = sync_status(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            self._sync_status_label.setText(f"Статус синхронизации: {exc}")
+            return
+        self._sync_status_label.setText(self._format_sync_status(info))
+
+    def _sync_now_clicked(self) -> None:
+        if self._sync_busy:
+            return
+        self._sync_busy = True
+        self._sync_now_button.setEnabled(False)
+        self._sync_status_label.setText("Синхронизация выполняется (используются сохранённые настройки)...")
+        try:
+            cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
+        except Exception:
+            cfg = self.cfg
+
+        def worker() -> None:
+            logs: list[str] = []
+            try:
+                report = sync_all(cfg, on_log=logs.append)
+            except Exception as exc:  # noqa: BLE001
+                report = {"provider": "?", "ok": False, "files": [], "message": f"{type(exc).__name__}: {exc}"}
+            self._sync_result = {"report": report, "logs": logs, "cfg": cfg}
+
+        threading.Thread(target=worker, daemon=True, name="mydive-settings-sync").start()
+
+    def _update_sync_status_from_worker(self) -> None:
+        if self._sync_result is None:
+            return
+        payload = self._sync_result
+        self._sync_result = None
+        self._sync_busy = False
+        button = getattr(self, "_sync_now_button", None)
+        if button is not None:
+            button.setEnabled(True)
+        report = payload.get("report") or {}
+        lines: list[str] = []
+        if report.get("ok"):
+            files = report.get("files") or []
+            if files:
+                parts = []
+                for entry in files:
+                    action = entry.get("action")
+                    name = entry.get("name")
+                    err = entry.get("error")
+                    parts.append(f"{name}: {'ошибка — ' + str(err) if err else action}")
+                lines.append("Синхронизация завершена: " + "; ".join(parts))
+            else:
+                lines.append(str(report.get("message") or "Синхронизация завершена: изменений нет."))
+        else:
+            lines.append(f"Синхронизация не выполнена: {report.get('message') or 'ошибка'}")
+        for entry in report.get("files") or []:
+            if entry.get("conflict_path"):
+                lines.append(f"Конфликт по {entry.get('name')}: сохранена копия {entry.get('conflict_path')}")
+        self._sync_status_label.setText("\n".join(lines))
+
+    def _build_children_tab(self) -> None:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        hint = QLabel(
+            "Фоновые дочерние сессии, которые основная сессия запускает для долгих или параллельных задач. "
+            "Свободные сессии переиспользуются для похожих задач (та же роль и набор инструментов). "
+            "Здесь их можно остановить, удалить или посмотреть результат.",
+            tab,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #555;")
+        layout.addWidget(hint)
+        self._children_table = QTableWidget(0, 7, tab)
+        self._children_table.setHorizontalHeaderLabels(
+            ["ID", "Имя", "Роль", "Статус", "Инструменты", "Задача", "Результат"]
+        )
+        self._children_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._children_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._children_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self._children_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._children_table, 1)
+        buttons = QHBoxLayout()
+        self._children_refresh_button = QPushButton("Обновить", tab)
+        self._children_stop_button = QPushButton("Остановить", tab)
+        self._children_delete_button = QPushButton("Удалить", tab)
+        self._children_clear_button = QPushButton("Удалить свободные", tab)
+        self._children_refresh_button.clicked.connect(self._refresh_children)
+        self._children_stop_button.clicked.connect(self._stop_selected_child)
+        self._children_delete_button.clicked.connect(self._delete_selected_child)
+        self._children_clear_button.clicked.connect(self._clear_idle_children)
+        for btn in (
+            self._children_refresh_button,
+            self._children_stop_button,
+            self._children_delete_button,
+            self._children_clear_button,
+        ):
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self._children_status_label = QLabel(tab)
+        self._children_status_label.setWordWrap(True)
+        self._children_status_label.setStyleSheet("color: #555;")
+        layout.addWidget(self._children_status_label)
+        if self.child_manager is None:
+            self._children_status_label.setText(
+                "Управление дочерними сессиями доступно в запущенном приложении MyDive."
+            )
+        self._add_tab(tab, "Дочерние сессии")
+        self._refresh_children()
+
+    def _selected_child_id(self) -> str:
+        table = getattr(self, "_children_table", None)
+        if table is None:
+            return ""
+        row = table.currentRow()
+        if row < 0:
+            return ""
+        item = table.item(row, 0)
+        return item.text().strip() if item is not None else ""
+
+    def _refresh_children(self) -> None:
+        table = getattr(self, "_children_table", None)
+        if table is None:
+            return
+        if self.child_manager is None:
+            return
+        try:
+            sessions = self.child_manager.list_sessions()
+        except Exception as exc:  # noqa: BLE001
+            self._children_status_label.setText(f"Не удалось получить список сессий: {exc}")
+            return
+        selected = self._selected_child_id()
+        table.setRowCount(len(sessions))
+        selected_row = -1
+        for row, info in enumerate(sessions):
+            values = [
+                str(info.get("id") or ""),
+                str(info.get("name") or ""),
+                str(info.get("role") or "общая"),
+                str(info.get("state") or ""),
+                ", ".join(info.get("allowed_tools") or []),
+                str(info.get("current_task") or info.get("last_task") or ""),
+                str(info.get("last_result") or info.get("last_error") or ""),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value.replace("\n", " ")[:300])
+                if col == 0 and value == selected:
+                    selected_row = row
+                table.setItem(row, col, item)
+        if selected_row >= 0:
+            table.selectRow(selected_row)
+        running = sum(1 for info in sessions if info.get("state") == "running")
+        self._children_status_label.setText(f"Всего сессий: {len(sessions)}; выполняются сейчас: {running}.")
+
+    def _child_action_error(self, exc: Exception) -> None:
+        label = getattr(self, "_children_status_label", None)
+        if label is not None:
+            label.setText(f"Ошибка: {exc}")
+
+    def _stop_selected_child(self) -> None:
+        if self.child_manager is None:
+            return
+        sid = self._selected_child_id()
+        if not sid:
+            self._children_status_label.setText("Выберите строку с дочерней сессией.")
+            return
+        try:
+            self.child_manager.cancel_session(sid)
+            self._children_status_label.setText(f"Запрошена остановка сессии {sid}.")
+        except Exception as exc:  # noqa: BLE001
+            self._child_action_error(exc)
+        self._refresh_children()
+
+    def _delete_selected_child(self) -> None:
+        if self.child_manager is None:
+            return
+        sid = self._selected_child_id()
+        if not sid:
+            self._children_status_label.setText("Выберите строку с дочерней сессией.")
+            return
+        try:
+            self.child_manager.delete_session(sid)
+            self._children_status_label.setText(f"Сессия {sid} удалена.")
+        except Exception as exc:  # noqa: BLE001
+            self._child_action_error(exc)
+        self._refresh_children()
+
+    def _clear_idle_children(self) -> None:
+        if self.child_manager is None:
+            return
+        try:
+            result = self.child_manager.clear_idle()
+            self._children_status_label.setText(f"Удалено свободных сессий: {result.get('removed', 0)}.")
+        except Exception as exc:  # noqa: BLE001
+            self._child_action_error(exc)
+        self._refresh_children()
+
     def _build_voice_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -1301,7 +2050,7 @@ class SettingsDialog(QDialog):
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
         layout.addStretch(1)
-        self.tabs.addTab(tab, "Пробуждение и голос")
+        self._add_tab(tab, "Пробуждение и голос")
 
     def _build_system_tab(self) -> None:
         tab = QWidget(self)
@@ -1386,7 +2135,7 @@ class SettingsDialog(QDialog):
         screenshot_form.addRow("", self._screenshot_crosshair)
         layout.addLayout(screenshot_form)
         layout.addStretch(1)
-        self.tabs.addTab(tab, "Система")
+        self._add_tab(tab, "Система")
 
     def _build_automation_tab(self) -> None:
         tab = QWidget(self)
@@ -1400,16 +2149,21 @@ class SettingsDialog(QDialog):
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
-        self._automation_table = QTableWidget(0, 5, tab)
-        self._automation_table.setHorizontalHeaderLabels(["Название", "Расписание", "Следующий запуск", "Голос", "Вкл"])
+        self._automation_table = QTableWidget(0, 6, tab)
+        self._automation_table.setHorizontalHeaderLabels(
+            ["Название", "Расписание", "Следующий запуск", "Голос", "Вкл", "Сессия"]
+        )
         self._automation_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._automation_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._automation_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._automation_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self._automation_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self._automation_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self._automation_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self._automation_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._automation_table.setMinimumHeight(180)
+        header = self._automation_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self._automation_table, 1)
         buttons = QHBoxLayout()
         add_btn = QPushButton("Добавить…", tab)
@@ -1417,16 +2171,40 @@ class SettingsDialog(QDialog):
         delete_btn = QPushButton("Удалить", tab)
         toggle_btn = QPushButton("Вкл/Выкл", tab)
         refresh_btn = QPushButton("Обновить", tab)
+        self._automation_stop_btn = QPushButton("Остановить выполнение", tab)
+        self._automation_reset_btn = QPushButton("Сбросить сессию", tab)
+        self._automation_compact_btn = QPushButton("Сжать сессию", tab)
         add_btn.clicked.connect(self._add_automation)
         edit_btn.clicked.connect(self._edit_automation)
         delete_btn.clicked.connect(self._delete_automation)
         toggle_btn.clicked.connect(self._toggle_automation)
         refresh_btn.clicked.connect(self._refresh_automations)
-        for btn in (add_btn, edit_btn, delete_btn, toggle_btn, refresh_btn):
+        self._automation_stop_btn.clicked.connect(self._stop_active_automation)
+        self._automation_reset_btn.clicked.connect(self._reset_automation_session)
+        self._automation_compact_btn.clicked.connect(self._compact_automation_session)
+        for btn in (
+            add_btn,
+            edit_btn,
+            delete_btn,
+            toggle_btn,
+            refresh_btn,
+            self._automation_stop_btn,
+            self._automation_reset_btn,
+            self._automation_compact_btn,
+        ):
             buttons.addWidget(btn)
         buttons.addStretch(1)
         layout.addLayout(buttons)
-        self.tabs.addTab(tab, "Автоматизация")
+        self._automation_status_label = QLabel(
+            "У каждой автоматизации может быть своя сессия: все срабатывания сохраняют историю, "
+            "а при заполнении на 70% контекст автоматически сжимается.", tab
+        )
+        self._automation_status_label.setWordWrap(True)
+        self._automation_status_label.setStyleSheet("color: #555;")
+        layout.addWidget(self._automation_status_label)
+        self._automation_session_result: dict[str, Any] | None = None
+        self._automation_compact_busy = False
+        self._add_tab(tab, "Автоматизация")
         self._refresh_automations()
 
     def _refresh_automations(self) -> None:
@@ -1436,13 +2214,38 @@ class SettingsDialog(QDialog):
             tasks = []
         table = self._automation_table
         table.setRowCount(len(tasks))
+        from ..automation import automation_session_info, list_active_automation_runs
+
+        window_tokens = int(self.cfg.get("llm.context_window_tokens", 1000000) or 1000000)
+        ratio = float(self.cfg.get("automation.compact_at_ratio", 0.7) or 0.7)
+        active_ids = {item.get("task_id") for item in list_active_automation_runs(self.cfg.root)}
         for row, task in enumerate(tasks):
+            if not bool(getattr(task, "persist_session", True)):
+                session_text = "не сохраняется"
+            else:
+                info = automation_session_info(
+                    self.cfg.root,
+                    task.id,
+                    context_window_tokens=window_tokens,
+                    compact_at_ratio=ratio,
+                )
+                if not info.get("exists"):
+                    session_text = "нет"
+                elif info.get("error"):
+                    session_text = "ошибка"
+                else:
+                    session_text = f"{info.get('messages', 0)} сообщ., {info.get('percent', 0)}%"
+                    if info.get("has_summary"):
+                        session_text += " (сжата)"
+            if task.id in active_ids:
+                session_text = "ВЫПОЛНЯЕТСЯ; " + session_text
             values = [
                 task.title,
                 describe_schedule(task),
                 describe_next(task),
                 "да" if task.speak else "нет",
                 "да" if task.enabled else "нет",
+                session_text,
             ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1514,6 +2317,85 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Автоматизация", f"Не удалось переключить задачу:\n{exc}")
 
+    def _stop_active_automation(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        from ..automation import cancel_automation_run
+
+        if cancel_automation_run(self.cfg.root, task_id):
+            self._automation_status_label.setText(f"Запрошена остановка активного выполнения задачи {task_id}.")
+        else:
+            self._automation_status_label.setText(f"Задача {task_id} сейчас не выполняется.")
+        self._refresh_automations()
+
+    def _reset_automation_session(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        try:
+            from ..automation import reset_automation_session
+
+            removed = reset_automation_session(self.cfg.root, task_id)
+            self._automation_status_label.setText(
+                f"Сессия автоматизации {task_id} сброшена." if removed else f"У задачи {task_id} нет сохранённой сессии."
+            )
+            self._refresh_automations()
+        except Exception as exc:  # noqa: BLE001
+            self._automation_status_label.setText(f"Ошибка сброса сессии: {exc}")
+
+    def _compact_automation_session(self) -> None:
+        task_id = self._selected_automation_id()
+        if not task_id:
+            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            return
+        if self._automation_compact_busy:
+            return
+        from ..automation import automation_session_path
+
+        session_path = automation_session_path(self.cfg.root, task_id)
+        if not session_path.is_file():
+            self._automation_status_label.setText("У выбранной автоматизации нет сохранённой сессии для сжатия.")
+            return
+        self._automation_compact_busy = True
+        if hasattr(self, "_automation_compact_btn"):
+            self._automation_compact_btn.setEnabled(False)
+        self._automation_status_label.setText(f"Сжимаю сессию автоматизации {task_id}…")
+
+        def worker() -> None:
+            try:
+                from ..automation import compact_automation_session
+
+                cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
+                message = compact_automation_session(cfg, task_id)
+                self._automation_session_result = {"task_id": task_id, "message": message, "error": ""}
+            except Exception as exc:  # noqa: BLE001
+                self._automation_session_result = {
+                    "task_id": task_id,
+                    "message": "",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
+        threading.Thread(target=worker, daemon=True, name="mydive-settings-automation-compact").start()
+
+    def _update_automation_session_result(self) -> None:
+        payload = self._automation_session_result
+        if payload is None:
+            return
+        self._automation_session_result = None
+        self._automation_compact_busy = False
+        if hasattr(self, "_automation_compact_btn"):
+            self._automation_compact_btn.setEnabled(True)
+        label = getattr(self, "_automation_status_label", None)
+        if label is not None:
+            if payload.get("error"):
+                label.setText(f"Не удалось сжать сессию: {payload['error']}")
+            else:
+                label.setText(str(payload.get("message") or "Сессия сжата."))
+        self._refresh_automations()
+
     def _build_about_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -1531,8 +2413,11 @@ class SettingsDialog(QDialog):
         text.setWordWrap(True)
         text.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(text)
+        guide_btn = QPushButton("Открыть инструкцию для пользователя", tab)
+        guide_btn.clicked.connect(self._open_guide)
+        layout.addWidget(guide_btn)
         layout.addStretch(1)
-        self.tabs.addTab(tab, "О программе")
+        self._add_tab(tab, "О программе")
 
     # --- collect & save -------------------------------------------------
     def _collect(self) -> tuple[dict[str, Any], dict[str, str]]:
@@ -1610,7 +2495,7 @@ class SettingsDialog(QDialog):
         tts_sections["sapi"] = {"voice": self._data_of(sapi["voice"])}
         piper = self._tts_pages["piper"]
         tts_sections["piper"] = {
-            "voice": self._data_of(piper["voice"]),
+            "voice": self._text_of(piper["voice"]),
             "model_dir": self._text_of(piper["model_dir"]),
             "device": self._data_of(piper["device"]),
             "length_scale": round(float(piper["length_scale"].value()), 3),
@@ -1635,6 +2520,50 @@ class SettingsDialog(QDialog):
             "model": self._text_of(openrouter_page["model"]),
         }
         updates["images"] = images_sections
+
+        sync_active = self._data_of(self._sync_combo)
+        sync_files: list[str] = []
+        if self._sync_file_memory.isChecked():
+            sync_files.append("memory")
+        if self._sync_file_skills.isChecked():
+            sync_files.append("skills")
+        sync_section: dict[str, Any] = {
+            "active": sync_active,
+            "on_startup": bool(self._sync_on_startup.isChecked()),
+            "on_change": bool(self._sync_on_change.isChecked()),
+            "interval_minutes": int(self._sync_interval.value()),
+            "files": sync_files,
+            "folder": {
+                "folder_path": self._sync_pages["folder"]["folder_path"].text().strip(),
+            },
+            "webdav": {
+                "base_url": self._text_of(self._sync_pages["webdav"]["base_url"]),
+                "remote_dir": self._sync_pages["webdav"]["remote_dir"].text().strip(),
+                "username": self._sync_pages["webdav"]["username"].text().strip(),
+                "password_env": self._sync_pages["webdav"]["password_env"].text().strip(),
+                "timeout_s": int(self._sync_pages["webdav"]["timeout_s"].value()),
+            },
+            "s3": {
+                "endpoint": self._text_of(self._sync_pages["s3"]["endpoint"]),
+                "bucket": self._sync_pages["s3"]["bucket"].text().strip(),
+                "prefix": self._sync_pages["s3"]["prefix"].text().strip(),
+                "region": self._sync_pages["s3"]["region"].text().strip(),
+                "access_key_env": self._sync_pages["s3"]["access_key_env"].text().strip(),
+                "secret_key_env": self._sync_pages["s3"]["secret_key_env"].text().strip(),
+                "session_token_env": self._sync_pages["s3"]["session_token_env"].text().strip(),
+                "path_style": bool(self._sync_pages["s3"]["path_style"].isChecked()),
+                "timeout_s": int(self._sync_pages["s3"]["timeout_s"].value()),
+            },
+            "git": {
+                "repo_url": self._sync_pages["git"]["repo_url"].text().strip(),
+                "repo_dir": self._text_of(self._sync_pages["git"]["repo_dir"]),
+                "remote": self._sync_pages["git"]["remote"].text().strip(),
+                "branch": self._sync_pages["git"]["branch"].text().strip(),
+                "remote_dir": self._sync_pages["git"]["remote_dir"].text().strip(),
+                "timeout_s": int(self._sync_pages["git"]["timeout_s"].value()),
+            },
+        }
+        updates["sync"] = sync_section
 
         aliases = [a.strip() for a in self._wake_aliases.text().split(",") if a.strip()]
         updates["wake"] = {
@@ -1677,6 +2606,11 @@ class SettingsDialog(QDialog):
                 env_updates[env_name] = text
                 section = updates.setdefault(category, {}).setdefault(provider, {})
                 section["api_key_env"] = env_name
+        for env_edit, secret_edit in self._sync_secret_fields:
+            env_name = env_edit.text().strip()
+            secret = secret_edit.text().strip()
+            if env_name and secret:
+                env_updates[env_name] = secret
         return updates, env_updates
 
     @staticmethod
@@ -1717,6 +2651,25 @@ class SettingsDialog(QDialog):
                     return "Выберите модель и Base URL для генерации изображений через OpenRouter."
         if not updates["wake"]["vosk"].get("phrase"):
             return "Укажите кодовое слово для пробуждения."
+        sync = updates.get("sync", {})
+        sync_active = str(sync.get("active", "local") or "local")
+        if sync_active != "local":
+            if not sync.get("files"):
+                return "Выберите, что синхронизировать: память и/или навыки."
+            if sync_active == "folder":
+                if not str(sync.get("folder", {}).get("folder_path", "") or "").strip():
+                    return "Укажите папку для хранения памяти и навыков."
+            elif sync_active == "webdav":
+                if not str(sync.get("webdav", {}).get("base_url", "") or "").strip():
+                    return "Укажите Base URL сервера WebDAV."
+            elif sync_active == "s3":
+                if not str(sync.get("s3", {}).get("endpoint", "") or "").strip():
+                    return "Укажите Endpoint S3-хранилища."
+                if not str(sync.get("s3", {}).get("bucket", "") or "").strip():
+                    return "Укажите Bucket S3-хранилища."
+            elif sync_active == "git":
+                if not str(sync.get("git", {}).get("repo_url", "") or "").strip():
+                    return "Укажите URL Git-репозитория для синхронизации."
         hotkey_spec = str(updates.get("desktop", {}).get("pause_hotkey", "") or "").strip()
         if hotkey_spec:
             try:
@@ -1728,6 +2681,60 @@ class SettingsDialog(QDialog):
         if aliases and phrase_norm not in aliases:
             updates["wake"]["vosk"]["aliases"] = [phrase_norm] + [a for a in aliases if a != phrase_norm]
         return None
+
+    @staticmethod
+    def _normalize_edit_lines(text: str) -> list[str]:
+        result: list[str] = []
+        for raw in str(text or "").splitlines():
+            item = " ".join(raw.split()).strip()
+            if item.startswith(("- ", "* ")):
+                item = item[2:].strip()
+            if item and item not in result:
+                result.append(item)
+        return result
+
+    def _apply_memory_edits(self) -> None:
+        try:
+            new_cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
+            new_paths = resolve_store_paths(new_cfg)
+            old_paths = self._initial_store_paths
+            for doc, key in (("memory", "memory.md"), ("skills", "skills.md")):
+                old = old_paths.get(doc)
+                new = new_paths.get(doc)
+                if old and new and str(old) != str(new) and not new.exists() and old.is_file():
+                    try:
+                        new.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(old, new)
+                    except OSError:
+                        pass
+            memory_lines = self._normalize_edit_lines(self._memory_edit.toPlainText())
+            skill_lines = self._normalize_edit_lines(self._skills_edit.toPlainText())
+            changed: list[str] = []
+            if memory_lines != list(self._initial_memory):
+                MemoryStore(new_paths["memory"]).replace(memory_lines)
+                changed.append("memory")
+            if skill_lines != list(self._initial_skills):
+                SkillStore(new_paths["skills"]).replace(skill_lines)
+                changed.append("skills")
+            self.cfg = new_cfg
+            self._initial_store_paths = new_paths
+            self._initial_memory = MemoryStore(new_paths["memory"]).load()
+            self._initial_skills = SkillStore(new_paths["skills"]).load()
+            if hasattr(self, "_memory_paths_label"):
+                self._memory_paths_label.setText(
+                    f"Память: {new_paths['memory']}\nНавыки: {new_paths['skills']}"
+                )
+            if changed and bool(new_cfg.get("sync.on_change", True)):
+                from ..sync import schedule_document_push
+
+                for doc in changed:
+                    schedule_document_push(new_cfg, doc)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                "Настройки MyDive",
+                f"Не удалось сохранить память/навыки:\n{exc}",
+            )
 
     def accept(self) -> None:  # noqa: D401 - Qt override
         updates, env_updates = self._collect()
@@ -1746,7 +2753,11 @@ class SettingsDialog(QDialog):
         try:
             set_autostart(bool(self._autostart.isChecked()), self.config_path)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Настройки MyDive", f"Настройки сохранены, но не удалось изменить автозапуск:\n{exc}")
+            QMessageBox.warning(
+                self,
+                "Настройки MyDive",
+                f"Настройки сохранены, но не удалось обновить автозапуск:\n{exc}",
+            )
         if str(updates.get("stt", {}).get("active", "")) == "local_whisper":
             model = str(updates["stt"]["local_whisper"].get("model") or "")
             root = getattr(self, "_whisper_download_root", None)
@@ -1754,17 +2765,23 @@ class SettingsDialog(QDialog):
                 state = whisper_download_state(root, model)
                 if state.get("state") in {"missing", "error"}:
                     start_whisper_download(root, model)
-        self._whisper_timer.stop()
-        image_timer = getattr(self, "_image_timer", None)
-        if image_timer is not None:
-            image_timer.stop()
-        super().accept()
+        self._apply_memory_edits()
+        self._save_status_label.setText("Настройки сохранены. Окно можно закрыть или продолжить редактирование.")
+        self.settings_saved.emit()
+
+    def _stop_timers(self) -> None:
+        for name in (
+            "_whisper_timer",
+            "_image_timer",
+            "_piper_timer",
+            "_sync_timer",
+            "_children_timer",
+            "_automation_timer",
+        ):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
 
     def done(self, result: int) -> None:  # noqa: D401 - Qt override
-        timer = getattr(self, "_whisper_timer", None)
-        if timer is not None:
-            timer.stop()
-        image_timer = getattr(self, "_image_timer", None)
-        if image_timer is not None:
-            image_timer.stop()
+        self._stop_timers()
         super().done(result)

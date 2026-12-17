@@ -34,6 +34,7 @@ class AutomationTask:
     interval_minutes: int = 60
     speak: bool = True
     enabled: bool = True
+    persist_session: bool = True
     last_run: str | None = None
     next_run: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -50,6 +51,7 @@ class AutomationTask:
             interval_minutes=int(data.get("interval_minutes") or 60),
             speak=bool(data.get("speak", True)),
             enabled=bool(data.get("enabled", True)),
+            persist_session=bool(data.get("persist_session", True)),
             last_run=(str(data["last_run"]) if data.get("last_run") else None),
             next_run=(str(data["next_run"]) if data.get("next_run") else None),
             created_at=str(data.get("created_at") or datetime.now().isoformat(timespec="seconds")),
@@ -114,6 +116,209 @@ def describe_next(task: AutomationTask) -> str:
         return "Выполнено/выключено"
     dt = _parse_dt(task.next_run)
     return dt.strftime("%d.%m.%Y %H:%M:%S") if dt else "—"
+
+
+_ACTIVE_RUNS_LOCK = threading.Lock()
+_ACTIVE_RUNS: dict[tuple[str, str], "AutomationRun"] = {}
+
+
+@dataclass
+class AutomationRun:
+    root: str
+    task_id: str
+    title: str
+    started_at: str
+    agent: Any = None
+    cancelled: bool = False
+
+    def request_cancel(self) -> None:
+        self.cancelled = True
+        agent = self.agent
+        if agent is not None and hasattr(agent, "request_cancel"):
+            try:
+                agent.request_cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def info(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "title": self.title,
+            "started_at": self.started_at,
+            "cancelled": bool(self.cancelled),
+        }
+
+
+def _root_key(root: str | Path) -> str:
+    try:
+        return str(Path(root).expanduser().resolve())
+    except OSError:
+        return str(Path(root).expanduser())
+
+
+def register_automation_run(root: str | Path, task_id: str, title: str) -> AutomationRun:
+    run = AutomationRun(
+        root=_root_key(root),
+        task_id=str(task_id),
+        title=str(title or ""),
+        started_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    with _ACTIVE_RUNS_LOCK:
+        _ACTIVE_RUNS[(run.root, run.task_id)] = run
+    return run
+
+
+def unregister_automation_run(run: AutomationRun) -> None:
+    with _ACTIVE_RUNS_LOCK:
+        current = _ACTIVE_RUNS.get((run.root, run.task_id))
+        if current is run:
+            _ACTIVE_RUNS.pop((run.root, run.task_id), None)
+
+
+def list_active_automation_runs(root: str | Path | None = None) -> list[dict[str, Any]]:
+    wanted = _root_key(root) if root is not None else None
+    with _ACTIVE_RUNS_LOCK:
+        runs = [
+            run
+            for (run_root, _tid), run in _ACTIVE_RUNS.items()
+            if wanted is None or run_root == wanted
+        ]
+    return [run.info() for run in sorted(runs, key=lambda r: (r.started_at, r.task_id))]
+
+
+def cancel_automation_run(root: str | Path | None, task_id: str) -> bool:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    key_root = _root_key(root) if root is not None else None
+    found: list[AutomationRun] = []
+    with _ACTIVE_RUNS_LOCK:
+        for (run_root, run_id), run in _ACTIVE_RUNS.items():
+            if run_id == tid and (key_root is None or run_root == key_root):
+                found.append(run)
+    for run in found:
+        run.request_cancel()
+    return bool(found)
+
+
+def cancel_all_automation_runs(root: str | Path | None = None) -> list[str]:
+    wanted = _root_key(root) if root is not None else None
+    with _ACTIVE_RUNS_LOCK:
+        runs = [
+            run
+            for (run_root, _tid), run in _ACTIVE_RUNS.items()
+            if wanted is None or run_root == wanted
+        ]
+    for run in runs:
+        run.request_cancel()
+    return [run.task_id for run in runs]
+
+
+def automation_session_dir(root: str | Path) -> Path:
+    return Path(root).expanduser() / ".mydive" / "automations"
+
+
+def automation_session_path(root: str | Path, task_id: str) -> Path:
+    return automation_session_dir(root) / f"{task_id}.json"
+
+
+def automation_session_info(
+    root: str | Path,
+    task_id: str,
+    *,
+    context_window_tokens: int = 1000000,
+    compact_at_ratio: float = 0.7,
+) -> dict[str, Any]:
+    """Return status information for a per-automation persistent session."""
+    from .context import estimate_context_tokens
+
+    path = automation_session_path(root, task_id)
+    limit = max(1, int(context_window_tokens or 1000000))
+    base: dict[str, Any] = {
+        "task_id": task_id,
+        "exists": False,
+        "path": str(path),
+        "messages": 0,
+        "tokens": 0,
+        "limit": limit,
+        "ratio": 0.0,
+        "percent": 0.0,
+        "compact_at_ratio": float(compact_at_ratio),
+        "has_summary": False,
+        "saved_at": "",
+        "error": "",
+    }
+    if not path.is_file():
+        return base
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        base["error"] = f"{type(exc).__name__}: {exc}"
+        return base
+    if not isinstance(data, dict):
+        return base
+    messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+    summary = str(data.get("compacted_summary") or "")
+    estimate_messages: list[dict[str, Any]] = []
+    if summary:
+        estimate_messages.append({"role": "system", "content": summary})
+    for message in messages:
+        if isinstance(message, dict):
+            estimate_messages.append(message)
+    try:
+        tokens = int(estimate_context_tokens(estimate_messages))
+    except Exception:  # noqa: BLE001
+        tokens = 0
+    ratio = tokens / float(limit)
+    base.update(
+        {
+            "exists": True,
+            "messages": len(messages),
+            "tokens": tokens,
+            "ratio": ratio,
+            "percent": round(min(ratio, 9.999) * 100.0, 1),
+            "has_summary": bool(summary),
+            "saved_at": str(data.get("saved_at") or ""),
+        }
+    )
+    return base
+
+
+def reset_automation_session(root: str | Path, task_id: str) -> bool:
+    """Delete the saved session for an automation task; returns True if a file existed."""
+    path = automation_session_path(root, task_id)
+    removed = False
+    for candidate in (path, path.with_name(path.name + ".tmp")):
+        try:
+            if candidate.is_file():
+                candidate.unlink()
+                removed = True
+        except OSError:
+            pass
+    return removed
+
+
+def compact_automation_session(cfg: Any, task_id: str) -> str:
+    """Manually compact a saved automation session using the configured LLM."""
+    path = automation_session_path(cfg.root, task_id)
+    if not path.is_file():
+        raise ValueError("У автоматизации ещё нет сохранённой сессии.")
+    from .app import build_agent
+
+    ratio = float(cfg.get("automation.compact_at_ratio", 0.7) or 0.7)
+    agent = build_agent(
+        cfg,
+        persist_session=False,
+        session_path=path,
+        compact_at_ratio=ratio,
+    )
+    try:
+        return str(agent.compact_context() or "Сессия сжата.")
+    finally:
+        try:
+            agent.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class AutomationStore:
@@ -208,6 +413,8 @@ class AutomationStore:
             target.speak = bool(changes["speak"])
         if "enabled" in changes and changes["enabled"] is not None:
             target.enabled = bool(changes["enabled"])
+        if "persist_session" in changes and changes["persist_session"] is not None:
+            target.persist_session = bool(changes["persist_session"])
         if target.schedule_type == "once" and _parse_dt(target.run_at) is None:
             raise ValueError("run_at is required for once tasks")
         nxt = compute_next_run(target, now)

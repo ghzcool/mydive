@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 380" width="900" height="380">
+<rect width="900" height="380" rx="22" fill="#eef5fb"/>
+<rect x="55" y="140" width="250" height="100" rx="20" fill="#1f5f99"/><text x="180" y="183" text-anchor="middle" font-family="Segoe UI, Arial" font-size="23" fill="#fff">Главная сессия</text><text x="180" y="214" text-anchor="middle" font-family="Segoe UI, Arial" font-size="17" fill="#d7ebff">говорит с вами</text>
+<rect x="555" y="35" width="290" height="78" rx="16" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/><circle cx="590" cy="74" r="10" fill="#2f9d8d"/><text x="615" y="70" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">Поиск в интернете</text><text x="615" y="96" font-family="Segoe UI, Arial" font-size="16" fill="#4d5d6c">выполняется…</text>
+<rect x="555" y="150" width="290" height="78" rx="16" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/><circle cx="590" cy="189" r="10" fill="#e2a23b"/><text x="615" y="185" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">Генерация картинки</text><text x="615" y="211" font-family="Segoe UI, Arial" font-size="16" fill="#4d5d6c">выполняется…</text>
+<rect x="555" y="265" width="290" height="78" rx="16" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/><circle cx="590" cy="304" r="10" fill="#5aa9ff"/><text x="615" y="300" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">Работа с файлами</text><text x="615" y="326" font-family="Segoe UI, Arial" font-size="16" fill="#4d5d6c">выполняется…</text>
+<path d="M310 175 C360 175 370 74 548 74" stroke="#2f9d8d" stroke-width="4" fill="none" marker-end="url(#a)"/>
+<path d="M310 190 L548 190" stroke="#e2a23b" stroke-width="4" fill="none" marker-end="url(#a)"/>
+<path d="M310 205 C360 205 370 304 548 304" stroke="#5aa9ff" stroke-width="4" fill="none" marker-end="url(#a)"/>
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4d5d6c"/></marker></defs>
+<path d="M640 115 C640 135 500 145 320 160" stroke="#1f5f99" stroke-width="4" fill="none" stroke-dasharray="8 7"/>
+<text x="455" y="138" text-anchor="middle" font-family="Segoe UI, Arial" font-size="17" fill="#1f5f99">результат</text>
+<text x="450" y="372" text-anchor="middle" font-family="Segoe UI, Arial" font-size="18" fill="#4d5d6c">Задачи идут параллельно, а главная сессия свободна для новых команд</text>
+</svg>

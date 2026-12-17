@@ -1,0 +1,393 @@
+"""Tests for overlay groups, persistence, scrolling, video and website blocks."""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox")
+pytest.importorskip("PySide6")
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from mydive.tools.overlay import OverlayTool  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    return app
+
+
+def test_overlay_groups_assign_filter_hide_show_clear(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        game1 = manager.show(kind="text", text="Счёт", group="игры", x=10, y=10, width=200, height=100)
+        game2 = manager.show(kind="text", text="Жизни", group="игры", x=30, y=30, width=200, height=100)
+        recipe = manager.show(kind="text", text="Рецепт", group="рецепт", x=50, y=50, width=200, height=100)
+        plain = manager.show(kind="text", text="Без группы", x=70, y=70, width=200, height=100)
+        qapp.processEvents()
+        assert game1["group"] == "игры" and recipe["group"] == "рецепт" and plain["group"] == ""
+        # Group is invisible metadata: it must not appear in the title.
+        assert "игры" not in manager._blocks[game1["id"]].title_text()
+        groups = {entry["group"]: entry for entry in manager.list_groups()}
+        assert groups["игры"]["count"] == 2 and groups["игры"]["visible"] == 2
+        assert groups["рецепт"]["count"] == 1
+        assert [b["id"] for b in manager.list_blocks(group="игры")] == [game1["id"], game2["id"]]
+
+        hidden = manager.hide_group(group="игры")
+        assert hidden["hidden"] == 2
+        assert not manager._blocks[game1["id"]].isVisible()
+        assert not manager._blocks[game2["id"]].isVisible()
+        assert manager._blocks[recipe["id"]].isVisible()
+        shown = manager.show_group(group="игры")
+        assert shown["shown"] == 2
+        assert all(b["visible"] for b in manager.list_blocks(group="игры"))
+
+        # Tool actions use the same group operations.
+        tool = OverlayTool({"_overlay": manager})
+        assert '"hidden": 2' in tool.run(action="hide_group", group="игры").text
+        assert '"shown": 2' in tool.run(action="show_group", group="игры").text
+        listed_groups = tool.run(action="list_groups").text
+        assert "игры" in listed_groups and "рецепт" in listed_groups
+        assert '"group": "игры"' in tool.run(action="list", group="игры").text
+        # clear by group removes only that group's blocks.
+        cleared = tool.run(action="clear", group="рецепт").text
+        assert '"removed": 1' in cleared
+        ids = {b["id"] for b in manager.list_blocks()}
+        assert recipe["id"] not in ids and game1["id"] in ids and game2["id"] in ids
+        # assigning a new group updates an existing block
+        updated = manager.update(block_id=plain["id"], group="новое")
+        assert updated["group"] == "новое"
+    finally:
+        manager.close_all()
+
+
+def test_overlay_scroll_tool_actions(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        long_html = "<p>" + ("Очень длинный текст для проверки прокрутки. " * 60) + "</p>"
+        info = manager.show(kind="text", html=long_html, x=20, y=20, width=320, height=160)
+        qapp.processEvents()
+        assert info["scroll_max"] > 0 and info["scroll_value"] == 0
+        tool = OverlayTool({"_overlay": manager})
+        down = tool.run(action="scroll", id=info["id"], direction="down", amount=120)
+        assert not down.is_error
+        data = __import__("json").loads(down.text)
+        assert data["scroll_value"] == 120
+        assert data["scroll_max"] > 120
+        bottom = __import__("json").loads(
+            tool.run(action="scroll", id=info["id"], direction="bottom").text
+        )
+        assert bottom["scroll_value"] == bottom["scroll_max"]
+        half = __import__("json").loads(
+            tool.run(action="scroll", id=info["id"], percent=50).text
+        )
+        assert abs(half["scroll_value"] - round(half["scroll_max"] * 0.5)) <= 1
+        top = __import__("json").loads(tool.run(action="scroll", id=info["id"], direction="top").text)
+        assert top["scroll_value"] == 0
+        got = __import__("json").loads(tool.run(action="get", id=info["id"]).text)
+        assert "scroll_value" in got and "scroll_max" in got
+    finally:
+        manager.close_all()
+
+
+def test_overlay_persistence_restores_blocks_groups_and_visibility(qapp, tmp_path: Path):
+    from PIL import Image
+
+    from mydive.desktop.overlay import OverlayManager
+
+    image_path = tmp_path / "pic.png"
+    Image.new("RGB", (120, 80), "blue").save(image_path)
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        first = manager.show(
+            kind="text",
+            block_id="note",
+            html="<b>Сохрани меня</b>",
+            title="Заголовок",
+            group="игры",
+            x=40,
+            y=50,
+            width=300,
+            height=180,
+            background="#202830",
+            opacity=0.8,
+            border=False,
+        )
+        second = manager.show(
+            kind="image",
+            block_id="pic",
+            image_path=str(image_path),
+            group="рецепт",
+            x=500,
+            y=120,
+            width=260,
+            height=220,
+            header=False,
+        )
+        manager.hide(block_id=second["id"])
+        # simulate user drag/resize
+        window = manager._blocks["note"]
+        window.move(60, 70)
+        window.resize(340, 200)
+        window.geometry_changed.emit()
+        qapp.processEvents()
+        assert first["group"] == "игры"
+    finally:
+        manager.close_all()
+    state_file = tmp_path / ".mydive" / "overlays.json"
+    assert state_file.is_file()
+
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        blocks = {b["id"]: b for b in restored.list_blocks()}
+        assert set(blocks) == {"note", "pic"}
+        note = blocks["note"]
+        assert note["kind"] == "text" and note["group"] == "игры" and note["visible"] is True
+        assert note["border"] is False and note["header"] is True
+        assert note["title"].endswith("Заголовок")
+        assert (note["x"], note["y"], note["width"], note["height"]) == (60, 70, 340, 200)
+        assert "Сохрани меня" in restored.get(block_id="note")["html"]
+        pic = blocks["pic"]
+        assert pic["kind"] == "image" and pic["group"] == "рецепт" and pic["visible"] is False
+        assert pic["header"] is False
+        assert Path(pic["image_path"]).is_file()
+        assert restored.get(block_id="pic")["group"] == "рецепт"
+        # hidden group remains hidden until show_group
+        restored.show_group(group="рецепт")
+        assert restored.get(block_id="pic")["visible"] is True
+    finally:
+        restored.close_all()
+
+
+def test_overlay_video_controls_and_fading_hud(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import HEADER_HEIGHT, OverlayManager
+
+    video_file = tmp_path / "clip.mp4"
+    video_file.write_bytes(b"fake-video")
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        info = manager.show(
+            kind="video",
+            block_id="vid",
+            video_path=str(video_file),
+            autoplay=False,
+            loop=True,
+            volume=50,
+            x=100,
+            y=100,
+            width=400,
+            height=260,
+        )
+        qapp.processEvents()
+        assert info["kind"] == "video" and info["video_path"] == str(video_file.resolve())
+        assert info["loop"] is True and info["volume"] == 50 and info["fullscreen"] is False
+        assert "remaining" in info and "remaining_text" in info and "position_text" in info
+        window = manager._blocks["vid"]
+
+        tool = OverlayTool({"_overlay": manager})
+        vol = __import__("json").loads(tool.run(action="video", id="vid", video_action="volume", volume=30).text)
+        assert vol["volume"] == 30
+        muted = __import__("json").loads(tool.run(action="video", id="vid", video_action="mute").text)
+        assert muted["muted"] is True and muted["video_action"] == "mute"
+        muted2 = __import__("json").loads(tool.run(action="video", id="vid", video_action="mute").text)
+        assert muted2["muted"] is False
+        seek = __import__("json").loads(
+            tool.run(action="video", id="vid", video_action="seek", position=12.5).text
+        )
+        assert "position" in seek and "remaining" in seek
+        hud = window._video_view.hud_state()
+        assert hud["icon"] == "forward" and hud["icon_alpha"] > 0
+        assert hud["progress_alpha"] > 0
+        status = __import__("json").loads(tool.run(action="video", id="vid", video_action="status").text)
+        assert status["video_action"] == "status" and status["remaining_text"].count(":") == 1
+        fs = __import__("json").loads(
+            tool.run(action="video", id="vid", video_action="fullscreen", fullscreen=True).text
+        )
+        assert fs["fullscreen"] is True
+        # Fullscreen temporarily hides header and border for edge-to-edge video.
+        assert window.show_header() is False and window.show_border() is False
+        assert window._content_margins() == (0, 0, window.width(), window.height())
+        fs2 = __import__("json").loads(
+            tool.run(action="video", id="vid", video_action="fullscreen", fullscreen=False).text
+        )
+        assert fs2["fullscreen"] is False
+        assert window.show_header() is True and window.show_border() is True
+        # Explicit border=false stays off and persists with the block.
+        borderless = manager.update(block_id="vid", border=False)
+        qapp.processEvents()
+        assert borderless["border"] is False and window.show_border() is False
+        assert window._content_margins() == (0, HEADER_HEIGHT, window.width(), window.height() - HEADER_HEIGHT)
+        manager.update(block_id="vid", border=True)
+
+        # Fade-out: force the hold periods into the past and tick the HUD timers.
+        view = window._video_view
+        view.show_action_icon("play", hold_ms=1000, fade_ms=200)
+        view.show_progress(50, 100, hold_ms=1000)
+        view._icon_hold_until = time.monotonic() - 1
+        view._progress_hold_until = time.monotonic() - 1
+        view._last_tick = time.monotonic() - 0.15
+        view._tick()
+        assert view.hud_state()["icon_alpha"] < 1.0
+        assert view.hud_state()["progress_alpha"] < 1.0
+        for _ in range(10):
+            view._last_tick = time.monotonic() - 0.3
+            view._tick()
+        assert view.hud_state()["icon_alpha"] == 0.0
+        assert view.hud_state()["progress_alpha"] == 0.0
+        assert view.hud_state()["icon"] == ""
+
+        # Scroll does not apply to video blocks.
+        with pytest.raises(ValueError):
+            manager.scroll(block_id="vid", direction="down")
+    finally:
+        manager.close_all()
+
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        blocks = restored.list_blocks()
+        assert any(b["id"] == "vid" and b["kind"] == "video" for b in blocks)
+    finally:
+        restored.close_all()
+
+
+def test_overlay_preserves_physical_size_across_monitor_dpi(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(kind="text", text="dpi", x=20, y=20, width=300, height=200)
+        qapp.processEvents()
+        window = manager._blocks[info["id"]]
+        dpr = window._current_dpr()
+        # Simulate starting on a 100% monitor with a 300x200 physical block.
+        window._last_dpr = 1.0
+        window._physical_size = (300, 200)
+        window._dpi_guard = True
+        window.resize(300, 200)
+        window._dpi_guard = False
+        window._handle_dpi_change(1.5)
+        assert (window.width(), window.height()) == (200, 133)
+        assert window._physical_size == (300, 200)
+        # Moving back to 100% restores the same physical size (300x200).
+        window._handle_dpi_change(1.0)
+        assert (window.width(), window.height()) == (300, 200)
+        # A real user resize updates the remembered physical size for the current DPI.
+        if abs(dpr - 1.0) < 0.001:
+            window.resize(360, 240)
+            qapp.processEvents()
+            assert window._physical_size == (360, 240)
+        # A runaway/oversized geometry is clamped to the screen dimensions.
+        window.resize(20000, 20000)
+        qapp.processEvents()
+        max_w, max_h = window._max_logical_size()
+        assert window.width() <= max_w and window.height() <= max_h
+    finally:
+        manager.close_all()
+
+
+def test_overlay_restore_clamps_corrupted_huge_geometry(qapp, tmp_path: Path):
+    import json
+
+    from PySide6.QtGui import QGuiApplication
+
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        manager.show(kind="text", text="safe", x=10, y=10, width=200, height=120)
+    finally:
+        manager.close_all()
+    state_path = tmp_path / ".mydive" / "overlays.json"
+    data = json.loads(state_path.read_text(encoding="utf-8"))
+    data["blocks"][0]["width"] = 500000
+    data["blocks"][0]["height"] = 500000
+    data["blocks"][0]["x"] = 999999
+    data["blocks"][0]["y"] = 999999
+    state_path.write_text(json.dumps(data), encoding="utf-8")
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        blocks = restored.list_blocks()
+        assert len(blocks) == 1
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.geometry()
+            assert blocks[0]["width"] <= geo.width()
+            assert blocks[0]["height"] <= geo.height()
+    finally:
+        restored.close_all()
+
+
+def test_overlay_web_block_navigation_and_js(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    page1 = tmp_path / "one.html"
+    page1.write_text(
+        "<!doctype html><html><head><title>One</title></head><body><h1 id='title'>One</h1><input id='name' value=''><button id='ok'>OK</button></body></html>",
+        encoding="utf-8",
+    )
+    page2 = tmp_path / "two.html"
+    page2.write_text("<!doctype html><html><body><h1>Two</h1></body></html>", encoding="utf-8")
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        info = manager.show(
+            kind="web",
+            block_id="site",
+            url=str(page1),
+            width=500,
+            height=400,
+            x=80,
+            y=80,
+        )
+        qapp.processEvents()
+        assert info["kind"] == "web" and info["url"].startswith("file://")
+        window = manager._blocks["site"]
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            status_now = window.web_status()
+            if status_now.get("web_title") == "One" and not status_now.get("loading"):
+                break
+            time.sleep(0.02)
+        qapp.processEvents()
+        tool = OverlayTool({"_overlay": manager})
+        js = __import__("json").loads(tool.run(action="web", id="site", web_action="run_js", script="1 + 2").text)
+        assert js["js_result"] == 3
+        filled = __import__("json").loads(
+            tool.run(action="web", id="site", web_action="fill", selector="#name", text="Павел").text
+        )
+        assert filled["js_result"]["ok"] is True
+        value = __import__("json").loads(
+            tool.run(action="web", id="site", web_action="run_js", script="document.querySelector('#name').value").text
+        )
+        assert value["js_result"] == "Павел"
+        zoomed = __import__("json").loads(tool.run(action="web", id="site", web_action="zoom", zoom=1.5).text)
+        assert abs(float(zoomed["zoom"]) - 1.5) < 0.01
+        nav = __import__("json").loads(
+            tool.run(action="web", id="site", web_action="navigate", url=str(page2)).text
+        )
+        assert nav["url"].endswith("two.html")
+        assert nav["web_action"] == "navigate"
+        status = __import__("json").loads(tool.run(action="web", id="site", web_action="status").text)
+        assert "can_go_back" in status and "web_title" in status
+    finally:
+        manager.close_all()
+
+    # Persistence of a web block restores its URL.
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        blocks = {b["id"]: b for b in restored.list_blocks()}
+        assert "site" in blocks and blocks["site"]["kind"] == "web"
+        assert blocks["site"]["url"].endswith("two.html") or "two.html" in blocks["site"]["url"]
+    finally:
+        restored.close_all()

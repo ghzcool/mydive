@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 HEADER = "# MyDive persistent memory"
 SKILLS_HEADER = "# MyDive learned skills"
@@ -11,9 +12,21 @@ SKILLS_HEADER = "# MyDive learned skills"
 class MemoryStore:
     """Read/write important facts and preferences that survive sessions and compaction."""
 
-    def __init__(self, path: str | Path, header: str = HEADER):
+    def __init__(self, path: str | Path, header: str = HEADER, on_change: Callable[[], None] | None = None):
         self.path = Path(path).expanduser()
         self.header = header
+        self.on_change = on_change
+
+    def set_on_change(self, callback: Callable[[], None] | None) -> None:
+        self.on_change = callback
+
+    def _notify_change(self) -> None:
+        if self.on_change is None:
+            return
+        try:
+            self.on_change()
+        except Exception:  # noqa: BLE001 - sync hooks must not break memory writes
+            pass
 
     def load(self) -> list[str]:
         if not self.path.is_file():
@@ -34,6 +47,17 @@ class MemoryStore:
         lines = [self.header, ""]
         lines.extend(f"- {item}" for item in items)
         self.path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        self._notify_change()
+
+    def replace(self, items: list[str]) -> list[str]:
+        """Replace the whole list with normalized unique entries."""
+        cleaned: list[str] = []
+        for raw in items:
+            item = " ".join(str(raw or "").split()).strip()
+            if item and item not in cleaned:
+                cleaned.append(item)
+        self._write(cleaned)
+        return cleaned
 
     def save(self, text: str) -> int:
         item = " ".join(str(text or "").split()).strip()

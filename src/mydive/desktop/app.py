@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QPoint, QSettings, QTimer, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QPoint, QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..automation import AutomationScheduler, AutomationTask
+from ..child_sessions import ChildSessionManager
 from ..config import Config
 from ..logging_setup import setup_logging
 from ..resources import DEFAULT_MANIFEST_URL, fetch_manifest, resource_status, sync_resources
@@ -122,6 +123,7 @@ class _Bridge(QObject):
     update_result = Signal(object)
     update_downloaded = Signal(object)
     resources_result = Signal(object)
+    emergency_requested = Signal(str)
 
 
 class DesktopController(QObject):
@@ -152,6 +154,8 @@ class DesktopController(QObject):
         self._resources_busy = False
         self._update_notified_version = ""
         self._automation_scheduler: AutomationScheduler | None = None
+        self._automation_locks: dict[str, threading.Lock] = {}
+        self._automation_locks_guard = threading.Lock()
         self.bridge = _Bridge(self)
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
@@ -172,7 +176,22 @@ class DesktopController(QObject):
         except Exception as exc:  # noqa: BLE001 - bridge is optional; tool can report details
             self.activity.add(f"[browser-bridge] not started: {exc}")
 
-        self.overlay = OverlayManager(root=self.cfg.root, on_change=self.activity.add)
+        self.overlay = OverlayManager(
+            root=self.cfg.root,
+            on_change=self.activity.add,
+            persist=True,
+        )
+        self.web_server = None
+        try:
+            from ..webui import DEFAULT_WEBUI_PORT, get_webui_server
+
+            self.web_server = get_webui_server(
+                self.cfg.root,
+                port=int(self.cfg.get("tools.webui.port", DEFAULT_WEBUI_PORT) or DEFAULT_WEBUI_PORT),
+            )
+            self.activity.add(f"[webui] local pages server listening on {self.web_server.base_url}")
+        except Exception as exc:  # noqa: BLE001 - web pages are optional
+            self.activity.add(f"[webui] server not started: {exc}")
         self.indicator = IndicatorWindow()
         self.tray = QSystemTrayIcon(self)
         self._build_actions()
@@ -200,7 +219,14 @@ class DesktopController(QObject):
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
         self.bridge.resources_result.connect(self._on_resources_result)
+        self.bridge.emergency_requested.connect(self._on_emergency_requested)
 
+        self.child_manager = ChildSessionManager(
+            self.cfg,
+            overlay=self.overlay,
+            on_report=self._on_child_session_report,
+            on_log=self.activity.add,
+        )
         self.service = AssistantService(
             self.cfg,
             on_state=lambda state, detail="": self.bridge.state_changed.emit(state, detail),
@@ -219,6 +245,9 @@ class DesktopController(QObject):
             on_context_action=self.bridge.context_action.emit,
             on_ready=self.bridge.ready.emit,
             overlay=self.overlay,
+            child_manager=self.child_manager,
+            webui_server=self.web_server,
+            on_emergency=lambda action: self.bridge.emergency_requested.emit(action),
         )
 
         self._apply_indicator_preferences()
@@ -228,6 +257,20 @@ class DesktopController(QObject):
         self._start_hotkey()
         self._apply_state("waiting_wake", "", initial=True)
         self.service.start()
+        try:
+            from ..sync import schedule_startup_sync
+
+            schedule_startup_sync(self.cfg, on_log=self.activity.add)
+        except Exception:  # noqa: BLE001
+            pass
+        self._quitting = False
+        self._service_watchdog = QTimer(self)
+        self._service_watchdog.setInterval(2000)
+        self._service_watchdog.timeout.connect(self._check_service_alive)
+        self._service_watchdog.start()
+        self._sync_timer = QTimer(self)
+        self._sync_timer.timeout.connect(self._run_periodic_sync)
+        self._apply_sync_timer()
         self._heartbeat_timer = QTimer(self)
         self._heartbeat_timer.setInterval(300000)
         self._heartbeat_timer.timeout.connect(self._heartbeat)
@@ -249,6 +292,109 @@ class DesktopController(QObject):
             self._resources_timer.start()
         if show_settings:
             QTimer.singleShot(300, self.open_settings)
+
+    # --- emergency actions ----------------------------------------------
+    @_guard_slot
+    def _on_emergency_requested(self, action: str) -> None:
+        op = str(action or "").strip().lower()
+        self.activity.add(f"[emergency] {op} requested")
+        if op == "restart":
+            self.emergency_restart()
+        elif op == "shutdown":
+            self.emergency_shutdown()
+        else:
+            try:
+                self.service.request_emergency("stop_all")
+            except Exception:  # noqa: BLE001
+                pass
+
+    @_guard_slot
+    def emergency_shutdown(self) -> None:
+        self.activity.add("[emergency] shutting down MyDive")
+        self.quit()
+
+    @_guard_slot
+    def emergency_restart(self) -> None:
+        self.activity.add("[emergency] restarting MyDive")
+        try:
+            self._launch_self_after_delay()
+        except Exception:  # noqa: BLE001
+            write_crash_log("[emergency] restart launch failed: " + traceback.format_exc())
+        self.quit()
+
+    def _launch_self_after_delay(self, delay_ms: int = 1200) -> None:
+        import subprocess
+
+        exe = str(sys.executable)
+        args = ""
+        if not getattr(sys, "frozen", False):
+            args = f'-m mydive desktop --config "{self.config_path}"'
+        exe_q = exe.replace("'", "''")
+        script = f"Start-Sleep -Milliseconds {int(delay_ms)}; Start-Process -FilePath '{exe_q}'"
+        if args:
+            args_q = args.replace("'", "''")
+            script += f" -ArgumentList '{args_q}'"
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script],
+            creationflags=flags,
+            close_fds=True,
+        )
+
+    # --- service liveness -----------------------------------------------
+    def _check_service_alive(self) -> None:
+        if getattr(self, "_quitting", False):
+            return
+        try:
+            if self.service.is_running:
+                return
+            state = self.indicator.state()
+            if state == "error":
+                return
+            self.activity.add("[desktop] voice service stopped unexpectedly; restarting")
+            self._apply_state("waiting_wake", "", initial=False)
+            self.service.cfg = self.cfg
+            self.service.start()
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] voice service watchdog error: {exc}")
+
+    # --- background sync ------------------------------------------------
+    def _apply_sync_timer(self) -> None:
+        timer = getattr(self, "_sync_timer", None)
+        if timer is None:
+            return
+        timer.stop()
+        active = str(self.cfg.get("sync.active", "local") or "local").strip().lower()
+        if active in {"", "local", "none", "folder"}:
+            return
+        minutes = float(self.cfg.get("sync.interval_minutes", 10) or 10)
+        timer.setInterval(max(60000, int(minutes * 60000)))
+        timer.start()
+
+    def _run_periodic_sync(self) -> None:
+        active = str(self.cfg.get("sync.active", "local") or "local").strip().lower()
+        if active in {"", "local", "none", "folder"}:
+            return
+        try:
+            from ..sync import schedule_startup_sync
+
+            schedule_startup_sync(self.cfg, on_log=self.activity.add, force=True)
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[sync] periodic sync failed: {exc}")
+
+    # --- child sessions -------------------------------------------------
+    def _on_child_session_report(self, text: str, info: Any) -> None:
+        try:
+            sid = info.get("id") if isinstance(info, dict) else ""
+            self.activity.add(f"[child-session] {sid} reported back to parent session")
+        except Exception:  # noqa: BLE001
+            pass
+        service = getattr(self, "service", None)
+        if service is not None:
+            try:
+                service.enqueue_parent_event(text)
+            except Exception:  # noqa: BLE001
+                write_crash_log("[child-session] enqueue parent report failed: " + traceback.format_exc())
 
     # --- resources (models) update, separate from app updates ----------
     @_guard_slot
@@ -341,24 +487,63 @@ class DesktopController(QObject):
         ).start()
 
     def _execute_automation(self, task: AutomationTask) -> None:
+        from ..automation import (
+            automation_session_path,
+            register_automation_run,
+            unregister_automation_run,
+        )
+
+        run = None
         try:
             cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
+            run = register_automation_run(cfg.root, task.id, task.title)
             print(f"[automation] running {task.id} «{task.title}»: {task.prompt}", flush=True)
+            from ..agent import TaskCancelled
             from ..app import build_agent
 
-            agent = build_agent(
-                cfg,
-                persist_session=False,
-                notify=lambda text: print(f"[notification] {text}", flush=True),
-                overlay=getattr(self, "overlay", None),
-            )
-            try:
-                answer = agent.run(task.prompt)
-            finally:
+            with self._automation_locks_guard:
+                task_lock = self._automation_locks.get(task.id)
+                if task_lock is None:
+                    task_lock = threading.Lock()
+                    self._automation_locks[task.id] = task_lock
+            cancelled = False
+            answer = ""
+            with task_lock:
+                if run.cancelled:
+                    print(f"[automation] {task.id} cancelled before start", flush=True)
+                    return
+                session_path = (
+                    automation_session_path(cfg.root, task.id)
+                    if bool(getattr(task, "persist_session", True))
+                    else None
+                )
+                agent = build_agent(
+                    cfg,
+                    persist_session=False,
+                    session_path=session_path,
+                    compact_at_ratio=float(cfg.get("automation.compact_at_ratio", 0.7) or 0.7),
+                    notify=lambda text: print(f"[notification] {text}", flush=True),
+                    overlay=getattr(self, "overlay", None),
+                    child_manager=getattr(self, "child_manager", None),
+                    webui_server=getattr(self, "web_server", None),
+                )
+                run.agent = agent
+                if run.cancelled:
+                    agent.request_cancel()
                 try:
-                    agent.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                    answer = agent.run(task.prompt)
+                except TaskCancelled:
+                    cancelled = True
+                    answer = ""
+                finally:
+                    try:
+                        agent.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    run.agent = None
+            if cancelled or run.cancelled:
+                print(f"[automation] {task.id} cancelled by user", flush=True)
+                return
             print(f"[automation] {task.title}: {answer}", flush=True)
             self.bridge.notification.emit(f"{task.title}: {answer}"[:300])
             if task.speak and answer:
@@ -374,6 +559,10 @@ class DesktopController(QObject):
             tb = traceback.format_exc()
             write_crash_log(f"[automation {task.id}] {tb}")
             print(f"[automation] failed: {tb.splitlines()[-1]}", flush=True)
+        finally:
+            if run is not None:
+                unregister_automation_run(run)
+
 
     # --- GitHub updates -------------------------------------------------
     def _auto_check_updates(self) -> None:
@@ -577,13 +766,25 @@ class DesktopController(QObject):
         return self._icons[color]
 
     def _build_actions(self) -> None:
-        self.header_action = QAction("MyDive — Жду «Алиса»", self)
+        self.header_action = QAction("MyDive - ждёт «компьютер»", self)
         self.header_action.setEnabled(False)
-        self.context_action = QAction("Контекст сессии: 0%", self)
+        self.context_action = QAction("Заполнение контекста: 0%", self)
         self.context_action.setEnabled(False)
 
         self.settings_action = QAction("Настройки…", self)
-        self.settings_action.triggered.connect(self.open_settings)
+        self.settings_action.triggered.connect(lambda: self.open_settings())
+
+        self.memory_action = QAction("Память и навыки…", self)
+        self.memory_action.triggered.connect(lambda: self.open_settings(tab="memory"))
+
+        self.sync_action = QAction("Синхронизация…", self)
+        self.sync_action.triggered.connect(lambda: self.open_settings(tab="sync"))
+
+        self.children_action = QAction("Дочерние сессии…", self)
+        self.children_action.triggered.connect(lambda: self.open_settings(tab="children"))
+
+        self.guide_action = QAction("Инструкция", self)
+        self.guide_action.triggered.connect(self.open_guide)
 
         self.log_action = QAction("Журнал…", self)
         self.log_action.triggered.connect(self.open_log)
@@ -605,7 +806,7 @@ class DesktopController(QObject):
         self.hidden_browser_action.setCheckable(True)
         self.hidden_browser_action.setChecked(bool(self.cfg.get("tools.browser.headless", True)))
         self.hidden_browser_action.setToolTip(
-            "Свой браузер MyDive для веб-задач работает скрытно; видимые ссылки и видео открываются в вашем браузере."
+            "Скрывать собственный браузер MyDive для фоновых задач; чтобы включить видимый браузер, снимите галочку."
         )
         self.hidden_browser_action.toggled.connect(self._set_hidden_browser)
 
@@ -615,30 +816,20 @@ class DesktopController(QObject):
         self.quit_action = QAction("Выход", self)
         self.quit_action.triggered.connect(self.quit)
 
-    def _build_menu(self) -> None:
-        self.menu = QMenu()
-        self.menu.addAction(self.header_action)
-        self.menu.addAction(self.context_action)
-        self.menu.addSeparator()
-        self.menu.addAction(self.settings_action)
-        self.menu.addAction(self.log_action)
-        self.menu.addAction(self.logs_folder_action)
-        self.menu.addAction(self.update_action)
-        self.menu.addAction(self.resources_action)
-        self.menu.addAction(self.toggle_indicator_action)
-        self.menu.addAction(self.hidden_browser_action)
-        self.menu.addAction(self.pause_action)
-        self.menu.addSeparator()
-        self.menu.addAction(self.quit_action)
-
-    def _show_indicator_menu(self, global_pos: QPoint) -> None:
-        menu = QMenu()
+    def _populate_menu(self, menu: QMenu) -> None:
         menu.addAction(self.header_action)
         menu.addAction(self.context_action)
         menu.addSeparator()
         menu.addAction(self.settings_action)
+        menu.addAction(self.memory_action)
+        menu.addAction(self.sync_action)
+        menu.addAction(self.children_action)
         menu.addAction(self.log_action)
         menu.addAction(self.logs_folder_action)
+        menu.addAction(self.guide_action)
+        overlay_menu = QMenu("Блоки на экране", menu)
+        overlay_menu.aboutToShow.connect(lambda m=overlay_menu: self._refresh_overlay_menu(m))
+        menu.addMenu(overlay_menu)
         menu.addAction(self.update_action)
         menu.addAction(self.resources_action)
         menu.addAction(self.toggle_indicator_action)
@@ -646,6 +837,74 @@ class DesktopController(QObject):
         menu.addAction(self.pause_action)
         menu.addSeparator()
         menu.addAction(self.quit_action)
+
+    def _refresh_overlay_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        try:
+            counts = self.overlay.block_counts()
+            groups = self.overlay.list_groups()
+        except Exception as exc:  # noqa: BLE001
+            action = menu.addAction(f"Блоки недоступны: {exc}")
+            action.setEnabled(False)
+            return
+        total = int(counts.get("total", 0))
+        visible = int(counts.get("visible", 0))
+        hidden = int(counts.get("hidden", 0))
+        label = menu.addAction(f"Блоков: {total} (видно {visible}, скрыто {hidden})")
+        label.setEnabled(False)
+        menu.addSeparator()
+        show_all = menu.addAction("Показать все блоки")
+        show_all.setEnabled(total > 0 and hidden > 0)
+        show_all.triggered.connect(lambda: self._overlay_menu_action("show_all"))
+        hide_all = menu.addAction("Скрыть все блоки")
+        hide_all.setEnabled(visible > 0)
+        hide_all.triggered.connect(lambda: self._overlay_menu_action("hide_all"))
+        clear_all = menu.addAction("Закрыть все блоки")
+        clear_all.setEnabled(total > 0)
+        clear_all.triggered.connect(lambda: self._overlay_menu_action("clear_all"))
+        if groups:
+            menu.addSeparator()
+            group_menu = QMenu("Группы блоков", menu)
+            for entry in groups:
+                name = str(entry.get("group") or "")
+                if not name:
+                    continue
+                sub = QMenu(f"{name} ({entry.get('visible', 0)}/{entry.get('count', 0)})", group_menu)
+                show_action = sub.addAction("Показать группу")
+                show_action.setEnabled(int(entry.get("visible", 0)) < int(entry.get("count", 0)))
+                show_action.triggered.connect(lambda _checked=False, g=name: self._overlay_menu_action("show_group", g))
+                hide_action = sub.addAction("Скрыть группу")
+                hide_action.setEnabled(int(entry.get("visible", 0)) > 0)
+                hide_action.triggered.connect(lambda _checked=False, g=name: self._overlay_menu_action("hide_group", g))
+                clear_action = sub.addAction("Закрыть группу")
+                clear_action.triggered.connect(lambda _checked=False, g=name: self._overlay_menu_action("clear_group", g))
+                group_menu.addMenu(sub)
+            menu.addMenu(group_menu)
+
+    def _overlay_menu_action(self, action: str, group: str = "") -> None:
+        try:
+            if action == "show_all":
+                self.overlay.show_all()
+            elif action == "hide_all":
+                self.overlay.hide()
+            elif action == "clear_all":
+                self.overlay.clear()
+            elif action == "show_group":
+                self.overlay.show_group(group=group)
+            elif action == "hide_group":
+                self.overlay.hide_group(group=group)
+            elif action == "clear_group":
+                self.overlay.clear(group=group)
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[overlay] menu action {action} failed: {exc}")
+
+    def _build_menu(self) -> None:
+        self.menu = QMenu()
+        self._populate_menu(self.menu)
+
+    def _show_indicator_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu()
+        self._populate_menu(menu)
         menu.exec(global_pos)
 
     # --- state / events -------------------------------------------------
@@ -828,6 +1087,8 @@ class DesktopController(QObject):
             )
         else:
             self.activity.add("[desktop] no running assistant to stop")
+            if not self.service.is_running:
+                self._check_service_alive()
 
     @_guard_slot
     def clear_context(self) -> None:
@@ -884,31 +1145,82 @@ class DesktopController(QObject):
         )
 
     @_guard_slot
-    def open_settings(self) -> None:
+    def open_guide(self) -> None:
+        try:
+            from ..guide import open_user_guide
+
+            if not open_user_guide(None):
+                self.activity.add("[desktop] user guide not found")
+                self.tray.showMessage(
+                    "MyDive - Инструкция",
+                    "Не удалось открыть инструкцию: файл docs/user_guide/index.html не найден.",
+                    self._icon("error"),
+                    6000,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] failed to open guide: {exc}")
+
+    @_guard_slot
+    def _apply_settings_saved(self) -> None:
+        try:
+            self.cfg = Config.load(self.config_path)
+            try:
+                self.child_manager.cfg = self.cfg
+            except Exception:  # noqa: BLE001
+                pass
+            self._apply_indicator_preferences()
+            self._start_hotkey()
+            self._apply_sync_timer()
+            self.service.restart(self.cfg)
+            try:
+                from ..sync import schedule_startup_sync
+
+                schedule_startup_sync(self.cfg, on_log=self.activity.add, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self.pause_action.setText("Пауза")
+            self.tray.showMessage(
+                "MyDive",
+                "Настройки сохранены. Перезапускаю помощника.",
+                self._icon("waiting_wake"),
+                3000,
+            )
+            if self._dialog is not None:
+                try:
+                    self._dialog._save_status_label.setText(
+                        self._dialog._save_status_label.text() + " Помощник перезапущен."
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] applying saved settings failed: {exc}")
+            write_crash_log("[desktop] applying saved settings failed: " + traceback.format_exc())
+
+    @_guard_slot
+    def open_settings(self, tab: str | None = None) -> None:
         if self._dialog is not None and self._dialog.isVisible():
+            if tab:
+                try:
+                    self._dialog.select_tab(tab)
+                except Exception:  # noqa: BLE001
+                    pass
             self._dialog.raise_()
             self._dialog.activateWindow()
             return
         self.cfg = Config.load(self.config_path)
-        dialog = SettingsDialog(self.cfg, self.config_path)
+        dialog = SettingsDialog(
+            self.cfg,
+            self.config_path,
+            child_manager=self.child_manager,
+            initial_tab=tab,
+        )
         dialog.setWindowIcon(self._icon(self.indicator.state()))
+        dialog.settings_saved.connect(self._apply_settings_saved)
         self._dialog = dialog
         try:
-            result = dialog.exec()
+            dialog.exec()
         finally:
             self._dialog = None
-        if result == QDialog.DialogCode.Accepted:
-            self.cfg = Config.load(self.config_path)
-            self._apply_indicator_preferences()
-            self._start_hotkey()
-            self.service.restart(self.cfg)
-            self.pause_action.setText("Пауза")
-            self.tray.showMessage(
-                "MyDive",
-                "Настройки сохранены. Ассистент перезапущен.",
-                self._icon("waiting_wake"),
-                3000,
-            )
 
     @_guard_slot
     def toggle_pause(self) -> None:
@@ -980,7 +1292,10 @@ class DesktopController(QObject):
 
     @_guard_slot
     def quit(self) -> None:
+        self._quitting = True
         try:
+            if getattr(self, "_service_watchdog", None) is not None:
+                self._service_watchdog.stop()
             self.activity.add("[desktop] quit requested")
         except Exception:  # noqa: BLE001
             pass
@@ -997,6 +1312,16 @@ class DesktopController(QObject):
                 self._log_window.close()
             try:
                 self.overlay.close_all()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.child_manager.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from ..webui import stop_webui_server
+
+                stop_webui_server(self.cfg.root)
             except Exception:  # noqa: BLE001
                 pass
             self.indicator.close()
@@ -1045,6 +1370,10 @@ def run_desktop(
         f"MyDive {__version__} starting (frozen={bool(getattr(sys, 'frozen', False))}, pid={os.getpid()})"
     )
     atexit.register(lambda: write_crash_log("process exit (atexit)"))
+    try:
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+    except Exception:  # noqa: BLE001
+        pass
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("MyDive")
     app.setApplicationDisplayName("MyDive")

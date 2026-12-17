@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,8 @@ class SpeakTool(Tool):
         "turns with reference_audio). "
         "`speed` 0.5–2.0 where supported (not HeyGen), `model` overrides the model for this call. "
         "Audio plays immediately unless play=false; pass output_path to also save the WAV. "
+        "For an intermediate line during a long task while it keeps running, use `announce` (non-blocking) "
+        "or set background=true so playback runs in a background thread without delaying task execution. "
         "If speak delivers your entire reply to the user, finish with an empty final answer so the "
         "default voice does not repeat it."
     )
@@ -110,6 +113,10 @@ class SpeakTool(Tool):
             "play": {
                 "type": "boolean",
                 "description": "Play the synthesized audio immediately (default true).",
+            },
+            "background": {
+                "type": "boolean",
+                "description": "Play asynchronously in a background thread without blocking the current task (default false; useful for intermediate lines).",
             },
             "output_path": {
                 "type": "string",
@@ -232,6 +239,8 @@ class SpeakTool(Tool):
         play = _bool_arg(kwargs.get("play"), True)
         played = False
         playback_error = ""
+        background = _bool_arg(kwargs.get("background"), False)
+        background_error: list[str] = []
         if play:
             try:
                 player = self._get_player()
@@ -239,7 +248,17 @@ class SpeakTool(Tool):
                     begin = getattr(player, "begin", None)
                     if callable(begin):
                         begin()
-                    player.play_wav_bytes(wav)
+
+                    def _play_audio() -> None:
+                        try:
+                            player.play_wav_bytes(wav)
+                        except Exception as exc:  # noqa: BLE001
+                            background_error.append(f"{type(exc).__name__}: {exc}")
+
+                    if background:
+                        threading.Thread(target=_play_audio, daemon=True, name="mydive-speak-tool").start()
+                    else:
+                        _play_audio()
                     played = True
             except Exception as exc:  # noqa: BLE001 - playback failure should not hide synthesis info
                 playback_error = f"{type(exc).__name__}: {exc}"
@@ -265,7 +284,9 @@ class SpeakTool(Tool):
             lines.append(f"Speed: {options['speed']}")
         if turns:
             lines.append(f"Turns: {len([t for t in turns if isinstance(t, dict) and str(t.get('text', '')).strip()])}")
-        lines.append("Played aloud." if played else ("Playback skipped." if not play else f"Playback failed ({playback_error})."))
+        lines.append((("Started playback in background." if background else "Played aloud.") if played else ("Playback skipped." if not play else f"Playback failed ({playback_error}).")))
+        if background_error:
+            lines.append(f"Background playback error: {background_error[-1]}")
         if saved is not None:
             lines.append(f"Saved: {saved}")
         return ToolResult(text="\n".join(lines))

@@ -64,6 +64,18 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 ; Launched even in silent installs so in-app updates (and installs run by older app versions) start the new version automatically.
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
+[InstallDelete]
+; Remove stale top-level MSVC runtime DLLs left by upgrades: newer PyInstaller bundles
+; keep CRT files under PySide6/ and in vcruntime140*.dll; a leftover old msvcp140.dll
+; in _internal mixes CRT versions and crashes bundled native tools (sd-cli/sd-server).
+Type: files; Name: "{app}\msvcp140.dll"
+Type: files; Name: "{app}\_internal\msvcp140.dll"
+Type: files; Name: "{app}\_internal\msvcp140_1.dll"
+Type: files; Name: "{app}\_internal\msvcp140_2.dll"
+Type: files; Name: "{app}\_internal\msvcp140_atomic_wait.dll"
+Type: files; Name: "{app}\_internal\msvcp140_codecvt_ids.dll"
+Type: files; Name: "{app}\_internal\concrt140.dll"
+
 [UninstallDelete]
 ; Remove bundled model files and portable ImageMagick/FFmpeg; user config.toml and .env stay in {localappdata}\MyDive.
 Type: filesandordirs; Name: "{localappdata}\MyDive\models"

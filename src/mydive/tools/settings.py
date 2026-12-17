@@ -204,8 +204,37 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "images.zimage.offload_to_cpu": _bool,
     "images.openrouter.base_url": _nonempty_str,
     "images.openrouter.model": _nonempty_str,
-    # Skills
+    # Memory and skills sync
     "skills.auto_learn": _bool,
+    "automation.compact_at_ratio": _float_range(0.3, 0.95),
+    "memory.path": _nonempty_str,
+    "skills.path": _nonempty_str,
+    "sync.active": _nonempty_str,
+    "sync.on_startup": _bool,
+    "sync.on_change": _bool,
+    "sync.interval_minutes": _int_range(1, 1440),
+    "sync.files": _aliases,
+    "sync.folder.folder_path": _string,
+    "sync.webdav.base_url": _string,
+    "sync.webdav.remote_dir": _string,
+    "sync.webdav.username": _string,
+    "sync.webdav.password_env": _string,
+    "sync.webdav.timeout_s": _float_range(5.0, 300.0),
+    "sync.s3.endpoint": _string,
+    "sync.s3.bucket": _string,
+    "sync.s3.prefix": _string,
+    "sync.s3.region": _string,
+    "sync.s3.access_key_env": _string,
+    "sync.s3.secret_key_env": _string,
+    "sync.s3.session_token_env": _string,
+    "sync.s3.path_style": _bool,
+    "sync.s3.timeout_s": _float_range(5.0, 300.0),
+    "sync.git.repo_url": _string,
+    "sync.git.repo_dir": _nonempty_str,
+    "sync.git.remote": _nonempty_str,
+    "sync.git.branch": _nonempty_str,
+    "sync.git.remote_dir": _string,
+    "sync.git.timeout_s": _float_range(5.0, 600.0),
     # Desktop
     "desktop.pause_hotkey": _hotkey,
     "desktop.indicator_width": _int_range(180, 460),
@@ -265,7 +294,12 @@ class SettingsTool(Tool):
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
         "images.zimage.runtime_dir (empty = bundled stable-diffusion.cpp runtime); images.openrouter.model; images.openrouter.base_url; images.output_dir; "
-        "skills.auto_learn (bool); "
+        "skills.auto_learn (bool); memory.path; skills.path; "
+        "sync.active (local|folder|webdav|s3|git or custom module); sync.on_startup (bool); sync.on_change (bool); "
+        "sync.interval_minutes (1-1440); sync.files (list of memory/skills); sync.folder.folder_path (direct folder storage, "
+        "e.g. a Google Drive/OneDrive/Dropbox folder); sync.webdav.base_url/remote_dir/username/password_env/timeout_s; "
+        "sync.s3.endpoint/bucket/prefix/region/access_key_env/secret_key_env/session_token_env/path_style/timeout_s; "
+        "sync.git.repo_url/repo_dir/remote/branch/remote_dir/timeout_s; "
         "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
@@ -391,6 +425,33 @@ class SettingsTool(Tool):
             },
             "skills": {
                 "auto_learn": cfg.get("skills.auto_learn", True),
+            },
+            "memory": {
+                "path": cfg.get("memory.path", ".mydive/memory.md"),
+                "skills_path": cfg.get("skills.path", ".mydive/skills.md"),
+            },
+            "automation": {
+                "path": cfg.get("automation.path", ".mydive/automations.json"),
+                "compact_at_ratio": cfg.get("automation.compact_at_ratio", 0.7),
+            },
+            "sync": {
+                "active": cfg.get("sync.active", "local"),
+                "on_startup": cfg.get("sync.on_startup", True),
+                "on_change": cfg.get("sync.on_change", True),
+                "interval_minutes": cfg.get("sync.interval_minutes", 10),
+                "files": cfg.get("sync.files", ["memory", "skills"]),
+                "folder.folder_path": cfg.get("sync.folder.folder_path", ""),
+                "webdav.base_url": cfg.get("sync.webdav.base_url", ""),
+                "webdav.remote_dir": cfg.get("sync.webdav.remote_dir", "MyDive"),
+                "webdav.username": cfg.get("sync.webdav.username", ""),
+                "webdav.password_env": cfg.get("sync.webdav.password_env", "SYNC_WEBDAV_PASSWORD"),
+                "s3.endpoint": cfg.get("sync.s3.endpoint", ""),
+                "s3.bucket": cfg.get("sync.s3.bucket", ""),
+                "s3.prefix": cfg.get("sync.s3.prefix", "mydive"),
+                "s3.region": cfg.get("sync.s3.region", "us-east-1"),
+                "git.repo_url": cfg.get("sync.git.repo_url", ""),
+                "git.branch": cfg.get("sync.git.branch", "main"),
+                "git.remote_dir": cfg.get("sync.git.remote_dir", "mydive"),
             },
             "desktop": {
                 "pause_hotkey": cfg.get("desktop.pause_hotkey", ""),

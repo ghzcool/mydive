@@ -11,22 +11,39 @@ from __future__ import annotations
 import base64
 import html as html_lib
 import io
+import json
 import re
 import threading
+import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QFrame, QTextBrowser, QWidget
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+except Exception:  # pragma: no cover - optional dependency missing in minimal setups
+    QAudioOutput = None  # type: ignore[assignment]
+    QMediaPlayer = None  # type: ignore[assignment]
+    QVideoSink = None  # type: ignore[assignment]
 
 from .activity import write_crash_log
 
 KIND_TEXT = "text"
 KIND_IMAGE = "image"
-KIND_TITLES = {KIND_TEXT: "Текст", KIND_IMAGE: "Картинка"}
-KIND_ACCENTS = {KIND_TEXT: QColor("#5aa9ff"), KIND_IMAGE: QColor("#ffb454")}
+KIND_VIDEO = "video"
+KIND_WEB = "web"
+KIND_TITLES = {KIND_TEXT: "Текст", KIND_IMAGE: "Картинка", KIND_VIDEO: "Видео", KIND_WEB: "Сайт"}
+KIND_ACCENTS = {
+    KIND_TEXT: QColor("#5aa9ff"),
+    KIND_IMAGE: QColor("#ffb454"),
+    KIND_VIDEO: QColor("#b48cff"),
+    KIND_WEB: QColor("#4fd1c5"),
+}
 DEFAULT_BACKGROUND = "#11161f"
 DEFAULT_OPACITY = 0.94
 HEADER_HEIGHT = 24
@@ -37,6 +54,7 @@ MIN_WIDTH = 80
 MIN_HEIGHT = 80
 DEFAULT_TEXT_SIZE = (420, 220)
 DEFAULT_IMAGE_SIZE = (480, 480)
+DEFAULT_STATE_PATH = ".mydive/overlays.json"
 
 _IMG_SRC_RE = re.compile(
     r"(<img\b[^>]*?\bsrc\s*=\s*)([\"'])(.*?)\2",
@@ -62,10 +80,31 @@ def normalize_kind(value: Any, default: str | None = None) -> str:
         "картинку": KIND_IMAGE,
         "изображение": KIND_IMAGE,
         "фото": KIND_IMAGE,
+        "video": KIND_VIDEO,
+        "movie": KIND_VIDEO,
+        "clip": KIND_VIDEO,
+        "ролик": KIND_VIDEO,
+        "видео": KIND_VIDEO,
+        "видеоролик": KIND_VIDEO,
+        "web": KIND_WEB,
+        "website": KIND_WEB,
+        "site": KIND_WEB,
+        "browser": KIND_WEB,
+        "webview": KIND_WEB,
+        "сайт": KIND_WEB,
+        "страница": KIND_WEB,
+        "веб": KIND_WEB,
+        "браузер": KIND_WEB,
     }
     if text in aliases:
         return aliases[text]
-    raise ValueError("kind must be 'text' (текст) or 'image' (картинка)")
+    raise ValueError("kind must be 'text' (текст), 'image' (картинка), 'video' (видео) or 'web' (сайт)")
+
+
+def normalize_group(value: Any) -> str:
+    """Normalize an optional block group name; empty string means ungrouped."""
+    text = " ".join(str(value or "").split()).strip()
+    return text[:80]
 
 
 def normalize_scroll(value: Any, default: str = "auto") -> str:
@@ -122,6 +161,245 @@ def _qimage_from_path(path: Path) -> QImage | None:
         return _qimage_from_bytes(path.read_bytes())
     except OSError:
         return None
+
+
+def _format_ms(ms: float) -> str:
+    total = max(0, int(round(float(ms or 0) / 1000.0)))
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+class _VideoView(QWidget):
+    """Paints decoded video frames plus fading action icon and progress bar HUD."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._frame: QImage | None = None
+        self._sink = QVideoSink(self) if QVideoSink is not None else None
+        if self._sink is not None:
+            self._sink.videoFrameChanged.connect(self._on_frame)
+        self._position_ms = 0
+        self._duration_ms = 0
+        self._progress_alpha = 0.0
+        self._progress_hold_until = 0.0
+        self._progress_fade_s = 0.45
+        self._icon = ""
+        self._icon_alpha = 0.0
+        self._icon_hold_until = 0.0
+        self._icon_fade_s = 0.4
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._last_tick = time.monotonic()
+
+    @property
+    def video_sink(self):
+        return self._sink
+
+    def _on_frame(self, frame: Any) -> None:
+        try:
+            if frame is None or not frame.isValid():
+                return
+            image = frame.toImage()
+            if image is not None and not image.isNull():
+                self._frame = image
+                self.update()
+        except Exception:  # noqa: BLE001 - media frame errors must not crash overlay
+            pass
+
+    def clear_frame(self) -> None:
+        self._frame = None
+        self.update()
+
+    def set_progress(self, position_ms: int | float, duration_ms: int | float) -> None:
+        self._position_ms = max(0, int(position_ms or 0))
+        self._duration_ms = max(0, int(duration_ms or 0))
+        if self._progress_alpha > 0.01:
+            self.update()
+
+    def show_progress(
+        self,
+        position_ms: int | float | None = None,
+        duration_ms: int | float | None = None,
+        *,
+        hold_ms: int = 1800,
+    ) -> None:
+        if position_ms is not None:
+            self._position_ms = max(0, int(position_ms or 0))
+        if duration_ms is not None:
+            self._duration_ms = max(0, int(duration_ms or 0))
+        self._progress_alpha = 1.0
+        self._progress_hold_until = time.monotonic() + max(0, hold_ms) / 1000.0
+        self._start_timer()
+        self.update()
+
+    def show_action_icon(self, name: str, *, hold_ms: int = 850, fade_ms: int = 400) -> None:
+        self._icon = str(name or "")
+        self._icon_alpha = 1.0
+        self._icon_hold_until = time.monotonic() + max(0, hold_ms) / 1000.0
+        self._icon_fade_s = max(0.05, fade_ms / 1000.0)
+        self._start_timer()
+        self.update()
+
+    def hud_state(self) -> dict[str, Any]:
+        return {
+            "icon": self._icon,
+            "icon_alpha": round(self._icon_alpha, 3),
+            "progress_alpha": round(self._progress_alpha, 3),
+        }
+
+    def _start_timer(self) -> None:
+        self._last_tick = time.monotonic()
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = max(0.0, min(0.2, now - self._last_tick))
+        self._last_tick = now
+        icon_active = self._icon_alpha > 0.01
+        progress_active = self._progress_alpha > 0.01
+        if icon_active and now >= self._icon_hold_until:
+            self._icon_alpha = max(0.0, self._icon_alpha - dt / self._icon_fade_s)
+            if self._icon_alpha <= 0.01:
+                self._icon_alpha = 0.0
+                self._icon = ""
+        if progress_active and now >= self._progress_hold_until:
+            self._progress_alpha = max(0.0, self._progress_alpha - dt / self._progress_fade_s)
+            if self._progress_alpha <= 0.01:
+                self._progress_alpha = 0.0
+        if self._icon_alpha <= 0.0 and self._progress_alpha <= 0.0:
+            self._timer.stop()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        try:
+            painter.fillRect(self.rect(), QColor(0, 0, 0))
+            width, height = self.width(), self.height()
+            if self._frame is not None and not self._frame.isNull() and width > 0 and height > 0:
+                frame = self._frame
+                scale = min(width / max(1, frame.width()), height / max(1, frame.height()))
+                dw = max(1, int(round(frame.width() * scale)))
+                dh = max(1, int(round(frame.height() * scale)))
+                dx = (width - dw) // 2
+                dy = (height - dh) // 2
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawImage(QRect(dx, dy, dw, dh), frame)
+            if self._progress_alpha > 0.01:
+                painter.save()
+                painter.setOpacity(self._progress_alpha)
+                margin = 14.0
+                bar_w = max(10.0, width - 2 * margin)
+                bar_h = 4.0
+                bar_y = height - 14.0
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 70))
+                painter.drawRoundedRect(QRectF(margin, bar_y, bar_w, bar_h), 2.0, 2.0)
+                ratio = 0.0
+                if self._duration_ms > 0:
+                    ratio = max(0.0, min(1.0, self._position_ms / float(self._duration_ms)))
+                fill_w = bar_w * ratio
+                if fill_w > 0.5:
+                    painter.setBrush(QColor(255, 255, 255, 235))
+                    painter.drawRoundedRect(QRectF(margin, bar_y, fill_w, bar_h), 2.0, 2.0)
+                remaining = max(0, self._duration_ms - self._position_ms)
+                if self._duration_ms > 0:
+                    painter.setPen(QColor(255, 255, 255, 225))
+                    font = QFont("Segoe UI", 8)
+                    painter.setFont(font)
+                    text = f"{_format_ms(self._position_ms)} / {_format_ms(self._duration_ms)}  (-{_format_ms(remaining)})"
+                    painter.drawText(
+                        QRectF(margin, bar_y - 20.0, bar_w, 18.0),
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                        text,
+                    )
+                painter.restore()
+            if self._icon_alpha > 0.01 and self._icon:
+                painter.save()
+                painter.setOpacity(self._icon_alpha)
+                self._draw_icon(painter, self._icon, QPointF(width / 2.0, height - 46.0))
+                painter.restore()
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _draw_icon(painter: QPainter, name: str, center: QPointF) -> None:
+        cx, cy = center.x(), center.y()
+        white = QColor(255, 255, 255, 250)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(white)
+        if name == "pause":
+            painter.drawRoundedRect(QRectF(cx - 10.0, cy - 10.0, 6.0, 20.0), 2.0, 2.0)
+            painter.drawRoundedRect(QRectF(cx + 4.0, cy - 10.0, 6.0, 20.0), 2.0, 2.0)
+            return
+        if name == "stop":
+            painter.drawRoundedRect(QRectF(cx - 9.0, cy - 9.0, 18.0, 18.0), 3.0, 3.0)
+            return
+        if name in {"forward", "backward"}:
+            sign = 1.0 if name == "forward" else -1.0
+            for offset in (-8.0, 4.0):
+                x0 = cx + sign * offset
+                points = [
+                    QPointF(x0 - sign * 7.0, cy - 9.0),
+                    QPointF(x0 - sign * 7.0, cy + 9.0),
+                    QPointF(x0 + sign * 6.0, cy),
+                ]
+                painter.drawPolygon(points)
+            return
+        if name in {"volume", "mute"}:
+            painter.drawPolygon([
+                QPointF(cx - 14.0, cy - 5.0),
+                QPointF(cx - 8.0, cy - 5.0),
+                QPointF(cx - 1.0, cy - 12.0),
+                QPointF(cx - 1.0, cy + 12.0),
+                QPointF(cx - 8.0, cy + 5.0),
+                QPointF(cx - 14.0, cy + 5.0),
+            ])
+            pen = QPen(white, 2.2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if name == "mute":
+                painter.drawLine(QPointF(cx + 4.0, cy - 6.0), QPointF(cx + 14.0, cy + 6.0))
+                painter.drawLine(QPointF(cx + 14.0, cy - 6.0), QPointF(cx + 4.0, cy + 6.0))
+            else:
+                painter.drawArc(QRectF(cx - 1.0, cy - 7.0, 12.0, 14.0), -55 * 16, 110 * 16)
+                painter.drawArc(QRectF(cx - 1.0, cy - 11.0, 20.0, 22.0), -55 * 16, 110 * 16)
+            return
+        if name in {"fullscreen", "fullscreen_exit"}:
+            pen = QPen(white, 2.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            s = 11.0
+            k = 6.0 if name == "fullscreen" else -6.0
+            for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                x = cx + sx * s
+                y = cy + sy * s
+                painter.drawLine(QPointF(x, y), QPointF(x - sx * k, y))
+                painter.drawLine(QPointF(x, y), QPointF(x, y - sy * k))
+            return
+        if name == "info":
+            pen = QPen(white, 2.4)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), 12.0, 12.0)
+            painter.setBrush(white)
+            painter.drawEllipse(QPointF(cx, cy - 5.0), 1.7, 1.7)
+            painter.drawLine(QPointF(cx, cy - 1.0), QPointF(cx, cy + 6.0))
+            return
+        # Default / "play": right-pointing white triangle.
+        painter.drawPolygon([
+            QPointF(cx - 8.0, cy - 11.0),
+            QPointF(cx - 8.0, cy + 11.0),
+            QPointF(cx + 12.0, cy),
+        ])
 
 
 class _HtmlContentView(QTextBrowser):
@@ -195,6 +473,8 @@ class OverlayWindow(QWidget):
         base_dir: Path | None = None,
         scroll_mode: str = "auto",
         show_header: bool = True,
+        show_border: bool = True,
+        group: str = "",
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -203,12 +483,15 @@ class OverlayWindow(QWidget):
         self._base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
         self._scroll_mode = normalize_scroll(scroll_mode)
         self._show_header = bool(show_header)
+        self._show_border = bool(show_border)
+        self._group = normalize_group(group)
         self._title_suffix = ""
         self._html = ""
         self._plain_text = ""
         self._image_path: Path | None = None
         self._source_image: QImage | None = None
         self._background = QColor(DEFAULT_BACKGROUND)
+        self._background_css = DEFAULT_BACKGROUND
         self._background.setAlpha(238)
         self._opacity = DEFAULT_OPACITY
         self._drag_offset: QPoint | None = None
@@ -216,6 +499,31 @@ class OverlayWindow(QWidget):
         self._resize_start_global = QPoint()
         self._resize_start_geometry = QRect()
         self._rendering = False
+        self._interaction_moved = False
+        self._last_interaction_moved = False
+        # video state
+        self._video_path = ""
+        self._media_player: Any = None
+        self._audio_output: Any = None
+        self._video_loop = False
+        self._video_volume = 100
+        self._video_muted = False
+        self._pending_position_ms: int | None = None
+        self._video_error = ""
+        # web state
+        self._web_url = ""
+        self._web_view: Any = None
+        self._web_zoom = 1.0
+        self._web_error = ""
+        # fullscreen state
+        self._is_fullscreen = False
+        self._saved_geometry: QRect | None = None
+        self._saved_header_visible: bool | None = None
+        self._saved_border_visible: bool | None = None
+        self._last_dpr = 0.0
+        self._last_screen: Any = None
+        self._physical_size: tuple[int, int] | None = None
+        self._dpi_guard = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -233,14 +541,176 @@ class OverlayWindow(QWidget):
         self._view.setGeometry(FRAME_MARGIN, HEADER_HEIGHT, 100, 100)
         self._view.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
         self._view.viewport().installEventFilter(self)
+        self._video_view = _VideoView(self)
+        self._video_view.setGeometry(FRAME_MARGIN, HEADER_HEIGHT, 100, 100)
+        self._video_view.setCursor(Qt.CursorShape.SizeAllCursor)
+        self._video_view.installEventFilter(self)
+        self._video_view.hide()
         self._apply_scroll_policy()
         self._layout_view()
+        self._update_content_visibility()
+        self._last_screen = self._current_screen()
+        self._last_dpr = self._current_dpr()
 
     def scroll_mode(self) -> str:
         return self._scroll_mode
 
     def show_header(self) -> bool:
         return self._show_header
+
+    def show_border(self) -> bool:
+        return self._show_border
+
+    def _content_margins(self) -> tuple[int, int, int, int]:
+        """Return (left, top, width, height) for content views honoring header and border."""
+        margin = FRAME_MARGIN if self._show_border else 0
+        top = HEADER_HEIGHT if self._show_header else margin
+        content_w = max(10, self.width() - 2 * margin)
+        content_h = max(10, self.height() - top - margin)
+        return margin, top, content_w, content_h
+
+    def group(self) -> str:
+        return self._group
+
+    def set_group(self, group: Any) -> None:
+        self._group = normalize_group(group)
+
+    def title_suffix(self) -> str:
+        return self._title_suffix
+
+    def background_css(self) -> str:
+        return self._background_css
+
+    def opacity(self) -> float:
+        return self._opacity
+
+    def state_geometry(self) -> QRect:
+        if self._is_fullscreen and self._saved_geometry is not None:
+            return QRect(self._saved_geometry)
+        return QRect(self.geometry())
+
+    def state_header(self) -> bool:
+        if self._is_fullscreen and self._saved_header_visible is not None:
+            return bool(self._saved_header_visible)
+        return self._show_header
+
+    def state_border(self) -> bool:
+        if self._is_fullscreen and self._saved_border_visible is not None:
+            return bool(self._saved_border_visible)
+        return self._show_border
+
+    def _current_screen(self):
+        screen = None
+        try:
+            screen = self.screen()
+        except Exception:  # noqa: BLE001
+            screen = None
+        if screen is None:
+            try:
+                screen = QGuiApplication.screenAt(self.frameGeometry().center())
+            except Exception:  # noqa: BLE001
+                screen = None
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        return screen
+
+    def _current_dpr(self) -> float:
+        screen = self._current_screen()
+        if screen is None:
+            return 1.0
+        try:
+            return max(0.5, float(screen.devicePixelRatio()))
+        except Exception:  # noqa: BLE001
+            return 1.0
+
+    def _max_logical_size(self) -> tuple[int, int]:
+        screen = self._current_screen()
+        if screen is None:
+            return (16384, 16384)
+        try:
+            geo = screen.geometry()
+            return (max(MIN_WIDTH, int(geo.width())), max(MIN_HEIGHT, int(geo.height())))
+        except Exception:  # noqa: BLE001
+            return (16384, 16384)
+
+    def _snapshot_physical_size(self) -> None:
+        dpr = self._current_dpr()
+        self._last_dpr = dpr
+        self._last_screen = self._current_screen()
+        self._physical_size = (
+            int(round(self.width() * dpr)),
+            int(round(self.height() * dpr)),
+        )
+
+    def _clamp_to_screen(self) -> bool:
+        if self._dpi_guard:
+            return False
+        max_w, max_h = self._max_logical_size()
+        new_w = max(MIN_WIDTH, min(max_w, self.width()))
+        new_h = max(MIN_HEIGHT, min(max_h, self.height()))
+        if new_w == self.width() and new_h == self.height():
+            return False
+        self._dpi_guard = True
+        try:
+            self.resize(new_w, new_h)
+        finally:
+            self._dpi_guard = False
+        return True
+
+    def _handle_dpi_change(self, new_dpr: float, screen: Any = None) -> None:
+        """Keep the physical pixel size constant when crossing monitors with a different DPI."""
+        new_dpr = max(0.5, float(new_dpr))
+        if self._dpi_guard:
+            return
+        old_dpr = self._last_dpr if self._last_dpr > 0 else new_dpr
+        if self._physical_size is None:
+            self._physical_size = (
+                max(1, int(round(self.width() * old_dpr))),
+                max(1, int(round(self.height() * old_dpr))),
+            )
+        max_w, max_h = self._max_logical_size()
+        if screen is not None:
+            try:
+                geo = screen.geometry()
+                max_w, max_h = max(MIN_WIDTH, int(geo.width())), max(MIN_HEIGHT, int(geo.height()))
+            except Exception:  # noqa: BLE001
+                pass
+        target_w = max(MIN_WIDTH, min(max_w, int(round(self._physical_size[0] / new_dpr))))
+        target_h = max(MIN_HEIGHT, min(max_h, int(round(self._physical_size[1] / new_dpr))))
+        self._dpi_guard = True
+        self._last_dpr = new_dpr
+        if screen is not None:
+            self._last_screen = screen
+        try:
+            # Always enforce screen bounds even when the DPI itself did not change.
+            if target_w != self.width() or target_h != self.height():
+                self.resize(target_w, target_h)
+        finally:
+            self._dpi_guard = False
+
+    def _sync_dpi_from_screen(self) -> None:
+        if self._dpi_guard:
+            return
+        screen = self._current_screen()
+        if self._last_screen is None:
+            self._last_screen = screen
+            self._last_dpr = self._current_dpr()
+            if self._physical_size is None:
+                self._physical_size = (
+                    int(round(self.width() * self._last_dpr)),
+                    int(round(self.height() * self._last_dpr)),
+                )
+            return
+        if screen is not self._last_screen:
+            try:
+                new_dpr = max(0.5, float(screen.devicePixelRatio())) if screen is not None else 1.0
+            except Exception:  # noqa: BLE001
+                new_dpr = 1.0
+            self._handle_dpi_change(new_dpr, screen=screen)
+            return
+        dpr = self._current_dpr()
+        if self._last_dpr > 0 and abs(dpr - self._last_dpr) >= 0.001:
+            self._handle_dpi_change(dpr, screen=screen)
 
     def _header_height(self) -> int:
         return HEADER_HEIGHT if self._show_header else 0
@@ -250,17 +720,31 @@ class OverlayWindow(QWidget):
         if value == self._show_header:
             return
         self._show_header = value
-        self._layout_view()
+        self._apply_content_layout()
         if self._image_path is not None:
             self._render_content()
         self.update()
+
+    def set_border(self, visible: bool) -> None:
+        value = bool(visible)
+        if value == self._show_border:
+            return
+        self._show_border = value
+        self._apply_content_layout()
+        if self._image_path is not None:
+            self._render_content()
+        self.update()
+
+    def _apply_content_layout(self) -> None:
+        self._layout_view()
+        self._update_content_visibility()
 
     def set_scroll_mode(self, mode: str) -> None:
         self._scroll_mode = normalize_scroll(mode)
         self._apply_scroll_policy()
 
     def _apply_scroll_policy(self) -> None:
-        if self._image_path is not None or self._scroll_mode == "never":
+        if self.kind in {KIND_VIDEO, KIND_WEB} or self._image_path is not None or self._scroll_mode == "never":
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff, enabled=False)
         elif self._scroll_mode == "always":
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn, enabled=True)
@@ -268,9 +752,107 @@ class OverlayWindow(QWidget):
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAsNeeded, enabled=True)
 
     def is_scrollable(self) -> bool:
+        if self.kind in {KIND_VIDEO, KIND_WEB}:
+            return False
         return bool(
             self._view._scroll_enabled and self._view.verticalScrollBar().maximum() > 0
         )
+
+    def scroll_state(self) -> tuple[int, int]:
+        if self.kind in {KIND_VIDEO, KIND_WEB}:
+            return 0, 0
+        bar = self._view.verticalScrollBar()
+        return int(bar.value()), int(bar.maximum())
+
+    def scroll(
+        self,
+        *,
+        direction: Any = "down",
+        amount: Any = None,
+        position: Any = None,
+        percent: Any = None,
+    ) -> dict[str, Any]:
+        """Scroll block content programmatically (HTML text/image blocks)."""
+        if self.kind == KIND_VIDEO:
+            raise ValueError("video blocks do not scroll")
+        if self.kind == KIND_WEB:
+            if self._web_view is None:
+                raise RuntimeError("web view is not available")
+            # Web pages scroll inside the embedded browser; use web action='scroll' for details.
+            delta = 0
+            page_height = 0
+            current = 0
+            viewport = max(1, int(self._web_view.height()))
+            try:
+                callback_value = self._run_web_js_sync(
+                    "JSON.stringify({y: window.scrollY || 0, h: document.documentElement.scrollHeight || 0, vh: window.innerHeight || 0})",
+                    timeout_ms=3000,
+                )
+                if isinstance(callback_value, str) and callback_value:
+                    data = json.loads(callback_value)
+                    current = int(data.get("y") or 0)
+                    page_height = int(data.get("h") or 0)
+                    viewport = max(1, int(data.get("vh") or viewport))
+            except Exception:
+                viewport = max(1, int(self._web_view.height()))
+            step = max(40, int(viewport * 0.7))
+            if position is not None:
+                target = max(0, int(float(position)))
+            elif percent is not None:
+                maximum = max(0, page_height - self._web_view.height())
+                target = int(round(maximum * max(0.0, min(100.0, float(percent))) / 100.0))
+            else:
+                direction_text = str(direction or "down").strip().lower()
+                if direction_text in {"top", "start"}:
+                    target = 0
+                elif direction_text in {"bottom", "end"}:
+                    target = max(0, page_height - self._web_view.height())
+                else:
+                    if amount is None:
+                        step_amount = step
+                    else:
+                        try:
+                            step_amount = int(float(amount))
+                        except (TypeError, ValueError):
+                            step_amount = step
+                    if direction_text in {"up", "page_up"}:
+                        delta = -abs(step_amount)
+                    else:
+                        delta = abs(step_amount)
+                    target = current + delta
+            try:
+                self._web_view.page().runJavaScript(f"window.scrollTo(0, {int(target)});")
+            except Exception:
+                pass
+            self._web_view.update()
+            return {"scroll_value": int(target), "scroll_max": max(0, page_height - self._web_view.height())}
+        bar = self._view.verticalScrollBar()
+        maximum = int(bar.maximum())
+        current = int(bar.value())
+        direction_text = str(direction or "down").strip().lower()
+        if position is not None:
+            target = int(float(position))
+        elif percent is not None:
+            target = int(round(maximum * max(0.0, min(100.0, float(percent))) / 100.0))
+        else:
+            if amount is None:
+                step = max(40, int(self._view.viewport().height() * 0.7))
+            else:
+                try:
+                    step = abs(int(float(amount)))
+                except (TypeError, ValueError):
+                    step = max(40, int(self._view.viewport().height() * 0.7))
+            if direction_text in {"top", "start"}:
+                target = 0
+            elif direction_text in {"bottom", "end"}:
+                target = maximum
+            elif direction_text in {"up", "page_up"}:
+                target = current - step
+            else:
+                target = current + step
+        target = max(0, min(maximum, int(target)))
+        bar.setValue(target)
+        return {"scroll_value": int(bar.value()), "scroll_max": maximum}
 
     # --- content -------------------------------------------------------
     def _kind_title(self) -> str:
@@ -293,6 +875,7 @@ class OverlayWindow(QWidget):
             if not color.isValid():
                 raise ValueError(f"invalid background color: {background!r}")
             self._background = color
+            self._background_css = text
             if color.alpha() == 255:
                 self._background.setAlpha(238)
         if opacity is not None:
@@ -310,7 +893,42 @@ class OverlayWindow(QWidget):
         html: str | None = None,
         text: str | None = None,
         image_path: Path | None = None,
+        video_path: str | Path | None = None,
+        url: str | None = None,
+        autoplay: bool = True,
+        loop: bool | None = None,
+        volume: float | int | None = None,
+        muted: bool | None = None,
+        position_s: float | int | None = None,
+        zoom: float | None = None,
     ) -> None:
+        if video_path is not None:
+            if self.kind != KIND_VIDEO:
+                raise ValueError("video_path is only valid for kind='video' blocks")
+            self._image_path = None
+            self._source_image = None
+            self._html = ""
+            self._plain_text = ""
+            self.set_video_source(
+                str(video_path),
+                autoplay=autoplay,
+                loop=loop,
+                volume=volume,
+                muted=muted,
+                position_s=position_s,
+            )
+            return
+        if url is not None:
+            if self.kind != KIND_WEB:
+                raise ValueError("url is only valid for kind='web' blocks")
+            self._image_path = None
+            self._source_image = None
+            self._html = ""
+            self._plain_text = ""
+            self._web_load(str(url), zoom=zoom)
+            return
+        if self.kind in {KIND_VIDEO, KIND_WEB}:
+            raise ValueError(f"kind='{self.kind}' blocks require {'video_path' if self.kind == KIND_VIDEO else 'url'}")
         if image_path is not None:
             self._image_path = Path(image_path)
             self._source_image = _qimage_from_path(self._image_path)
@@ -340,12 +958,617 @@ class OverlayWindow(QWidget):
     def image_path(self) -> str:
         return str(self._image_path) if self._image_path is not None else ""
 
+    def has_video(self) -> bool:
+        return self.kind == KIND_VIDEO and bool(self._video_path)
+
+    def video_path(self) -> str:
+        return self._video_path
+
+    def has_web(self) -> bool:
+        return self.kind == KIND_WEB
+
+    def web_url(self) -> str:
+        if self._web_view is not None:
+            try:
+                current = self._web_view.url().toString()
+                if current and current != "about:blank":
+                    return current
+            except Exception:  # noqa: BLE001
+                pass
+        return self._web_url
+
     def html_content(self) -> str:
         if self._image_path is not None:
             return f'<img src="{self._image_path.as_posix()}" />'
+        if self.kind == KIND_VIDEO:
+            return f'<video src="{self._video_path}" />'
+        if self.kind == KIND_WEB:
+            return f'<iframe src="{self._web_url}" />'
         return self._plain_text or self._html
 
+    # --- video playback ------------------------------------------------
+    def _ensure_player(self) -> Any:
+        if self._media_player is not None:
+            return self._media_player
+        if QMediaPlayer is None or QAudioOutput is None:
+            raise RuntimeError("QtMultimedia is not available; install PySide6-Addons")
+        player = QMediaPlayer(self)
+        audio = QAudioOutput(self)
+        player.setAudioOutput(audio)
+        sink = self._video_view.video_sink
+        if sink is not None:
+            player.setVideoSink(sink)
+        player.positionChanged.connect(self._on_video_position_changed)
+        player.durationChanged.connect(self._on_video_duration_changed)
+        player.mediaStatusChanged.connect(self._on_video_media_status)
+        player.errorOccurred.connect(self._on_video_error)
+        audio.setVolume(max(0.0, min(1.0, self._video_volume / 100.0)))
+        audio.setMuted(self._video_muted)
+        self._media_player = player
+        self._audio_output = audio
+        return player
+
+    def _on_video_position_changed(self, position: int) -> None:
+        duration = int(self._media_player.duration()) if self._media_player is not None else 0
+        self._video_view.set_progress(int(position), duration)
+
+    def _on_video_duration_changed(self, duration: int) -> None:
+        position = int(self._media_player.position()) if self._media_player is not None else 0
+        self._video_view.set_progress(position, int(duration))
+        if self._pending_position_ms is not None and self._media_player is not None and int(duration) > 0:
+            target = max(0, min(int(duration), int(self._pending_position_ms)))
+            self._pending_position_ms = None
+            self._media_player.setPosition(target)
+            self._video_view.set_progress(target, int(duration))
+            self._video_view.show_progress(target, int(duration))
+
+    def _on_video_media_status(self, status: Any) -> None:
+        if self._media_player is None:
+            return
+        if self._pending_position_ms is not None and status in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            duration = int(self._media_player.duration())
+            target = int(self._pending_position_ms)
+            if duration > 0:
+                target = max(0, min(duration, target))
+            self._pending_position_ms = None
+            self._media_player.setPosition(target)
+            self._video_view.set_progress(target, duration)
+            self._video_view.show_progress(target, duration)
+
+    def _on_video_error(self, error: Any, error_string: str = "") -> None:
+        try:
+            self._video_error = str(error_string or error)
+        except Exception:  # noqa: BLE001
+            self._video_error = "video playback error"
+
+    @staticmethod
+    def _video_url_from_source(source: str) -> QUrl:
+        text = str(source or "").strip()
+        if re.match(r"^(?:https?|rtsp|rtmps?|ftp)://", text, re.IGNORECASE) or text.lower().startswith("file:"):
+            return QUrl(text)
+        return QUrl.fromLocalFile(text)
+
+    def set_video_source(
+        self,
+        source: str,
+        *,
+        autoplay: bool = True,
+        loop: bool | None = None,
+        volume: float | int | None = None,
+        muted: bool | None = None,
+        position_s: float | int | None = None,
+    ) -> None:
+        player = self._ensure_player()
+        self._video_path = str(source or "").strip()
+        self._video_error = ""
+        if loop is not None:
+            self._video_loop = bool(loop)
+        if volume is not None:
+            try:
+                self._video_volume = max(0, min(100, int(round(float(volume)))))
+            except (TypeError, ValueError):
+                pass
+        if muted is not None:
+            self._video_muted = bool(muted)
+        player.stop()
+        self._video_view.clear_frame()
+        try:
+            player.setLoops(QMediaPlayer.Loops.Infinite if self._video_loop else 1)
+        except Exception:  # noqa: BLE001
+            pass
+        if self._audio_output is not None:
+            self._audio_output.setVolume(max(0.0, min(1.0, self._video_volume / 100.0)))
+            self._audio_output.setMuted(self._video_muted)
+        self._pending_position_ms = None
+        if position_s is not None:
+            try:
+                self._pending_position_ms = max(0, int(round(float(position_s) * 1000.0)))
+            except (TypeError, ValueError):
+                self._pending_position_ms = None
+        player.setSource(self._video_url_from_source(self._video_path))
+        duration = int(player.duration()) if player is not None else 0
+        pos_ms = self._pending_position_ms or 0
+        self._video_view.set_progress(pos_ms, duration)
+        self._video_view.show_progress(pos_ms, duration)
+        self._update_content_visibility()
+        self._layout_view()
+        if autoplay:
+            player.play()
+            self._video_view.show_action_icon("play")
+        elif self._pending_position_ms is not None and player is not None:
+            try:
+                player.setPosition(self._pending_position_ms)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def configure_video(
+        self,
+        *,
+        loop: bool | None = None,
+        volume: float | int | None = None,
+        muted: bool | None = None,
+        autoplay: bool | None = None,
+        position: float | int | None = None,
+    ) -> dict[str, Any]:
+        player = self._ensure_player()
+        if loop is not None:
+            self._video_loop = bool(loop)
+            try:
+                player.setLoops(QMediaPlayer.Loops.Infinite if self._video_loop else 1)
+            except Exception:  # noqa: BLE001
+                pass
+        if volume is not None or muted is not None:
+            if volume is not None:
+                try:
+                    self._video_volume = max(0, min(100, int(round(float(volume)))))
+                except (TypeError, ValueError):
+                    pass
+            if muted is not None:
+                self._video_muted = bool(muted)
+            if self._audio_output is not None:
+                self._audio_output.setVolume(max(0.0, min(1.0, self._video_volume / 100.0)))
+                self._audio_output.setMuted(self._video_muted)
+        if position is not None:
+            self.video_control("seek", position=position)
+        if autoplay is True:
+            self.video_control("play")
+        elif autoplay is False:
+            self.video_control("pause")
+        return self.video_status()
+
+    def video_status(self) -> dict[str, Any]:
+        player = self._media_player
+        playing = False
+        paused = False
+        position_ms = 0
+        duration_ms = 0
+        if player is not None:
+            try:
+                state = player.playbackState()
+                playing = state == QMediaPlayer.PlaybackState.PlayingState
+                paused = state == QMediaPlayer.PlaybackState.PausedState
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                position_ms = int(player.position())
+            except Exception:  # noqa: BLE001
+                position_ms = 0
+            try:
+                duration_ms = int(player.duration())
+            except Exception:  # noqa: BLE001
+                duration_ms = 0
+        volume = self._video_volume
+        muted = self._video_muted
+        if self._audio_output is not None:
+            try:
+                volume = int(round(float(self._audio_output.volume()) * 100.0))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                muted = bool(self._audio_output.isMuted())
+            except Exception:  # noqa: BLE001
+                pass
+        remaining_ms = max(0, duration_ms - position_ms) if duration_ms > 0 else 0
+        ratio = (position_ms / float(duration_ms)) if duration_ms > 0 else 0.0
+        return {
+            "video_path": self._video_path,
+            "playing": bool(playing),
+            "paused": bool(paused),
+            "position": round(position_ms / 1000.0, 2),
+            "duration": round(duration_ms / 1000.0, 2),
+            "remaining": round(remaining_ms / 1000.0, 2),
+            "position_text": _format_ms(position_ms),
+            "duration_text": _format_ms(duration_ms),
+            "remaining_text": _format_ms(remaining_ms),
+            "progress": round(max(0.0, min(1.0, ratio)), 4),
+            "volume": max(0, min(100, int(volume))),
+            "muted": bool(muted),
+            "fullscreen": bool(self._is_fullscreen),
+            "loop": bool(self._video_loop),
+            "video_error": self._video_error,
+        }
+
+    @staticmethod
+    def _parse_time_value(value: Any) -> float | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        text = str(value).strip().replace(",", ".")
+        if ":" in text:
+            parts = text.split(":")
+            try:
+                numbers = [float(part) for part in parts]
+            except ValueError:
+                return None
+            total = 0.0
+            for number in numbers:
+                total = total * 60.0 + number
+            return total
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    def _video_show_hud(self, icon: str) -> None:
+        player = self._media_player
+        pos = int(player.position()) if player is not None else 0
+        dur = int(player.duration()) if player is not None else 0
+        self._video_view.set_progress(pos, dur)
+        self._video_view.show_progress(pos, dur)
+        self._video_view.show_action_icon(icon)
+
+    def video_control(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        op = str(action or "status").strip().lower()
+        if self.kind != KIND_VIDEO:
+            raise ValueError(f"block '{self.block_id}' is not a video block")
+        player = self._ensure_player()
+        if op in {"play", "resume"}:
+            player.play()
+            self._video_show_hud("play")
+        elif op == "pause":
+            player.pause()
+            self._video_show_hud("pause")
+        elif op in {"toggle", "play_pause"}:
+            if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                player.pause()
+                self._video_show_hud("pause")
+            else:
+                player.play()
+                self._video_show_hud("play")
+        elif op == "stop":
+            player.stop()
+            self._pending_position_ms = None
+            self._video_show_hud("stop")
+        elif op in {"seek", "seek_to", "seek_by", "seek_relative"}:
+            duration_ms = max(0, int(player.duration()))
+            current_ms = max(0, int(player.position()))
+            target_ms: int | None = None
+            percent = kwargs.get("percent")
+            if percent is not None:
+                try:
+                    pct = max(0.0, min(100.0, float(percent)))
+                except (TypeError, ValueError):
+                    pct = 0.0
+                if op in {"seek_by", "seek_relative"}:
+                    target_ms = current_ms + int(round(duration_ms * pct / 100.0))
+                else:
+                    target_ms = int(round(duration_ms * pct / 100.0))
+            else:
+                raw = kwargs.get("position", kwargs.get("seconds", kwargs.get("delta", kwargs.get("value"))))
+                seconds = self._parse_time_value(raw)
+                if seconds is None:
+                    raise ValueError("seek requires 'position'/'seconds', 'delta' for seek_by, or 'percent'")
+                if op in {"seek_by", "seek_relative"}:
+                    target_ms = current_ms + int(round(seconds * 1000.0))
+                else:
+                    target_ms = int(round(seconds * 1000.0))
+            if duration_ms > 0:
+                target_ms = max(0, min(duration_ms, int(target_ms)))
+            else:
+                target_ms = max(0, int(target_ms))
+            self._pending_position_ms = None
+            if duration_ms <= 0:
+                self._pending_position_ms = target_ms
+            player.setPosition(target_ms)
+            self._video_view.set_progress(target_ms, duration_ms)
+            icon = "forward" if target_ms >= current_ms else "backward"
+            self._video_show_hud(icon)
+        elif op in {"volume", "set_volume"}:
+            raw = kwargs.get("volume", kwargs.get("level", kwargs.get("value")))
+            if raw is None:
+                raise ValueError("volume action requires 'volume' (0-100)")
+            try:
+                level = max(0, min(100, int(round(float(raw)))))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid volume: {raw!r}") from exc
+            self._video_volume = level
+            if self._audio_output is not None:
+                self._audio_output.setVolume(level / 100.0)
+                self._audio_output.setMuted(self._video_muted)
+            self._video_show_hud("mute" if self._video_muted else "volume")
+        elif op in {"mute", "unmute", "toggle_mute"}:
+            raw_mute = kwargs.get("mute")
+            if op == "unmute":
+                muted = False
+            elif op == "mute":
+                muted = (not self._video_muted) if raw_mute is None else bool(raw_mute)
+            elif raw_mute is None:
+                muted = not self._video_muted
+            else:
+                muted = bool(raw_mute)
+            self._video_muted = muted
+            if self._audio_output is not None:
+                self._audio_output.setMuted(muted)
+            self._video_show_hud("mute" if muted else "volume")
+        elif op in {"fullscreen", "fullscreen_toggle"}:
+            raw_fs = kwargs.get("fullscreen")
+            enable = (not self._is_fullscreen) if raw_fs is None else bool(raw_fs)
+            self._set_fullscreen(enable)
+            self._video_show_hud("fullscreen" if enable else "fullscreen_exit")
+        elif op in {"status", "info"}:
+            self._video_show_hud("info")
+        else:
+            raise ValueError(f"Unsupported video action: {action}")
+        self._layout_view()
+        self.update()
+        return self.video_status()
+
+    def _set_fullscreen(self, enable: bool) -> None:
+        enable = bool(enable)
+        if enable == self._is_fullscreen:
+            return
+        if enable:
+            self._saved_geometry = QRect(self.geometry())
+            self._saved_header_visible = self._show_header
+            self._saved_border_visible = self._show_border
+            self._is_fullscreen = True
+            self._show_header = False
+            self._show_border = False
+            self._apply_content_layout()
+            screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                self.setGeometry(screen.geometry())
+            self.raise_()
+        else:
+            self._is_fullscreen = False
+            if self._saved_header_visible is not None:
+                self._show_header = self._saved_header_visible
+            if self._saved_border_visible is not None:
+                self._show_border = self._saved_border_visible
+            self._apply_content_layout()
+            if self._saved_geometry is not None:
+                self.setGeometry(self._saved_geometry)
+            self._saved_geometry = None
+            self._saved_header_visible = None
+            self._saved_border_visible = None
+        self.update()
+
+    # --- embedded website ----------------------------------------------
+    def _ensure_web_view(self) -> Any:
+        if self._web_view is not None:
+            return self._web_view
+        try:
+            from PySide6.QtWebEngineCore import QWebEngineSettings
+            from PySide6.QtWebEngineWidgets import QWebEngineView
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise RuntimeError("QtWebEngine is not available; install PySide6-WebEngine") from exc
+        view = QWebEngineView(self)
+        try:
+            settings = view.settings()
+            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.ScrollAnimatorEnabled, True)
+        except Exception:  # noqa: BLE001
+            pass
+        view.loadStarted.connect(lambda: setattr(self, "_web_loading", True))
+        view.loadFinished.connect(self._on_web_load_finished)
+        view.urlChanged.connect(self._on_web_url_changed)
+        view.titleChanged.connect(self._on_web_title_changed)
+        view.installEventFilter(self)
+        view.setZoomFactor(self._web_zoom)
+        self._web_view = view
+        self._web_loading = False
+        self._web_title = ""
+        return view
+
+    def _on_web_load_finished(self, ok: bool) -> None:
+        self._web_loading = False
+        if not ok:
+            self._web_error = "page failed to load"
+
+    def _on_web_url_changed(self, url: QUrl) -> None:
+        value = url.toString()
+        if value:
+            self._web_url = value
+
+    def _on_web_title_changed(self, title: str) -> None:
+        self._web_title = str(title or "")
+
+    def _web_load(self, url: str, zoom: float | None = None) -> None:
+        view = self._ensure_web_view()
+        self._web_url = str(url or "").strip()
+        self._web_error = ""
+        if zoom is not None:
+            try:
+                self._web_zoom = max(0.25, min(3.0, float(zoom)))
+            except (TypeError, ValueError):
+                pass
+            try:
+                view.setZoomFactor(self._web_zoom)
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_content_visibility()
+        self._layout_view()
+        try:
+            view.setUrl(QUrl(self._web_url))
+        except Exception as exc:  # noqa: BLE001
+            self._web_error = str(exc)
+
+    @staticmethod
+    def _parse_js_json(value: Any) -> Any:
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except Exception:  # noqa: BLE001
+                return value
+        return value
+
+    def _run_web_js_sync(self, script: str, timeout_ms: int = 5000) -> Any:
+        view = self._ensure_web_view()
+        loop = QEventLoop(self)
+        holder: dict[str, Any] = {"done": False, "value": None, "error": None}
+
+        def callback(value: Any) -> None:
+            holder["value"] = value
+            holder["done"] = True
+            try:
+                if loop.isRunning():
+                    loop.quit()
+            except Exception:  # noqa: BLE001
+                pass
+
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        try:
+            view.page().runJavaScript(str(script), callback)
+        except Exception as exc:  # noqa: BLE001
+            timer.deleteLater()
+            raise RuntimeError(f"JavaScript failed: {exc}") from exc
+        if not holder["done"]:
+            timer.start(max(100, int(timeout_ms)))
+            loop.exec()
+        timer.stop()
+        timer.deleteLater()
+        if not holder["done"]:
+            raise TimeoutError("JavaScript did not finish in time")
+        return holder["value"]
+
+    def web_status(self) -> dict[str, Any]:
+        can_back = False
+        can_forward = False
+        zoom = self._web_zoom
+        if self._web_view is not None:
+            try:
+                history = self._web_view.history()
+                can_back = bool(history.canGoBack())
+                can_forward = bool(history.canGoForward())
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                zoom = float(self._web_view.zoomFactor())
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "url": self.web_url(),
+            "web_title": str(getattr(self, "_web_title", "")),
+            "loading": bool(getattr(self, "_web_loading", False)),
+            "can_go_back": can_back,
+            "can_go_forward": can_forward,
+            "zoom": round(zoom, 3),
+            "web_error": self._web_error,
+        }
+
+    def web_control(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        op = str(action or "status").strip().lower()
+        if self.kind != KIND_WEB:
+            raise ValueError(f"block '{self.block_id}' is not a web block")
+        view = self._ensure_web_view()
+        result: dict[str, Any] = {}
+        if op in {"navigate", "load", "open", "goto"}:
+            url = kwargs.get("url", kwargs.get("value"))
+            if not url:
+                raise ValueError("navigate requires 'url'")
+            self._web_load(str(url), zoom=kwargs.get("zoom"))
+        elif op in {"back", "go_back"}:
+            try:
+                view.back()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"back failed: {exc}") from exc
+        elif op in {"forward", "go_forward"}:
+            try:
+                view.forward()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"forward failed: {exc}") from exc
+        elif op in {"reload", "refresh"}:
+            try:
+                view.reload()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"reload failed: {exc}") from exc
+        elif op == "stop":
+            try:
+                view.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        elif op in {"zoom", "set_zoom"}:
+            raw = kwargs.get("zoom", kwargs.get("value", kwargs.get("factor")))
+            if raw is None:
+                raise ValueError("zoom action requires 'zoom' or 'factor'")
+            try:
+                self._web_zoom = max(0.25, min(3.0, float(raw)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid zoom: {raw!r}") from exc
+            view.setZoomFactor(self._web_zoom)
+        elif op == "zoom_in":
+            self._web_zoom = min(3.0, self._web_zoom + 0.1)
+            view.setZoomFactor(self._web_zoom)
+        elif op == "zoom_out":
+            self._web_zoom = max(0.25, self._web_zoom - 0.1)
+            view.setZoomFactor(self._web_zoom)
+        elif op in {"reset_zoom", "zoom_reset"}:
+            self._web_zoom = 1.0
+            view.setZoomFactor(1.0)
+        elif op in {"run_js", "js", "javascript", "eval", "evaluate"}:
+            script = kwargs.get("script", kwargs.get("javascript", kwargs.get("code", kwargs.get("value"))))
+            if script is None:
+                raise ValueError("run_js requires 'script' or 'javascript'")
+            result["js_result"] = self._run_web_js_sync(str(script), timeout_ms=int(kwargs.get("timeout_ms", 5000) or 5000))
+        elif op == "click":
+            selector = str(kwargs.get("selector", kwargs.get("css", kwargs.get("value", ""))) or "").strip()
+            if not selector:
+                raise ValueError("click requires 'selector'")
+            script = (
+                "JSON.stringify((() => { const el = document.querySelector(" + json.dumps(selector) + "); "
+                "if (!el) return {ok: false, error: 'selector not found'}; el.click(); return {ok: true}; })())"
+            )
+            result["js_result"] = self._parse_js_json(self._run_web_js_sync(script))
+        elif op in {"fill", "set_value"}:
+            selector = str(kwargs.get("selector", kwargs.get("css", "")) or "").strip()
+            if not selector:
+                raise ValueError("fill requires 'selector'")
+            text = str(kwargs.get("value", kwargs.get("text", "")) or "")
+            script = (
+                "JSON.stringify((() => { const el = document.querySelector(" + json.dumps(selector) + "); "
+                "if (!el) return {ok: false, error: 'selector not found'}; el.focus(); el.value = "
+                + json.dumps(text)
+                + "; el.dispatchEvent(new Event('input', {bubbles: true})); "
+                "el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true}; })())"
+            )
+            result["js_result"] = self._parse_js_json(self._run_web_js_sync(script))
+        elif op in {"status", "info"}:
+            pass
+        elif op in {"scroll", "scroll_by", "scroll_to"}:
+            result.update(self.scroll(
+                direction=kwargs.get("direction", "down"),
+                amount=kwargs.get("amount"),
+                position=kwargs.get("position", kwargs.get("y")),
+                percent=kwargs.get("percent"),
+            ))
+        else:
+            raise ValueError(f"Unsupported web action: {action}")
+        result.update(self.web_status())
+        result["web_action"] = op
+        return result
+
     def _render_content(self) -> None:
+        if self.kind in {KIND_VIDEO, KIND_WEB}:
+            return
         if self._rendering:
             return
         self._rendering = True
@@ -354,8 +1577,7 @@ class OverlayWindow(QWidget):
             view.reset_resources()
             if self._image_path is not None and self._source_image is not None:
                 image = self._source_image
-                content_w = max(20, self.width() - 2 * FRAME_MARGIN)
-                content_h = max(20, self.height() - self._header_height() - FRAME_MARGIN)
+                _margin, _top, content_w, content_h = self._content_margins()
                 avail_w = max(10, content_w - 16)
                 avail_h = max(10, content_h - 16)
                 scale = min(avail_w / max(1, image.width()), avail_h / max(1, image.height()))
@@ -412,17 +1634,74 @@ class OverlayWindow(QWidget):
             self._rendering = False
 
     # --- layout / painting --------------------------------------------
+    def _update_content_visibility(self) -> None:
+        if self.kind == KIND_VIDEO:
+            self._view.hide()
+            self._video_view.show()
+            self._video_view.raise_()
+            if self._web_view is not None:
+                self._web_view.hide()
+        elif self.kind == KIND_WEB:
+            self._view.hide()
+            self._video_view.hide()
+            if self._web_view is not None:
+                self._web_view.show()
+                self._web_view.raise_()
+        else:
+            self._view.show()
+            self._video_view.hide()
+            if self._web_view is not None:
+                self._web_view.hide()
+
     def _layout_view(self) -> None:
-        content_w = max(10, self.width() - 2 * FRAME_MARGIN)
-        content_h = max(10, self.height() - self._header_height() - FRAME_MARGIN)
-        top = FRAME_MARGIN if not self._show_header else HEADER_HEIGHT
-        self._view.setGeometry(FRAME_MARGIN, top, content_w, content_h)
+        left, top, content_w, content_h = self._content_margins()
+        self._view.setGeometry(left, top, content_w, content_h)
+        self._video_view.setGeometry(left, top, content_w, content_h)
+        if self._web_view is not None:
+            self._web_view.setGeometry(left, top, content_w, content_h)
+
+    def moveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().moveEvent(event)
+        self._sync_dpi_from_screen()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
+        if not self._dpi_guard:
+            self._sync_dpi_from_screen()
+            self._clamp_to_screen()
         self._layout_view()
         if self._image_path is not None:
             self._render_content()
+        if not self._dpi_guard and not self._is_fullscreen:
+            dpr = self._current_dpr()
+            if self._last_dpr > 0 and abs(dpr - self._last_dpr) < 0.001:
+                self._physical_size = (
+                    int(round(self.width() * dpr)),
+                    int(round(self.height() * dpr)),
+                )
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().hideEvent(event)
+        if self.kind == KIND_VIDEO and self._media_player is not None:
+            try:
+                if self._media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._media_player.pause()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._media_player is not None:
+            try:
+                self._media_player.stop()
+                self._media_player.setSource(QUrl())
+            except Exception:  # noqa: BLE001
+                pass
+        if self._web_view is not None:
+            try:
+                self._web_view.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        super().closeEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
         try:
@@ -433,13 +1712,17 @@ class OverlayWindow(QWidget):
     def _paint_overlay(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(1.2, 1.2, self.width() - 2.4, self.height() - 2.4)
+        inset = 1.2 if self._show_border else 0.0
+        rect = QRectF(inset, inset, max(1.0, self.width() - 2 * inset), max(1.0, self.height() - 2 * inset))
         accent = KIND_ACCENTS.get(self.kind, QColor("#5aa9ff"))
-        border = QColor(accent)
-        border.setAlpha(175)
-        painter.setPen(QPen(border, 1.4))
+        if self._show_border:
+            border = QColor(accent)
+            border.setAlpha(175)
+            painter.setPen(QPen(border, 1.4))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._background)
-        painter.drawRoundedRect(rect, 10.0, 10.0)
+        painter.drawRoundedRect(rect, 10.0 if self._show_border else 0.0, 10.0 if self._show_border else 0.0)
         if self._show_header:
             # Title strip separator
             sep = QColor(255, 255, 255, 30)
@@ -511,11 +1794,12 @@ class OverlayWindow(QWidget):
         return Qt.CursorShape.SizeAllCursor
 
     def _begin_mouse_interaction(self, local_pos: QPoint, global_pos: QPoint, button: Any) -> bool:
-        if button != Qt.MouseButton.LeftButton:
+        if button != Qt.MouseButton.LeftButton or self._is_fullscreen:
             return False
         edges = self._edges_at(local_pos)
         self._resize_start_global = global_pos
         self._resize_start_geometry = self.geometry()
+        self._interaction_moved = False
         if edges:
             self._resize_edges = edges
             self._drag_offset = None
@@ -524,6 +1808,7 @@ class OverlayWindow(QWidget):
             self._drag_offset = global_pos - self.frameGeometry().topLeft()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self._view.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._video_view.setCursor(Qt.CursorShape.ClosedHandCursor)
         return True
 
     def _update_mouse_interaction(self, global_pos: QPoint, buttons: Any) -> bool:
@@ -540,20 +1825,26 @@ class OverlayWindow(QWidget):
                 geo.setTop(new_top)
             if self._resize_edges & int(Qt.Edge.BottomEdge.value):
                 geo.setBottom(max(geo.top() + MIN_HEIGHT - 1, geo.bottom() + delta.y()))
-            self.setGeometry(geo)
+            if geo != self.geometry():
+                self.setGeometry(geo)
+                self._interaction_moved = True
             return True
         if self._drag_offset is not None and buttons & Qt.MouseButton.LeftButton:
             self.move(global_pos - self._drag_offset)
+            self._interaction_moved = True
             return True
         return False
 
     def _end_mouse_interaction(self) -> bool:
         if self._drag_offset is None and not self._resize_edges:
             return False
+        self._last_interaction_moved = self._interaction_moved
         self._drag_offset = None
         self._resize_edges = 0
+        self._interaction_moved = False
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         self._view.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
+        self._video_view.setCursor(Qt.CursorShape.SizeAllCursor)
         self.geometry_changed.emit()
         return True
 
@@ -580,11 +1871,20 @@ class OverlayWindow(QWidget):
         super().mouseReleaseEvent(event)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
-        if obj is self._view.viewport():
+        is_html_viewport = obj is self._view.viewport()
+        is_video = obj is self._video_view
+        is_web = self._web_view is not None and obj is self._web_view
+        if is_html_viewport or is_video or is_web:
             etype = event.type()
             if etype == QEvent.Type.MouseButtonPress:
                 global_pos = event.globalPosition().toPoint()
                 local_pos = self.mapFromGlobal(global_pos)
+                if is_web:
+                    # Let page clicks through unless the press is on the block edge for resizing.
+                    if not self._is_fullscreen and self._edges_at(local_pos):
+                        if self._begin_mouse_interaction(local_pos, global_pos, event.button()):
+                            return True
+                    return False
                 if self._begin_mouse_interaction(local_pos, global_pos, event.button()):
                     return True
             elif etype == QEvent.Type.MouseMove:
@@ -594,10 +1894,28 @@ class OverlayWindow(QWidget):
                 if not (event.buttons() & Qt.MouseButton.LeftButton):
                     local_pos = self.mapFromGlobal(global_pos)
                     cursor = self._cursor_for_edges(self._edges_at(local_pos))
-                    self._view.viewport().setCursor(cursor)
+                    if is_html_viewport:
+                        self._view.viewport().setCursor(cursor)
+                    elif is_video:
+                        self._video_view.setCursor(cursor)
+                    elif is_web:
+                        edges = self._edges_at(local_pos)
+                        if edges:
+                            self._web_view.setCursor(cursor)
             elif etype == QEvent.Type.MouseButtonRelease:
                 if event.button() == Qt.MouseButton.LeftButton and self._end_mouse_interaction():
+                    if is_video and not self._last_interaction_moved and self.kind == KIND_VIDEO:
+                        try:
+                            self.video_control("toggle")
+                        except Exception:  # noqa: BLE001
+                            pass
                     return True
+            elif etype == QEvent.Type.MouseButtonDblClick and is_video and self.kind == KIND_VIDEO:
+                try:
+                    self.video_control("fullscreen")
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
         return super().eventFilter(obj, event)
 
 
@@ -611,6 +1929,8 @@ class OverlayManager(QObject):
         *,
         root: Path | None = None,
         on_change: Callable[[str], None] | None = None,
+        state_path: Path | str | None = None,
+        persist: bool = False,
         parent: QObject | None = None,
     ):
         super().__init__(parent)
@@ -621,6 +1941,17 @@ class OverlayManager(QObject):
         self._main_thread = threading.current_thread()
         self._dispatch.connect(self._run_job)
         self._closed = False
+        self._persist = bool(persist)
+        self._state_path: Path | None = None
+        if self._persist:
+            if state_path is not None:
+                self._state_path = Path(state_path).expanduser()
+            elif self._root is not None:
+                self._state_path = self._root / DEFAULT_STATE_PATH
+            else:
+                self._persist = False
+        if self._persist and self._state_path is not None:
+            self._restore_state()
 
     # --- cross-thread dispatch ----------------------------------------
     def _run_job(self, job: Callable[[], None]) -> None:
@@ -658,10 +1989,174 @@ class OverlayManager(QObject):
         except Exception:  # noqa: BLE001
             pass
 
+    # --- persistence ---------------------------------------------------
+    def _save_state(self) -> None:
+        if not self._persist or self._state_path is None:
+            return
+        blocks: list[dict[str, Any]] = []
+        for window in sorted(self._blocks.values(), key=lambda w: w.block_id):
+            dpr = self._dpr(window)
+            geo = window.state_geometry()
+            x = int(round(geo.x() * dpr))
+            y = int(round(geo.y() * dpr))
+            width = int(round(geo.width() * dpr))
+            height = int(round(geo.height() * dpr))
+            entry: dict[str, Any] = {
+                "id": window.block_id,
+                "kind": window.kind,
+                "group": window.group(),
+                "title": window.title_suffix(),
+                "html": window.html_content(),
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+                "background": window.background_css(),
+                "opacity": window.opacity(),
+                "scroll": window.scroll_mode(),
+                "header": window.state_header(),
+                "border": window.state_border(),
+                "visible": bool(window.isVisible()),
+            }
+            if window.kind == KIND_IMAGE and window.has_image():
+                entry["image_path"] = window.image_path()
+            elif window.kind == KIND_VIDEO:
+                status = window.video_status()
+                entry["video_path"] = window.video_path()
+                entry["loop"] = status.get("loop", False)
+                entry["volume"] = status.get("volume", 100)
+                entry["muted"] = status.get("muted", False)
+                entry["position"] = status.get("position", 0.0)
+            elif window.kind == KIND_WEB:
+                status = window.web_status()
+                entry["url"] = status.get("url", window.web_url())
+                entry["zoom"] = status.get("zoom", 1.0)
+            blocks.append(entry)
+        payload = {
+            "version": 1,
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "blocks": blocks,
+        }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except Exception:  # noqa: BLE001 - persistence must never break the UI
+            write_crash_log("[overlay save] " + traceback.format_exc())
+
+    def _restore_state(self) -> None:
+        if not self._persist or self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            payload = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - malformed state is ignored
+            write_crash_log("[overlay restore] " + traceback.format_exc())
+            return
+        entries = payload.get("blocks", []) if isinstance(payload, dict) else []
+        if not isinstance(entries, list):
+            return
+        restored = 0
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                block_id = str(raw.get("id") or "").strip()
+                if not block_id or block_id in self._blocks:
+                    continue
+                kind = normalize_kind(raw.get("kind"), KIND_TEXT)
+                image_text = str(raw.get("image_path") or "").strip()
+                image_file: Path | None = None
+                video_source = ""
+                web_source = ""
+                if kind == KIND_IMAGE and image_text:
+                    try:
+                        image_file = self._resolve_image_path(image_text)
+                    except ValueError:
+                        write_crash_log(f"[overlay restore] missing image for {block_id}: {image_text}")
+                        continue
+                if kind == KIND_VIDEO:
+                    raw_video = str(raw.get("video_path") or raw.get("url") or "").strip()
+                    try:
+                        video_source = self._resolve_video_source(raw_video)
+                    except ValueError:
+                        write_crash_log(f"[overlay restore] missing video for {block_id}: {raw_video}")
+                        continue
+                if kind == KIND_WEB:
+                    raw_web = str(raw.get("url") or raw.get("web_url") or "").strip()
+                    try:
+                        web_source = self._resolve_web_url(raw_web)
+                    except ValueError:
+                        write_crash_log(f"[overlay restore] invalid url for {block_id}: {raw_web}")
+                        continue
+                window = OverlayWindow(
+                    block_id,
+                    kind,
+                    base_dir=self._root,
+                    scroll_mode=normalize_scroll(raw.get("scroll"), "auto"),
+                    show_header=_as_bool(raw.get("header"), True),
+                    show_border=_as_bool(raw.get("border"), True),
+                    group=normalize_group(raw.get("group")),
+                    parent=None,
+                )
+                self._blocks[block_id] = window
+                window.geometry_changed.connect(
+                    lambda bid=block_id: self._on_window_geometry_changed(bid)
+                )
+                if raw.get("title"):
+                    window.set_title(str(raw.get("title")))
+                if raw.get("background") is not None or raw.get("opacity") is not None:
+                    window.set_style(
+                        background=raw.get("background") if raw.get("background") is not None else None,
+                        opacity=raw.get("opacity") if raw.get("opacity") is not None else None,
+                    )
+                if kind == KIND_VIDEO:
+                    window.set_content(
+                        video_path=video_source,
+                        autoplay=False,
+                        loop=bool(raw.get("loop", False)),
+                        volume=raw.get("volume", 100),
+                        muted=bool(raw.get("muted", False)),
+                        position_s=raw.get("position"),
+                    )
+                elif kind == KIND_WEB:
+                    window.set_content(url=web_source, zoom=raw.get("zoom"))
+                elif image_file is not None:
+                    window.set_content(image_path=image_file)
+                else:
+                    window.set_content(html=str(raw.get("html") or ""))
+                self._set_physical_geometry(
+                    window,
+                    raw.get("x"),
+                    raw.get("y"),
+                    raw.get("width"),
+                    raw.get("height"),
+                )
+                if _as_bool(raw.get("visible"), True):
+                    window.show()
+                    window.raise_()
+                restored += 1
+            except Exception:  # noqa: BLE001 - skip a broken entry, keep the rest
+                write_crash_log("[overlay restore entry] " + traceback.format_exc())
+        if restored:
+            self._notify(f"[overlay] restored {restored} saved block(s)")
+
     # --- geometry helpers ---------------------------------------------
     @staticmethod
-    def _dpr() -> float:
-        screen = QGuiApplication.primaryScreen()
+    def _dpr(window: OverlayWindow | None = None) -> float:
+        screen = None
+        if window is not None:
+            try:
+                screen = window.screen()
+            except Exception:  # noqa: BLE001
+                screen = None
+            if screen is None:
+                try:
+                    screen = QGuiApplication.screenAt(window.frameGeometry().center())
+                except Exception:  # noqa: BLE001
+                    screen = None
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
         if screen is None:
             return 1.0
         try:
@@ -670,7 +2165,7 @@ class OverlayManager(QObject):
             return 1.0
 
     def _physical_geometry(self, window: OverlayWindow) -> tuple[int, int, int, int]:
-        dpr = self._dpr()
+        dpr = self._dpr(window)
         geo = window.geometry()
         return (
             int(round(geo.x() * dpr)),
@@ -687,16 +2182,39 @@ class OverlayManager(QObject):
         width: int | None,
         height: int | None,
     ) -> None:
-        dpr = self._dpr()
         geo = window.geometry()
-        new_w = geo.width() if width is None else max(MIN_WIDTH, int(round(int(width) / dpr)))
-        new_h = geo.height() if height is None else max(MIN_HEIGHT, int(round(int(height) / dpr)))
-        new_x = geo.x() if x is None else int(round(int(x) / dpr))
-        new_y = geo.y() if y is None else int(round(int(y) / dpr))
-        if new_w != geo.width() or new_h != geo.height():
-            window.resize(new_w, new_h)
+
+        def _coord(value: Any) -> int | None:
+            if value is None or value == "":
+                return None
+            try:
+                return int(round(float(value)))
+            except (TypeError, ValueError):
+                return None
+
+        px, py, pw, ph = _coord(x), _coord(y), _coord(width), _coord(height)
+        dpr = self._dpr(window)
+        new_x = geo.x() if px is None else int(round(px / dpr))
+        new_y = geo.y() if py is None else int(round(py / dpr))
         if new_x != geo.x() or new_y != geo.y():
             window.move(new_x, new_y)
+            # Moving to another monitor may change its DPI; convert size with the new screen DPI.
+            dpr = self._dpr(window)
+        new_w = geo.width() if pw is None else max(MIN_WIDTH, int(round(pw / dpr)))
+        new_h = geo.height() if ph is None else max(MIN_HEIGHT, int(round(ph / dpr)))
+        max_w, max_h = window._max_logical_size()
+        new_w = min(new_w, max_w)
+        new_h = min(new_h, max_h)
+        if new_w != window.width() or new_h != window.height():
+            window.resize(new_w, new_h)
+        if window._physical_size is None:
+            window._snapshot_physical_size()
+        elif pw is not None or ph is not None:
+            window._physical_size = (
+                int(round(window.width() * dpr)),
+                int(round(window.height() * dpr)),
+            )
+            window._last_dpr = dpr
 
     def _default_geometry(self, kind: str, count: int) -> tuple[int, int, int, int]:
         """Return logical default x, y, width, height for a new block."""
@@ -740,13 +2258,65 @@ class OverlayManager(QObject):
             raise ValueError(f"image file not found: {path}")
         return path
 
+    def _resolve_video_source(self, value: Any) -> str:
+        text = str(value or "").strip().strip('"')
+        if not text:
+            raise ValueError("video_path must not be empty")
+        if re.match(r"^(?:https?|rtsp|rtmps?|ftp)://", text, re.IGNORECASE) or text.lower().startswith("file:"):
+            return text
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = (self._root if self._root is not None else Path.cwd()) / path
+        try:
+            path = path.resolve()
+        except OSError:
+            pass
+        if not path.is_file():
+            raise ValueError(f"video file not found: {path}")
+        return str(path)
+
+    def _resolve_web_url(self, value: Any) -> str:
+        text = str(value or "").strip().strip('"')
+        if not text:
+            raise ValueError("url must not be empty")
+        lower = text.lower()
+        if lower in {"about:blank"}:
+            return text
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text) or lower.startswith(("data:", "file:")):
+            if lower.startswith("file:"):
+                qurl = QUrl(text)
+                candidate = Path(qurl.toLocalFile()) if qurl.toLocalFile() else None
+                if candidate is not None and candidate.is_file():
+                    return candidate.resolve().as_uri()
+                # Allow file URLs to missing files? validate local paths below only.
+                local = qurl.toLocalFile()
+                if local:
+                    path = Path(local).expanduser()
+                    if not path.is_absolute():
+                        path = (self._root if self._root is not None else Path.cwd()) / path
+                    if not path.is_file():
+                        raise ValueError(f"web page file not found: {path}")
+                    return path.resolve().as_uri()
+            return text
+        # Plain local path if a matching file exists; otherwise treat as a domain.
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = (self._root if self._root is not None else Path.cwd()) / path
+        if path.is_file():
+            return path.resolve().as_uri()
+        if "." in text and " " not in text:
+            return "https://" + text
+        raise ValueError("url must be an http(s) URL, local HTML file path, or domain name")
+
     def _block_info(self, window: OverlayWindow, *, include_content: bool = False) -> dict[str, Any]:
         x, y, width, height = self._physical_geometry(window)
+        scroll_value, scroll_max = window.scroll_state()
         info: dict[str, Any] = {
             "id": window.block_id,
             "kind": window.kind,
             "name": KIND_TITLES.get(window.kind, window.kind),
             "title": window.title_text(),
+            "group": window.group(),
             "visible": bool(window.isVisible()),
             "x": x,
             "y": y,
@@ -754,17 +2324,46 @@ class OverlayManager(QObject):
             "height": height,
             "has_image": window.has_image(),
             "header": bool(window.show_header()),
+            "border": bool(window.show_border()),
             "scroll_mode": window.scroll_mode(),
             "scrollable": window.is_scrollable(),
+            "scroll_value": scroll_value,
+            "scroll_max": scroll_max,
         }
-        if window.has_image():
+        if window.kind == KIND_IMAGE and window.has_image():
             info["image_path"] = window.image_path()
+        if window.kind == KIND_VIDEO:
+            info.update(window.video_status())
+        if window.kind == KIND_WEB:
+            info.update(window.web_status())
         html = window.html_content()
         if include_content:
             info["html"] = html[:8000]
         else:
             info["content_preview"] = " ".join(html.split())[:200]
         return info
+
+    def _matching_windows(
+        self,
+        *,
+        block_id: Any = None,
+        kind: Any = None,
+        group: Any = None,
+    ) -> list[OverlayWindow]:
+        bid = "" if block_id is None else str(block_id).strip()
+        if bid:
+            window = self._blocks.get(bid)
+            if window is None:
+                raise ValueError(f"overlay block '{bid}' not found")
+            return [window]
+        windows = list(self._blocks.values())
+        if kind is not None and str(kind).strip():
+            resolved = normalize_kind(kind)
+            windows = [w for w in windows if w.kind == resolved]
+        if group is not None:
+            wanted = normalize_group(group)
+            windows = [w for w in windows if w.group() == wanted]
+        return windows
 
     # --- show/update --------------------------------------------------
     def show(
@@ -776,6 +2375,8 @@ class OverlayManager(QObject):
         html: Any = None,
         text: Any = None,
         image_path: Any = None,
+        video_path: Any = None,
+        url: Any = None,
         x: Any = None,
         y: Any = None,
         width: Any = None,
@@ -784,6 +2385,14 @@ class OverlayManager(QObject):
         opacity: Any = None,
         scroll: Any = None,
         header: Any = None,
+        border: Any = None,
+        group: Any = None,
+        autoplay: Any = None,
+        loop: Any = None,
+        volume: Any = None,
+        muted: Any = None,
+        position: Any = None,
+        zoom: Any = None,
         require_existing: bool = False,
     ) -> dict[str, Any]:
         """Create or update and show an overlay block (runs on the UI thread)."""
@@ -796,6 +2405,8 @@ class OverlayManager(QObject):
                 html=html,
                 text=text,
                 image_path=image_path,
+                video_path=video_path,
+                url=url,
                 x=x,
                 y=y,
                 width=width,
@@ -804,6 +2415,14 @@ class OverlayManager(QObject):
                 opacity=opacity,
                 scroll=scroll,
                 header=header,
+                border=border,
+                group=group,
+                autoplay=autoplay,
+                loop=loop,
+                volume=volume,
+                muted=muted,
+                position=position,
+                zoom=zoom,
                 require_existing=require_existing,
             )
         if self._closed:
@@ -835,6 +2454,8 @@ class OverlayManager(QObject):
                 base_dir=self._root,
                 scroll_mode=normalize_scroll(scroll) if scroll is not None else "auto",
                 show_header=_as_bool(header, True) if header is not None else True,
+                show_border=_as_bool(border, True) if border is not None else True,
+                group=normalize_group(group) if group is not None else "",
                 parent=None,
             )
             self._blocks[requested_id] = window
@@ -848,29 +2469,77 @@ class OverlayManager(QObject):
                 window.set_scroll_mode(normalize_scroll(scroll))
             if header is not None:
                 window.set_header(_as_bool(header, True))
+            if border is not None:
+                window.set_border(_as_bool(border, True))
+            if group is not None:
+                window.set_group(group)
         if title is not None:
             window.set_title(str(title))
         if background is not None or opacity is not None:
             window.set_style(background=background, opacity=opacity)
-        has_content = image_path is not None or html is not None or text is not None
-        if has_content:
-            resolved_image: Path | None = None
-            if image_path is not None and str(image_path).strip():
-                resolved_image = self._resolve_image_path(image_path)
-            if resolved_image is not None:
-                window.set_content(image_path=resolved_image)
-            elif html is not None:
-                window.set_content(html=str(html))
-            elif text is not None:
-                window.set_content(text=str(text))
-        elif created:
-            raise ValueError("content is required for a new block: provide html, text, or image_path")
+        has_content = (
+            image_path is not None
+            or html is not None
+            or text is not None
+            or video_path is not None
+            or url is not None
+        )
+        if resolved_kind == KIND_VIDEO:
+            if video_path is not None and str(video_path).strip():
+                resolved_video = self._resolve_video_source(video_path)
+                window.set_content(
+                    video_path=resolved_video,
+                    autoplay=True if autoplay is None else _as_bool(autoplay, True),
+                    loop=None if loop is None else _as_bool(loop, False),
+                    volume=volume,
+                    muted=None if muted is None else _as_bool(muted, False),
+                    position_s=position,
+                )
+            elif created:
+                raise ValueError("video_path is required for a new kind='video' block")
+            else:
+                if loop is not None or volume is not None or muted is not None or autoplay is not None or position is not None:
+                    window.configure_video(
+                        loop=None if loop is None else _as_bool(loop, False),
+                        volume=volume,
+                        muted=None if muted is None else _as_bool(muted, False),
+                        autoplay=None if autoplay is None else _as_bool(autoplay, True),
+                        position=position,
+                    )
+        elif resolved_kind == KIND_WEB:
+            if url is not None and str(url).strip():
+                resolved_url = self._resolve_web_url(url)
+                window.set_content(url=resolved_url, zoom=zoom)
+            elif created:
+                raise ValueError("url is required for a new kind='web' block")
+            elif zoom is not None:
+                window.web_control("zoom", zoom=zoom)
+        else:
+            if created and not (
+                (image_path is not None and str(image_path).strip())
+                or html is not None
+                or text is not None
+            ):
+                raise ValueError(
+                    "content is required for a new block: provide html, text, image_path, video_path or url"
+                )
+            if has_content:
+                resolved_image: Path | None = None
+                if image_path is not None and str(image_path).strip():
+                    resolved_image = self._resolve_image_path(image_path)
+                if resolved_image is not None:
+                    window.set_content(image_path=resolved_image)
+                elif html is not None:
+                    window.set_content(html=str(html))
+                elif text is not None:
+                    window.set_content(text=str(text))
         # Geometry: use given physical screen pixels or keep the current/user-moved geometry.
         if x is not None or y is not None or width is not None or height is not None:
             self._set_physical_geometry(window, x, y, width, height)
         window.show()
         window.raise_()
         info = self._block_info(window, include_content=True)
+        self._save_state()
         self._notify(
             f"[overlay] show {info['id']} ({info['name']}) at "
             f"{info['x']},{info['y']} {info['width']}x{info['height']}"
@@ -883,43 +2552,164 @@ class OverlayManager(QObject):
             raise ValueError("id is required for overlay action 'update'")
         return self._call(lambda: self.show(**kwargs))
 
-    def hide(self, *, block_id: Any = None, kind: Any = None) -> dict[str, Any]:
+    def scroll(
+        self,
+        *,
+        block_id: Any = None,
+        direction: Any = "down",
+        amount: Any = None,
+        position: Any = None,
+        percent: Any = None,
+    ) -> dict[str, Any]:
         if threading.current_thread() is not self._main_thread:
-            return self._call(self.hide, block_id=block_id, kind=kind)
-        ids: list[str] = []
+            return self._call(
+                self.scroll,
+                block_id=block_id,
+                direction=direction,
+                amount=amount,
+                position=position,
+                percent=percent,
+            )
         bid = "" if block_id is None else str(block_id).strip()
-        if bid:
-            window = self._blocks.get(bid)
-            if window is None:
-                raise ValueError(f"overlay block '{bid}' not found")
-            targets = [window]
-        else:
-            targets = list(self._blocks.values())
-            if kind is not None and str(kind).strip():
-                resolved = normalize_kind(kind)
-                targets = [w for w in targets if w.kind == resolved]
+        if not bid:
+            raise ValueError("id is required for overlay action 'scroll'")
+        window = self._blocks.get(bid)
+        if window is None:
+            raise ValueError(f"overlay block '{bid}' not found")
+        result = window.scroll(
+            direction=direction,
+            amount=amount,
+            position=position,
+            percent=percent,
+        )
+        info = self._block_info(window, include_content=True)
+        info.update(result)
+        self._notify(
+            f"[overlay] scroll {bid} -> {info.get('scroll_value', 0)}/{info.get('scroll_max', 0)}"
+        )
+        return info
+
+    def video_control(self, *, block_id: Any = None, video_action: Any = "status", **kwargs: Any) -> dict[str, Any]:
+        if threading.current_thread() is not self._main_thread:
+            return self._call(
+                self.video_control,
+                block_id=block_id,
+                video_action=video_action,
+                **kwargs,
+            )
+        bid = "" if block_id is None else str(block_id).strip()
+        if not bid:
+            raise ValueError("id is required for video control")
+        window = self._blocks.get(bid)
+        if window is None:
+            raise ValueError(f"overlay block '{bid}' not found")
+        if window.kind != KIND_VIDEO:
+            raise ValueError(f"block '{bid}' is not a video block")
+        status = window.video_control(str(video_action or "status"), **kwargs)
+        info = self._block_info(window, include_content=True)
+        info.update(status)
+        info["video_action"] = str(video_action or "status").strip().lower()
+        self._save_state()
+        self._notify(
+            f"[overlay] video {bid} {info['video_action']} at {info.get('position_text', '0:00')} "
+            f"(-{info.get('remaining_text', '0:00')})"
+        )
+        return info
+
+    def web_control(self, *, block_id: Any = None, web_action: Any = "status", **kwargs: Any) -> dict[str, Any]:
+        if threading.current_thread() is not self._main_thread:
+            return self._call(
+                self.web_control,
+                block_id=block_id,
+                web_action=web_action,
+                **kwargs,
+            )
+        bid = "" if block_id is None else str(block_id).strip()
+        if not bid:
+            raise ValueError("id is required for web control")
+        window = self._blocks.get(bid)
+        if window is None:
+            raise ValueError(f"overlay block '{bid}' not found")
+        if window.kind != KIND_WEB:
+            raise ValueError(f"block '{bid}' is not a web block")
+        result = window.web_control(str(web_action or "status"), **kwargs)
+        info = self._block_info(window, include_content=True)
+        info.update(result)
+        info["web_action"] = str(web_action or "status").strip().lower()
+        self._save_state()
+        self._notify(f"[overlay] web {bid} {info['web_action']} -> {info.get('url', '')}")
+        return info
+
+    def show_group(self, *, group: Any = None) -> dict[str, Any]:
+        """Show all existing blocks assigned to a group without changing their content."""
+        if threading.current_thread() is not self._main_thread:
+            return self._call(self.show_group, group=group)
+        name = normalize_group(group)
+        if not name:
+            raise ValueError("group must not be empty")
+        ids: list[str] = []
+        for window in self._blocks.values():
+            if window.group() == name:
+                window.show()
+                window.raise_()
+                ids.append(window.block_id)
+        if ids:
+            self._save_state()
+            self._notify(f"[overlay] show group '{name}': {', '.join(sorted(ids))}")
+        return {"group": name, "shown": len(ids), "ids": sorted(ids)}
+
+    def show_all(self) -> dict[str, Any]:
+        """Show every existing block."""
+        if threading.current_thread() is not self._main_thread:
+            return self._call(self.show_all)
+        ids: list[str] = []
+        for window in self._blocks.values():
+            window.show()
+            window.raise_()
+            ids.append(window.block_id)
+        if ids:
+            self._save_state()
+            self._notify(f"[overlay] show all ({len(ids)})")
+        return {"shown": len(ids), "ids": sorted(ids)}
+
+    def hide(
+        self,
+        *,
+        block_id: Any = None,
+        kind: Any = None,
+        group: Any = None,
+    ) -> dict[str, Any]:
+        if threading.current_thread() is not self._main_thread:
+            return self._call(self.hide, block_id=block_id, kind=kind, group=group)
+        targets = self._matching_windows(block_id=block_id, kind=kind, group=group)
+        ids: list[str] = []
         for window in targets:
             window.hide()
             ids.append(window.block_id)
         if ids:
+            self._save_state()
             self._notify(f"[overlay] hide {', '.join(ids)}")
         return {"hidden": len(ids), "ids": ids}
 
-    def clear(self, *, block_id: Any = None, kind: Any = None) -> dict[str, Any]:
+    def hide_group(self, *, group: Any = None) -> dict[str, Any]:
+        name = normalize_group(group)
+        if not name:
+            raise ValueError("group must not be empty")
+        result = self.hide(group=name)
+        return {"group": name, "hidden": result["hidden"], "ids": result["ids"]}
+
+    def clear(
+        self,
+        *,
+        block_id: Any = None,
+        kind: Any = None,
+        group: Any = None,
+    ) -> dict[str, Any]:
         if threading.current_thread() is not self._main_thread:
-            return self._call(self.clear, block_id=block_id, kind=kind)
-        bid = "" if block_id is None else str(block_id).strip()
-        if bid:
-            windows = [self._blocks[bid]] if bid in self._blocks else []
-            if not windows:
-                raise ValueError(f"overlay block '{bid}' not found")
-        else:
-            windows = list(self._blocks.values())
-            if kind is not None and str(kind).strip():
-                resolved = normalize_kind(kind)
-                windows = [w for w in windows if w.kind == resolved]
-        ids = [w.block_id for w in windows]
-        for window in windows:
+            return self._call(self.clear, block_id=block_id, kind=kind, group=group)
+        targets = self._matching_windows(block_id=block_id, kind=kind, group=group)
+        ids = [w.block_id for w in targets]
+        for window in targets:
             self._blocks.pop(window.block_id, None)
             try:
                 window.close()
@@ -927,17 +2717,39 @@ class OverlayManager(QObject):
             except Exception:  # noqa: BLE001
                 pass
         if ids:
+            self._save_state()
             self._notify(f"[overlay] clear {', '.join(ids)}")
         return {"removed": len(ids), "ids": ids}
 
-    def list_blocks(self, *, kind: Any = None) -> list[dict[str, Any]]:
+    def list_blocks(self, *, kind: Any = None, group: Any = None) -> list[dict[str, Any]]:
         if threading.current_thread() is not self._main_thread:
-            return self._call(self.list_blocks, kind=kind)
-        windows = list(self._blocks.values())
-        if kind is not None and str(kind).strip():
-            resolved = normalize_kind(kind)
-            windows = [w for w in windows if w.kind == resolved]
+            return self._call(self.list_blocks, kind=kind, group=group)
+        windows = self._matching_windows(kind=kind, group=group)
         return [self._block_info(w) for w in sorted(windows, key=lambda w: w.block_id)]
+
+    def list_groups(self) -> list[dict[str, Any]]:
+        if threading.current_thread() is not self._main_thread:
+            return self._call(self.list_groups)
+        groups: dict[str, dict[str, int]] = {}
+        for window in self._blocks.values():
+            name = window.group()
+            if not name:
+                continue
+            entry = groups.setdefault(name, {"count": 0, "visible": 0})
+            entry["count"] += 1
+            if window.isVisible():
+                entry["visible"] += 1
+        return [
+            {"group": name, "count": entry["count"], "visible": entry["visible"]}
+            for name, entry in sorted(groups.items())
+        ]
+
+    def block_counts(self) -> dict[str, int]:
+        if threading.current_thread() is not self._main_thread:
+            return self._call(self.block_counts)
+        visible = sum(1 for window in self._blocks.values() if window.isVisible())
+        total = len(self._blocks)
+        return {"total": total, "visible": visible, "hidden": total - visible}
 
     def get(self, *, block_id: Any = None) -> dict[str, Any]:
         if threading.current_thread() is not self._main_thread:
@@ -954,6 +2766,7 @@ class OverlayManager(QObject):
         window = self._blocks.get(block_id)
         if window is None:
             return
+        self._save_state()
         x, y, width, height = self._physical_geometry(window)
         self._notify(f"[overlay] {block_id} moved/resized to {x},{y} {width}x{height}")
 
@@ -964,6 +2777,9 @@ class OverlayManager(QObject):
             except Exception:  # noqa: BLE001
                 pass
             return
+        if self._closed:
+            return
+        self._save_state()
         self._closed = True
         for window in list(self._blocks.values()):
             try:

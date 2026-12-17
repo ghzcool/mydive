@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" width="900" height="360">
+<rect width="900" height="360" rx="22" fill="#eef8f6"/>
+<rect x="60" y="40" width="430" height="280" rx="18" fill="#ffffff" stroke="#b9dfd8" stroke-width="2"/>
+<text x="92" y="90" font-family="Segoe UI, Arial" font-size="25" fill="#175e58">Готовы продолжить?</text>
+<rect x="92" y="125" width="150" height="62" rx="14" fill="#2f9d8d"/><text x="140" y="164" font-family="Segoe UI, Arial" font-size="25" fill="#fff">Да</text>
+<rect x="265" y="125" width="150" height="62" rx="14" fill="#e8ecef" stroke="#b9c4cd"/><text x="305" y="164" font-family="Segoe UI, Arial" font-size="25" fill="#17212b">Нет</text>
+<text x="92" y="250" font-family="Segoe UI, Arial" font-size="18" fill="#4d5d6c">Нажмите кнопку — помощник узнает,</text>
+<text x="92" y="278" font-family="Segoe UI, Arial" font-size="18" fill="#4d5d6c">какая именно кнопка нажата.</text>
+<path d="M510 155 C565 155 575 120 620 120" stroke="#2f9d8d" stroke-width="5" fill="none" stroke-linecap="round"/>
+<rect x="630" y="75" width="220" height="92" rx="16" fill="#ffffff" stroke="#b9dfd8" stroke-width="2"/>
+<text x="650" y="112" font-family="Segoe UI, Arial" font-size="19" fill="#175e58">Событие:</text>
+<text x="650" y="144" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">id=da, value=Да</text>
+<path d="M510 235 C565 235 575 270 620 270" stroke="#1f5f99" stroke-width="5" fill="none" stroke-linecap="round"/>
+<rect x="630" y="225" width="220" height="90" rx="16" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/>
+<text x="650" y="262" font-family="Segoe UI, Arial" font-size="19" fill="#1f5f99">Помощник:</text>
+<text x="650" y="294" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">«Вы выбрали Да!»</text>
+</svg>

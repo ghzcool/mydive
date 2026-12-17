@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" width="900" height="320">
+<rect width="900" height="320" rx="22" fill="#eef5fb"/>
+<rect x="90" y="72" width="720" height="88" rx="44" fill="#16212d" stroke="#6fb7ff" stroke-width="3"/>
+<circle cx="145" cy="116" r="17" fill="#5dd17a"/>
+<text x="190" y="125" font-family="Segoe UI, Arial" font-size="32" fill="#ffffff">Готов слушать…</text>
+<rect x="615" y="95" width="70" height="42" rx="12" fill="#33475b"/><text x="632" y="123" font-family="Segoe UI, Arial" font-size="22" fill="#fff">Журнал</text>
+<rect x="695" y="95" width="70" height="42" rx="12" fill="#c94141"/><text x="713" y="123" font-family="Segoe UI, Arial" font-size="22" fill="#fff">Стоп</text>
+<text x="450" y="225" text-anchor="middle" font-family="Segoe UI, Arial" font-size="27" fill="#1f5f99">Индикатор показывает состояние помощника</text>
+<text x="450" y="268" text-anchor="middle" font-family="Segoe UI, Arial" font-size="22" fill="#4d5d6c">зелёная точка — слушает • синяя — думает • оранжевая — говорит</text>
+</svg>

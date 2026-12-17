@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mydive"
-version = "0.1.15"
+version = "0.1.16"
 description = "Voice-first desktop assistant with swappable local/cloud LLM, STT and TTS modules"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -25,7 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 stt = ["faster-whisper>=1.0"]
 wake = ["vosk>=0.3.45"]
-desktop = ["PySide6-Essentials>=6.6"]
+desktop = ["PySide6-Essentials>=6.6", "PySide6-Addons>=6.6", "PySide6-WebEngine>=6.6"]
 browser = ["playwright>=1.45"]
 piper = ["piper-tts>=1.2"]
 build = ["pyinstaller>=6.0"]

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from .agent import Agent, default_system_prompt
 from .config import Config
 from .llm import create_llm
+
 from .memory import MemoryStore, SkillStore
 from .tools import ToolRegistry, build_default_registry
 
@@ -28,6 +30,11 @@ def build_agent(
     llm=None,
     registry: ToolRegistry | None = None,
     overlay: Any = None,
+    child_manager: Any = None,
+    webui_server: Any = None,
+    compact_at_ratio: float | None = None,
+    session_path: str | Path | None = None,
+    emergency_callback: Any = None,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
@@ -38,14 +45,33 @@ def build_agent(
         ask_user=ask_user,
         announce=announce,
         overlay=overlay,
+        child_manager=child_manager,
+        webui_server=webui_server,
+        emergency_callback=emergency_callback,
     )
     images_enabled = bool(cfg.get("images.enabled", True))
     system_prompt = default_system_prompt(images_enabled=images_enabled)
     extra_prompt = str(cfg.get("agent.system_prompt_extra", "") or "").strip()
     if extra_prompt:
         system_prompt = system_prompt + "\nAdditional user instructions:\n" + extra_prompt + "\n"
-    memory_path = cfg.resolve_path(cfg.get("memory.path", ".mydive/memory.md"))
-    skill_path = cfg.resolve_path(cfg.get("skills.path", ".mydive/skills.md"))
+    from .sync import resolve_store_paths, schedule_document_push, schedule_startup_sync
+
+    paths = resolve_store_paths(cfg)
+
+    def _sync_callback(doc: str) -> None:
+        if bool(cfg.get("sync.on_change", True)):
+            schedule_document_push(cfg, doc)
+
+    if bool(cfg.get("sync.on_startup", True)):
+        schedule_startup_sync(cfg)
+    skill_store = SkillStore(paths["skills"])
+    skill_store.set_on_change(lambda: _sync_callback("skills"))
+    if session_path is not None:
+        resolved_session = Path(session_path).expanduser()
+        if not resolved_session.is_absolute():
+            resolved_session = cfg.resolve_path(resolved_session)
+    else:
+        resolved_session = cfg.resolve_path(".mydive/session.json") if persist_session else None
     return Agent(
         llm,
         registry,
@@ -56,13 +82,13 @@ def build_agent(
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
         on_progress=on_progress,
-        memory_store=MemoryStore(memory_path),
-        skill_store=SkillStore(skill_path),
+        memory_store=MemoryStore(paths["memory"], on_change=lambda: _sync_callback("memory")),
+        skill_store=skill_store,
         auto_learn_skills=bool(cfg.get("skills.auto_learn", True)),
         context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
-        compact_at_ratio=float(cfg.get("llm.compact_at_ratio", 0.7)),
+        compact_at_ratio=float(compact_at_ratio if compact_at_ratio is not None else cfg.get("llm.compact_at_ratio", 0.7)),
         compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
         on_context=on_context,
         on_compaction=on_compaction,
-        session_path=cfg.resolve_path(".mydive/session.json") if persist_session else None,
+        session_path=resolved_session,
     )

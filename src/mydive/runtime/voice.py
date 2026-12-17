@@ -24,6 +24,7 @@ from ..tts import create_tts
 from ..wake import create_wake
 
 ERROR_SPEECH = "Не получилось выполнить команду."
+PARENT_EVENT_MARK = "\x00parent-event\x00"
 
 PROGRESS_PHRASES = {
     "screenshot": "Смотрю на экран.",
@@ -45,6 +46,92 @@ PROGRESS_PHRASES = {
     "overlay": "Показываю на экране.",
     "speak": "Говорю.",
 }
+
+
+def detect_emergency_command(text: str) -> str | None:
+    """Detect deterministic emergency voice commands and their situational paraphrases."""
+    value = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not value:
+        return None
+
+    def has(*phrases: str) -> bool:
+        return any(phrase in value for phrase in phrases)
+
+    frozen_words = ("завис", "не отвечает", "заблокировал", "тормозит")
+    if has(
+        "аварийная перезагрузка",
+        "аварийную перезагрузку",
+        "аварийно перезагрузи",
+        "аварийно перезагрузить",
+        "экстренная перезагрузка",
+        "экстренно перезагрузи",
+    ) or (any(w in value for w in frozen_words) and has("перезагруз", "перезапусти", "перезапустить")):
+        return "restart"
+    if has(
+        "аварийное выключение",
+        "аварийное отключение",
+        "аварийно выключи",
+        "аварийно выключить",
+        "аварийное завершение",
+        "аварийно заверши",
+        "экстренное выключение",
+        "экстренно выключи",
+    ) or (
+        any(w in value for w in frozen_words)
+        and has("выключи программу", "выключи приложение", "выключи ее", "заверши программу", "закрой программу")
+    ):
+        return "shutdown"
+    if has(
+        "аварийная остановка",
+        "аварийную остановку",
+        "аварийный стоп",
+        "аварийно останови",
+        "аварийно остановить",
+        "аварийно стоп",
+        "экстренная остановка",
+        "экстренно останови",
+        "останови все активные задачи",
+        "останови все задачи",
+        "останови все процессы",
+        "останови все активные процессы",
+        "стоп все задачи",
+    ):
+        return "stop_all"
+    if any(w in value for w in frozen_words) and has("останови все", "останови всё", "останови все процессы", "прекрати все"):
+        return "stop_all"
+    if ("завис" in value or "не отвечает" in value) and has("останови", "стоп", "прекрати"):
+        return "stop_all"
+    return None
+
+
+def is_status_question(text: str) -> bool:
+    """Detect short spoken questions asking what the assistant is doing right now."""
+    value = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not value:
+        return False
+    phrases = (
+        "что ты делаешь",
+        "что делаешь",
+        "что ты сейчас делаешь",
+        "чем занимаешься",
+        "чем занят",
+        "чем занята",
+        "что сейчас происходит",
+        "что происходит",
+        "как продвигается",
+        "как процесс",
+        "как дела",
+        "как успехи",
+        "что там",
+        "ты работаешь",
+        "долго еще",
+        "сколько осталось",
+        "что ты там делаешь",
+    )
+    if any(phrase in value for phrase in phrases):
+        return True
+    stripped = value.strip(" ?!.,")
+    return stripped in {"что делаешь", "что ты делаешь", "чем занимаешься", "как дела", "как процесс"}
 
 
 def split_speech_chunks(
@@ -188,6 +275,7 @@ class VoiceAssistant:
         chunked_speech: bool = True,
         chunk_first_max_chars: int = 90,
         chunk_max_chars: int = 220,
+        emergency_callback: Callable[[str], None] | None = None,
     ):
         self.mic = mic
         self.wake = wake
@@ -220,6 +308,12 @@ class VoiceAssistant:
         self.chunked_speech = bool(chunked_speech)
         self.chunk_first_max_chars = max(20, int(chunk_first_max_chars))
         self.chunk_max_chars = max(self.chunk_first_max_chars, int(chunk_max_chars))
+        self._parent_events: list[str] = []
+        self._parent_events_lock = threading.Lock()
+        self.emergency_callback = emergency_callback
+        self._current_tool_name = ""
+        self._last_activity_message = ""
+        self._state_name = "idle"
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
@@ -315,6 +409,7 @@ class VoiceAssistant:
 
     # --- callbacks ------------------------------------------------------
     def _set_state(self, state: str, detail: str = "") -> None:
+        self._state_name = str(state or "")
         if state != "listening":
             self._report_wait(None)
         if self.on_state is not None:
@@ -338,6 +433,22 @@ class VoiceAssistant:
             return bool(self.should_continue())
         except Exception:  # noqa: BLE001
             return True
+
+    def enqueue_parent_event(self, text: str) -> None:
+        """Queue a child-session report for the parent session without interrupting it."""
+        message = str(text or "").strip()
+        if not message:
+            return
+        with self._parent_events_lock:
+            self._parent_events.append(message)
+
+    def _take_parent_events(self) -> str | None:
+        with self._parent_events_lock:
+            if not self._parent_events:
+                return None
+            messages = list(self._parent_events)
+            self._parent_events.clear()
+        return "\n\n".join(messages)
 
     def _speech_chunks(self, text: str) -> list[str]:
         normalized = " ".join(str(text or "").split())
@@ -443,6 +554,31 @@ class VoiceAssistant:
             if synth_thread.is_alive():
                 synth_thread.join(timeout=0.2)
 
+    def _handle_emergency_command(self, action: str) -> None:
+        op = str(action or "").strip().lower()
+        print(f"[voice] emergency command: {op}", flush=True)
+        if op == "stop_all":
+            self._stop_task_event.clear()
+            self._stop_playback()
+            if callable(self.emergency_callback):
+                try:
+                    self.emergency_callback("stop_all")
+                except Exception:  # noqa: BLE001
+                    pass
+            if self.speak_replies:
+                self._speak("Останавливаю все активные задачи.")
+            return
+        if op in {"shutdown", "restart"}:
+            self._stop_playback()
+            if self.speak_replies:
+                self._speak("Выключаю программу." if op == "shutdown" else "Перезагружаю программу.")
+            if callable(self.emergency_callback):
+                try:
+                    self.emergency_callback(op)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
     # --- spoken progress updates ---------------------------------------
     def _speak_progress_async(self, text: str, *, force: bool = False) -> None:
         message = " ".join(str(text or "").split()).strip()
@@ -473,15 +609,20 @@ class VoiceAssistant:
         message = " ".join(str(text or "").split()).strip()
         if not message:
             return
+        self._last_activity_message = message
         print(f"[announce] {message}", flush=True)
         if self.speak_replies and self._continue():
             self._speak_progress_async(message, force=True)
 
     def announce_tool_progress(self, tool_name: str) -> None:
         """Automatic short spoken updates for meaningful tool steps (throttled)."""
+        tool_key = str(tool_name or "").strip().lower()
+        self._current_tool_name = tool_key
+        phrase = PROGRESS_PHRASES.get(tool_key)
+        if phrase:
+            self._last_activity_message = phrase
         if not self.speak_progress or not self.speak_replies:
             return
-        phrase = PROGRESS_PHRASES.get(str(tool_name or "").strip().lower())
         if not phrase:
             return
         if phrase == self._last_progress_phrase:
@@ -491,6 +632,36 @@ class VoiceAssistant:
             return
         self._last_progress_phrase = phrase
         self._speak_progress_async(phrase)
+
+    def _status_answer_text(self, agent: Any = None) -> str:
+        """Short spoken status for 'what are you doing?' while a task is running."""
+        if self._last_activity_message:
+            return self._last_activity_message
+        tool = ""
+        if agent is not None:
+            tool = str(getattr(agent, "current_tool_name", "") or "").strip().lower()
+        if not tool:
+            tool = self._current_tool_name
+        if tool:
+            phrase = PROGRESS_PHRASES.get(tool)
+            if phrase:
+                return "Сейчас " + phrase[0].lower() + phrase[1:]
+            return f"Сейчас выполняю шаг: {tool}."
+        state = self._state_name
+        if state in {"thinking"}:
+            return "Я думаю над задачей."
+        if state in {"acting"}:
+            return "Я выполняю задачу."
+        if state == "speaking":
+            return "Я отвечаю."
+        return "Я на связи и жду команду."
+
+    def _answer_status_question(self, agent: Any = None) -> str:
+        answer = self._status_answer_text(agent)
+        print(f"[voice] status question -> {answer}", flush=True)
+        if self.speak_replies and self._continue():
+            self._speak_progress_async(answer, force=True)
+        return answer
 
     def request_cancel(self) -> None:
         """Cancel the current task/answer (called by the indicator stop button)."""
@@ -985,7 +1156,17 @@ class VoiceAssistant:
                 if stop_event.is_set():
                     break
                 if text:
-                    self._submit_agent_interrupt(agent, text)
+                    emergency = detect_emergency_command(text)
+                    if emergency is not None:
+                        try:
+                            agent.request_cancel()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._handle_emergency_command(emergency)
+                    elif is_status_question(text):
+                        self._answer_status_question(agent)
+                    else:
+                        self._submit_agent_interrupt(agent, text)
                 if stop_event.is_set():
                     break
                 try:
@@ -1108,6 +1289,10 @@ class VoiceAssistant:
     # --- main loop ------------------------------------------------------
     def _listen_command(self) -> str:
         """Wait for the wake word and record/transcribe the following command."""
+        event = self._take_parent_events()
+        if event is not None:
+            self._emit_ready_once()
+            return PARENT_EVENT_MARK + event
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
         self._open_mic()
@@ -1117,6 +1302,9 @@ class VoiceAssistant:
         while True:
             if not self._continue():
                 return ""
+            event = self._take_parent_events()
+            if event is not None:
+                return PARENT_EVENT_MARK + event
             chunk = self._read_chunk()
             if self._is_screen_locked():
                 continue
@@ -1143,10 +1331,12 @@ class VoiceAssistant:
         """
         if not self._continue():
             return False
-        text = self._listen_command()
+        raw_text = self._listen_command()
+        is_parent_event = raw_text.startswith(PARENT_EVENT_MARK)
+        text = raw_text[len(PARENT_EVENT_MARK) :] if is_parent_event else raw_text
         if not text:
             return False
-        if self._is_screen_locked():
+        if not is_parent_event and self._is_screen_locked():
             self._set_state("waiting_wake")
             return False
         self._stop_task_event.clear()
@@ -1156,20 +1346,31 @@ class VoiceAssistant:
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return processed
-            cleaned = self._strip_wake_prefix(text) or text.strip()
-            self._emit_transcript(cleaned)
-            if self._is_stop_command(cleaned):
-                print("[voice] stop command.", flush=True)
-                self._stop_task_event.clear()
-                self._set_state("waiting_wake")
-                return True
-            if self._is_screen_locked():
-                print("[voice] screen locked; ignoring command.", flush=True)
-                self._stop_task_event.clear()
-                self._set_state("waiting_wake")
-                return processed
+            if is_parent_event:
+                cleaned = text.strip()
+            else:
+                cleaned = self._strip_wake_prefix(text) or text.strip()
+                self._emit_transcript(cleaned)
+                emergency = detect_emergency_command(cleaned)
+                if emergency is not None:
+                    self._handle_emergency_command(emergency)
+                    self._stop_task_event.clear()
+                    self._set_state("waiting_wake")
+                    return True
+                if self._is_stop_command(cleaned):
+                    print("[voice] stop command.", flush=True)
+                    self._stop_task_event.clear()
+                    self._set_state("waiting_wake")
+                    return True
+                if self._is_screen_locked():
+                    print("[voice] screen locked; ignoring command.", flush=True)
+                    self._stop_task_event.clear()
+                    self._set_state("waiting_wake")
+                    return processed
             processed = True
             self._stop_task_event.clear()
+            self._last_activity_message = ""
+            self._current_tool_name = ""
             monitor = None
             cancelled = False
             if self.agent_interrupt_monitor and hasattr(self.agent, "inject_user_message"):
@@ -1218,6 +1419,7 @@ class VoiceAssistant:
                             self._set_state("waiting_wake")
                             return processed
                         text = cleaned_next
+                        is_parent_event = False
                         continue
                     if outcome == "empty":
                         self._stop_task_event.clear()
@@ -1256,6 +1458,9 @@ def build_voice_assistant(
     on_wait_progress: Callable[[float | None], None] | None = None,
     on_ready: Callable[[], None] | None = None,
     overlay: Any = None,
+    child_manager: Any = None,
+    webui_server: Any = None,
+    emergency_callback: Callable[[str], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
 
@@ -1342,6 +1547,9 @@ def build_voice_assistant(
         on_context=context_changed,
         on_compaction=context_compacted,
         overlay=overlay,
+        child_manager=child_manager,
+        webui_server=webui_server,
+        emergency_callback=emergency_callback,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),
@@ -1368,6 +1576,7 @@ def build_voice_assistant(
         speak_progress=bool(cfg.get("voice.speak_progress", True)),
         progress_delay_s=float(cfg.get("voice.progress_delay_s", 5.0)),
         progress_interval_s=float(cfg.get("voice.progress_interval_s", 8.0)),
+        emergency_callback=emergency_callback,
     )
     holder["assistant"] = assistant
     return assistant

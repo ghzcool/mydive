@@ -10,6 +10,7 @@ ROOT = Path(SPECPATH).parent
 datas = [
     (str(ROOT / "config.example.toml"), "."),
     (str(ROOT / "chrome-extension"), "chrome-extension"),
+    (str(ROOT / "docs" / "user_guide"), "docs/user_guide"),
 ]
 binaries = []
 hiddenimports = collect_submodules("mydive") + [
@@ -19,6 +20,11 @@ hiddenimports = collect_submodules("mydive") + [
     "greenlet",
     "pyee",
     "psutil",
+    # Qt modules for video/web overlay blocks (PySide6-Addons / PySide6-WebEngine):
+    "PySide6.QtMultimedia",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtNetwork",
 ]
 
 # Packages imported lazily by MyDive modules or loaded dynamically at runtime.

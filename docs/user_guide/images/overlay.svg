@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 540" width="900" height="540">
+<rect width="900" height="540" rx="22" fill="#eaf3fb"/>
+<rect x="35" y="30" width="830" height="480" rx="16" fill="#dfeaf4" stroke="#b9cfe2"/>
+<rect x="70" y="62" width="330" height="220" rx="14" fill="#11161f" stroke="#5aa9ff" stroke-width="3"/>
+<rect x="70" y="62" width="330" height="34" rx="14" fill="#1a2635"/><text x="88" y="86" font-family="Segoe UI, Arial" font-size="19" fill="#8ec8ff">Текст · План на день</text>
+<text x="92" y="128" font-family="Segoe UI, Arial" font-size="20" fill="#f3f6fa">1. Позвонить врачу</text>
+<text x="92" y="160" font-family="Segoe UI, Arial" font-size="20" fill="#f3f6fa">2. Купить хлеб и молоко</text>
+<text x="92" y="192" font-family="Segoe UI, Arial" font-size="20" fill="#f3f6fa">3. Погулять перед сном</text>
+<text x="92" y="224" font-family="Segoe UI, Arial" font-size="20" fill="#f3f6fa">4. Позвонить внуку</text>
+<rect x="450" y="62" width="380" height="220" rx="14" fill="#11161f" stroke="#ffb454" stroke-width="3"/>
+<rect x="450" y="62" width="380" height="34" rx="14" fill="#2a241b"/><text x="468" y="86" font-family="Segoe UI, Arial" font-size="19" fill="#ffcf8f">Картинка · Кот в шарфе</text>
+<circle cx="640" cy="165" r="48" fill="#e8a45c"/><circle cx="622" cy="153" r="6" fill="#2b1b0e"/><circle cx="658" cy="153" r="6" fill="#2b1b0e"/><path d="M628 178 Q640 190 652 178" stroke="#2b1b0e" stroke-width="4" fill="none"/><rect x="610" y="205" width="60" height="26" rx="12" fill="#8c3b3b"/>
+<rect x="70" y="310" width="360" height="170" rx="14" fill="#11161f" stroke="#b48cff" stroke-width="3"/>
+<rect x="70" y="310" width="360" height="34" rx="14" fill="#211b2e"/><text x="88" y="334" font-family="Segoe UI, Arial" font-size="19" fill="#d8c4ff">Видео · Любимый фильм</text>
+<polygon points="235,365 235,425 288,395" fill="#ffffff"/><rect x="88" y="452" width="324" height="6" rx="3" fill="#59616d"/><rect x="88" y="452" width="118" height="6" rx="3" fill="#ffffff"/>
+<rect x="460" y="310" width="370" height="170" rx="14" fill="#11161f" stroke="#4fd1c5" stroke-width="3"/>
+<rect x="460" y="310" width="370" height="34" rx="14" fill="#162a2d"/><text x="478" y="334" font-family="Segoe UI, Arial" font-size="19" fill="#91efdf">Сайт · Погода</text>
+<rect x="490" y="365" width="310" height="82" rx="10" fill="#eef9f8"/><text x="512" y="400" font-family="Segoe UI, Arial" font-size="22" fill="#175e58">+18°C, облачно</text><text x="512" y="430" font-family="Segoe UI, Arial" font-size="17" fill="#43716d">Можно двигать и менять размер</text>
+</svg>

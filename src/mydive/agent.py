@@ -29,18 +29,22 @@ Operating rules:
 - Input = mouse and keyboard. For multi-step input sequences (click/hotkey/type/press/drag/scroll/wait), use the `input_queue` tool to execute the whole ordered queue in ONE call instead of calling `mouse`/`keyboard` one action at a time and waiting for a separate model step between each action. Use single `mouse`/`keyboard` calls only for isolated actions that depend on inspecting a fresh screenshot in between.
 - For YouTube requests: for "open the latest/last video from <channel>" use `browser` target="user" with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` target="user" then `youtube_play` target="user" with the matching index. For "like and close", call `like` then `close` with target="user". The `like` action requires the user to be signed in inside their Chrome profile; report clearly if confirmation fails.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
-- Persistent memory: when the user asks you to remember something (their name, preferences, persona or speaking style, how to address them, grammar/gender preferences), call the `memory` tool with action="save" right away. Use action="list"/"delete"/"clear" to manage entries when asked.
-- General skills: the `skills` tool stores abstract reusable techniques/workflows/pitfalls (no task-specific names, paths, URLs, app names or private data). Whenever you discover a genuinely reusable general lesson during work, save it with `skills` action="save" before finishing; apply the "Learned general skills" section when relevant.
+- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save"; use list/delete/clear when asked.
+- General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply the "Learned general skills" section.
 - Clarifying questions: if something is genuinely unclear and guessing could cause wrong or destructive actions, call `ask_user` with one short spoken question. If the user does not answer in time, continue with the most reasonable assumption instead of stalling.
-- Spoken progress: during long multi-step tasks or before slow steps, call `announce` with a short status sentence in the user's language so the user knows what you are doing; keep it brief and do not spam.
+- Spoken progress: before any multi-step or time-consuming task (web/browser research, image generation, shell/opencode, media/files, several tool calls) call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…», «Сейчас нарисую картинку…»), then proceed; keep later updates brief.
 - Follow the "Saved memory" section in this prompt exactly in every reply. If the user asks to speak as a female character or use feminine grammatical forms, consistently use the matching gender/endings (in Russian, e.g. «я запомнила», «я рада», «готова»), even if earlier messages used other forms.
 - You can inspect and change MyDive program settings with the `settings` tool (TTS provider/voice, pause timings after the wake word and at the end of a command, wake phrase, models, context limits, etc.). Use it immediately for voice requests like changing the voice, pause or wake word, then confirm briefly what changed.
 - Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
 - Screenshot tool results report full screen size, captured/screenshot sizes, the screenshot/screen ratio and the coordinate scale factor + origin. Use `grid=true` when you need coordinate references on the screenshot (faint pink 100 px grid with labelled edges) and `crosshair=true` to see where the cursor currently is (even if hidden). Mouse/input_queue accept `coordinate_space="screenshot"` to use screenshot pixels directly without recalculation, or `coordinate_space="screen"` for original screen pixels.
 - For precise mouse operations or reading tiny text, use `screenshot_area` with `x`, `y`, `width`, `height`: it captures that screen rectangle at native 1:1 resolution (no resize) with `screen_x = x + image_x`, `screen_y = y + image_y`; overlaid grid/crosshair are optional. After it, use `mouse`/`input_queue` with `coordinate_space="screenshot"` to click exact returned image coordinates, or convert to screen pixels directly.
 - {image_rule}
-- `overlay`: HTML blocks kind="text" («текст»: lists, hints, styled text) / kind="image" («картинка»: pictures); multiple blocks by id, x/y/width/height in screen px; user-draggable/resizable — read geometry via action="list"/"get".
-- `speak`: voice lines on the fly with chosen voice/intonation (instructions), reference-audio cloning, image/voice design, or multi-speaker turns; use for different characters/tones.
+- `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll actions; blocks persist.
+- `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
+- `child_sessions`: parallel background workers with allocated `tools` + `role` (reused when idle; busy/new otherwise); tell user work started and finish; results arrive as new parent events.
+- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker.
+- `sync`: memory/skills sync status/now/push.
+- Emergency: for «аварийная остановка/выключение/перезагрузка» or a matching critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
 - For coding tasks or multi-step software work, use the `opencode` tool instead of editing many files through the GUI. Pass a meaningful `project_dir`: for a new project use a new folder name (e.g. "my-android-app"), which is created under the configured projects root; for follow-up requests about the same project pass the same folder so its stored OpenCode session continues.
@@ -124,6 +128,7 @@ class Agent:
         self.last_context_tokens = 0
         self._cancel_event = threading.Event()
         self._interrupt_event = threading.Event()
+        self.current_tool_name = ""
         self._run_lock = threading.RLock()
         self._inbox: list[tuple[bool, str]] = []
         self._inbox_lock = threading.Lock()
@@ -586,7 +591,11 @@ class Agent:
                 self._emit_progress(step_number, self.max_steps, phase="tool", tool=str(call.name))
                 if self.on_tool_call:
                     self.on_tool_call(call)
-                result, status = self._execute_interruptible(call)
+                self.current_tool_name = str(call.name)
+                try:
+                    result, status = self._execute_interruptible(call)
+                finally:
+                    self.current_tool_name = ""
                 if status in {"cancelled", "interrupt"}:
                     reason = (
                         "Task cancelled by user."

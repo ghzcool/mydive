@@ -33,6 +33,14 @@ OpenRouter TTS (`tts.active = "openrouter"` or via the `speak` tool with `provid
 
 Portable ImageMagick (`%LOCALAPPDATA%\MyDive\imagemagick\magick.exe`) and FFmpeg (`%LOCALAPPDATA%\MyDive\ffmpeg\bin\ffmpeg.exe`, `ffprobe.exe`) are downloaded from upstream by `installer/install_resources.ps1` during installation (not stored in `resources-v1` or bundled in the app); dev builds can point `tools.imagemagick.magick_path` / `tools.ffmpeg.ffmpeg_path` at local copies. Tools `imagemagick`/`ffmpeg` are unit-tested with mocked runners; installer resource logs go to `%LOCALAPPDATA%\MyDive\logs\install-resources.log`.
 
+Stage 13 (v0.1.16) development notes:
+- Desktop extra `desktop` installs `PySide6-Essentials`, `PySide6-Addons` and `PySide6-WebEngine`. Video overlay blocks use QtMultimedia (`QMediaPlayer`/`QVideoSink`); website overlay blocks use QtWebEngine (`QWebEngineView`, bundled by PyInstaller with `PySide6.QtMultimedia`/`PySide6.QtWebEngineCore`/`PySide6.QtWebEngineWidgets` hidden imports). Offscreen Qt tests for web blocks can set `QTWEBENGINE_DISABLE_SANDBOX=1` and `QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu --no-sandbox`.
+- Overlay state is saved/restored by `OverlayManager(..., persist=True)` in `.mydive/overlays.json`; tests cover groups, persistence, scroll tool, video HUD/fading and web controls in `tests/test_overlay_advanced.py`.
+- Sync providers live in `src/mydive/sync/` (`folder`, `webdav`, `s3`, `git`, `local`, `manager.py`); unit tests mock WebDAV/S3 with `httpx.MockTransport` and use a local bare Git repo. Secrets only come from `.env` (`SYNC_WEBDAV_PASSWORD`, `SYNC_S3_ACCESS_KEY`, `SYNC_S3_SECRET_KEY`, `SYNC_S3_SESSION_TOKEN`).
+- Local web UI server `mydive.webui` binds 127.0.0.1 (`tools.webui.port`, default 39300; choose port 0 in tests) and persists pages in `.mydive/webui`; tests use loopback HTTP and a fake overlay.
+- Child sessions (`mydive.child_sessions`, tool `child_sessions`) use a restricted tool registry built with `build_default_registry(..., only=...)`; tests monkeypatch `mydive.child_sessions.create_llm` and verify reuse/busy/new-session behavior, metadata persistence and queued parent events in `VoiceAssistant`.
+- The user guide is `docs/user_guide/index.html` with SVG illustrations in `docs/user_guide/images/`; it is bundled via `packaging/mydive.spec` datas as `docs/user_guide`.
+
 ## Commands
 
 ```powershell

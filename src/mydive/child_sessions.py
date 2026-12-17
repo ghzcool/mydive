@@ -1,0 +1,618 @@
+"""Reusable background child sessions (parallel workers reporting back to the parent)."""
+
+from __future__ import annotations
+
+import json
+import threading
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from .agent import Agent, TaskCancelled, default_system_prompt
+from .config import Config
+from .llm import create_llm
+from .memory import MemoryStore, SkillStore
+from .sync import resolve_store_paths
+from .tools import BUILTIN_TOOL_CLASSES, ToolRegistry, build_default_registry
+
+# Child sessions must never talk to or listen to the user directly.
+FORBIDDEN_CHILD_TOOLS = {
+    "ask_user",
+    "announce",
+    "speak",
+    "child_sessions",
+}
+
+CHILD_SYSTEM_PROMPT = """
+You are a background child worker session created by the main MyDive assistant.
+Rules for child sessions:
+- You cannot listen, speak, ask the user questions or send messages to the user. The tools
+  `ask_user`, `announce`, `speak` and `child_sessions` are unavailable to you.
+- Use only the tools allocated to you for this task. Work autonomously and efficiently.
+- If something is ambiguous, choose the most reasonable assumption and state it in your report.
+- When finished, reply with a concise factual report for the parent session: what you did,
+  concrete results (URLs, file paths, answers, numbers) and any errors or assumptions.
+- Do not address the user directly and do not produce a final conversational answer for the user;
+  the parent session will decide how to report the result.
+"""
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _normalize_tools(tools: Any) -> list[str]:
+    if isinstance(tools, str):
+        parts = [part.strip() for part in tools.replace(";", ",").split(",")]
+    elif isinstance(tools, (list, tuple, set)):
+        parts = [str(part).strip() for part in tools]
+    else:
+        raise ValueError("tools must be a list of tool names")
+    result: list[str] = []
+    for part in parts:
+        item = str(part or "").strip().lower()
+        if item and item not in result:
+            result.append(item)
+    return result
+
+
+@dataclass
+class ChildSession:
+    id: str
+    name: str
+    role: str
+    profile_key: str
+    allowed_tools: list[str]
+    state: str = "idle"
+    created_at: str = field(default_factory=_now_iso)
+    last_used_at: str = field(default_factory=_now_iso)
+    current_task: str = ""
+    current_tool: str = ""
+    last_task: str = ""
+    last_result: str = ""
+    last_error: str = ""
+    task_count: int = 0
+    agent: Any = None
+    thread: threading.Thread | None = None
+    done_event: threading.Event = field(default_factory=threading.Event)
+    cancel_requested: bool = False
+
+    def __post_init__(self) -> None:
+        self.done_event.set()
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "role": self.role,
+            "profile_key": self.profile_key,
+            "allowed_tools": list(self.allowed_tools),
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at,
+            "last_task": self.last_task,
+            "last_result": self.last_result,
+            "last_error": self.last_error,
+            "task_count": int(self.task_count),
+        }
+
+    def info(self) -> dict[str, Any]:
+        return {
+            "session_id": self.id,
+            "id": self.id,
+            "name": self.name,
+            "role": self.role,
+            "state": self.state,
+            "running": self.state == "running",
+            "allowed_tools": list(self.allowed_tools),
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at,
+            "current_task": self.current_task,
+            "current_tool": self.current_tool,
+            "last_task": self.last_task,
+            "last_result": self.last_result,
+            "last_error": self.last_error,
+            "task_count": int(self.task_count),
+            "messages": len(getattr(self.agent, "messages", []) or []) if self.agent is not None else 0,
+        }
+
+
+class ChildSessionManager:
+    """Owns reusable child worker sessions and their background runs."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        overlay: Any = None,
+        on_report: Callable[[str, dict[str, Any]], None] | None = None,
+        on_log: Callable[[str], None] | None = None,
+        on_state_changed: Callable[[], None] | None = None,
+        state_path: str | Path | None = None,
+    ):
+        self.cfg = cfg
+        self.root = cfg.root
+        self.overlay = overlay
+        self.on_report = on_report
+        self.on_log = on_log
+        self.on_state_changed = on_state_changed
+        self._lock = threading.RLock()
+        self._sessions: dict[str, ChildSession] = {}
+        self._closed = False
+        self._state_path = cfg.resolve_path(state_path or ".mydive/child_sessions.json")
+        self._sessions_dir = cfg.resolve_path(".mydive/child_sessions")
+        self._load_metadata()
+
+    # --- metadata ------------------------------------------------------
+    def _load_metadata(self) -> None:
+        if not self._state_path.is_file():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        entries = data.get("sessions", []) if isinstance(data, dict) else []
+        if not isinstance(entries, list):
+            return
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("id") or "").strip()
+            if not sid or sid in self._sessions:
+                continue
+            tools = _normalize_tools(raw.get("allowed_tools", []))
+            role = str(raw.get("role") or "").strip()
+            profile_key = str(raw.get("profile_key") or "").strip() or self._make_profile_key(role, tools)
+            session = ChildSession(
+                id=sid,
+                name=str(raw.get("name") or sid),
+                role=role,
+                profile_key=profile_key,
+                allowed_tools=tools,
+                created_at=str(raw.get("created_at") or _now_iso()),
+                last_used_at=str(raw.get("last_used_at") or _now_iso()),
+                last_task=str(raw.get("last_task") or ""),
+                last_result=str(raw.get("last_result") or ""),
+                last_error=str(raw.get("last_error") or ""),
+                task_count=int(raw.get("task_count") or 0),
+            )
+            self._sessions[sid] = session
+
+    def _save_metadata(self) -> None:
+        with self._lock:
+            payload = {
+                "version": 1,
+                "saved_at": _now_iso(),
+                "sessions": [
+                    session.to_metadata()
+                    for session in sorted(self._sessions.values(), key=lambda s: s.id)
+                ],
+            }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --- helpers -------------------------------------------------------
+    def log(self, message: str) -> None:
+        if self.on_log is not None:
+            try:
+                self.on_log(message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _emit_state_changed(self) -> None:
+        if self.on_state_changed is not None:
+            try:
+                self.on_state_changed()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _make_profile_key(role: str, tools: list[str]) -> str:
+        role_norm = " ".join(str(role or "").split()).strip().lower()
+        tool_key = ",".join(sorted(tools))
+        if role_norm:
+            return f"role:{role_norm}|tools:{tool_key}"
+        return f"tools:{tool_key}"
+
+    def _next_id(self) -> str:
+        existing = set(self._sessions)
+        index = 1
+        while f"child-{index}" in existing:
+            index += 1
+        return f"child-{index}"
+
+    def _validate_tools(self, tools: list[str]) -> None:
+        if not tools:
+            return
+        disabled = {str(x).lower() for x in (self.cfg.get("tools.disabled", []) or [])}
+        forbidden = sorted(set(tools) & FORBIDDEN_CHILD_TOOLS)
+        if forbidden:
+            raise ValueError(
+                "child sessions cannot use interactive/user-facing tools: " + ", ".join(forbidden)
+            )
+        unknown = [name for name in tools if name not in BUILTIN_TOOL_CLASSES]
+        if unknown:
+            raise ValueError(
+                "unknown tool(s) for child session: "
+                + ", ".join(unknown)
+                + "; available: "
+                + ", ".join(sorted(BUILTIN_TOOL_CLASSES))
+            )
+        disabled_used = [name for name in tools if name in disabled]
+        if disabled_used:
+            raise ValueError("tool(s) disabled in settings: " + ", ".join(disabled_used))
+
+    def _build_agent(self, session: ChildSession) -> Agent:
+        cfg = self.cfg
+        llm = create_llm(cfg)
+        only = {name for name in session.allowed_tools if name not in FORBIDDEN_CHILD_TOOLS}
+        registry = build_default_registry(
+            cfg,
+            overlay=self.overlay,
+            only=only,
+        )
+
+        def on_tool_call(call: Any) -> None:
+            with self._lock:
+                session.current_tool = str(getattr(call, "name", "") or "")
+            self.log(f"[{session.id}] tool {session.current_tool}")
+
+        def on_tool_result(call: Any, result: Any) -> None:
+            with self._lock:
+                session.current_tool = ""
+            note = "error" if getattr(result, "is_error", False) else "ok"
+            self.log(f"[{session.id}] {getattr(call, 'name', 'tool')} -> {note}")
+
+        paths = resolve_store_paths(cfg)
+        memory_store = MemoryStore(paths["memory"])
+        skill_store = SkillStore(paths["skills"])
+        system_prompt = (
+            default_system_prompt(images_enabled=bool(cfg.get("images.enabled", True)))
+            + "\n"
+            + CHILD_SYSTEM_PROMPT
+        )
+        session_file = self._sessions_dir / f"{session.id}.json"
+        return Agent(
+            llm,
+            registry,
+            max_steps=int(cfg.get("llm.max_steps", 200)),
+            max_history_messages=int(cfg.get("llm.max_history_messages", 60)),
+            system_prompt=system_prompt,
+            confirm=lambda _reason: False,
+            on_tool_call=on_tool_call,
+            on_tool_result=on_tool_result,
+            memory_store=memory_store,
+            skill_store=skill_store,
+            auto_learn_skills=False,
+            context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
+            compact_at_ratio=float(cfg.get("llm.compact_at_ratio", 0.7)),
+            compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
+            session_path=session_file,
+        )
+
+    def _format_parent_report(
+        self,
+        session: ChildSession,
+        *,
+        status: str,
+        result: str,
+        error: str = "",
+    ) -> str:
+        lines = [
+            "[Child session report]",
+            f"Session: {session.name} ({session.id}); role: {session.role or 'general'}",
+            f"Task: {session.last_task}",
+            f"Status: {status}",
+        ]
+        if result:
+            lines.append(f"Result:\n{result[:6000]}")
+        if error:
+            lines.append(f"Error: {error[:2000]}")
+        lines.append(
+            "This is a background child session result. Briefly inform the user about the outcome "
+            "in their language. Do not repeat the task unless the user asks."
+        )
+        return "\n".join(lines)
+
+    def _deliver_report(self, session: ChildSession, text: str) -> None:
+        self.log(f"[{session.id}] report: {text.splitlines()[3][:160] if len(text.splitlines()) > 3 else text[:160]}")
+        if self.on_report is not None:
+            try:
+                self.on_report(text, session.info())
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[{session.id}] report callback failed: {type(exc).__name__}: {exc}")
+        else:
+            print(f"[child] {text}", flush=True)
+
+    # --- public API ----------------------------------------------------
+    def start_task(
+        self,
+        *,
+        task: str,
+        tools: Any,
+        role: str = "",
+        name: str = "",
+        context: str = "",
+        notify_parent: bool = True,
+        reuse: bool = True,
+    ) -> dict[str, Any]:
+        task_text = " ".join(str(task or "").split()).strip()
+        if not task_text:
+            raise ValueError("task must not be empty")
+        tool_list = _normalize_tools(tools)
+        self._validate_tools(tool_list)
+        role_text = " ".join(str(role or "").split()).strip()
+        profile_key = self._make_profile_key(role_text, tool_list)
+        context_text = str(context or "").strip()
+        chosen: ChildSession | None = None
+        reused = False
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("child session manager is closed")
+            if reuse:
+                candidates = [
+                    s
+                    for s in self._sessions.values()
+                    if s.state == "idle"
+                    and s.profile_key == profile_key
+                    and not s.cancel_requested
+                ]
+                if candidates:
+                    candidates.sort(key=lambda s: s.last_used_at, reverse=True)
+                    chosen = candidates[0]
+            if chosen is None:
+                session_id = self._next_id()
+                display_name = " ".join(str(name or "").split()).strip() or role_text or (
+                    ", ".join(tool_list[:2]) if tool_list else "worker"
+                )
+                chosen = ChildSession(
+                    id=session_id,
+                    name=display_name,
+                    role=role_text,
+                    profile_key=profile_key,
+                    allowed_tools=tool_list,
+                )
+                self._sessions[session_id] = chosen
+            else:
+                reused = True
+                if name and str(name).strip():
+                    chosen.name = " ".join(str(name).split()).strip()[:80]
+            chosen.state = "running"
+            chosen.current_task = task_text
+            chosen.current_tool = ""
+            chosen.last_task = task_text
+            chosen.last_result = ""
+            chosen.last_error = ""
+            chosen.cancel_requested = False
+            chosen.last_used_at = _now_iso()
+            chosen.task_count += 1
+            chosen.done_event.clear()
+            prompt = task_text
+            if context_text:
+                prompt = f"{task_text}\n\nAdditional context from the parent session:\n{context_text}"
+            session = chosen
+
+        def worker() -> None:
+            status = "completed"
+            result_text = ""
+            error_text = ""
+            try:
+                with self._lock:
+                    agent = session.agent
+                if agent is None:
+                    agent = self._build_agent(session)
+                    with self._lock:
+                        session.agent = agent
+                if session.cancel_requested:
+                    raise TaskCancelled()
+                answer = agent.run(prompt)
+                if session.cancel_requested:
+                    raise TaskCancelled()
+                result_text = str(answer or "").strip()
+                if not result_text:
+                    result_text = "(child session returned an empty answer)"
+                with self._lock:
+                    session.last_result = result_text
+                    session.last_error = ""
+                    session.state = "idle"
+                    session.current_tool = ""
+                    session.current_task = ""
+            except TaskCancelled:
+                status = "cancelled"
+                result_text = ""
+                error_text = "cancelled"
+                with self._lock:
+                    session.last_error = "cancelled"
+                    session.last_result = ""
+                    session.state = "idle"
+                    session.current_tool = ""
+                    session.current_task = ""
+            except Exception as exc:  # noqa: BLE001
+                status = "error"
+                error_text = f"{type(exc).__name__}: {exc}"
+                result_text = ""
+                with self._lock:
+                    session.last_error = error_text
+                    session.last_result = ""
+                    session.state = "error"
+                    session.current_tool = ""
+                    session.current_task = ""
+                self.log(f"[{session.id}] failed: {error_text}\n{traceback.format_exc()}")
+            finally:
+                try:
+                    with self._lock:
+                        agent = session.agent
+                    if agent is not None and hasattr(agent, "save_session"):
+                        agent.save_session()
+                except Exception:  # noqa: BLE001
+                    pass
+                with self._lock:
+                    session.done_event.set()
+                    session.thread = None
+                self._save_metadata()
+                self._emit_state_changed()
+                if notify_parent:
+                    report = self._format_parent_report(
+                        session, status=status, result=result_text, error=error_text
+                    )
+                    self._deliver_report(session, report)
+
+        worker_thread = threading.Thread(
+            target=worker,
+            daemon=True,
+            name=f"mydive-child-{session.id}",
+        )
+        with self._lock:
+            session.thread = worker_thread
+        worker_thread.start()
+        self._save_metadata()
+        self._emit_state_changed()
+        info = self.get_session(session.id)
+        info["reused"] = reused
+        return info
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            sessions = sorted(self._sessions.values(), key=lambda s: s.id)
+            return [session.info() for session in sessions]
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"child session '{sid}' not found")
+        return session.info()
+
+    def cancel_session(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise ValueError(f"child session '{sid}' not found")
+            running = session.state == "running"
+            if running:
+                session.cancel_requested = True
+            agent = session.agent if running else None
+        if agent is not None and hasattr(agent, "request_cancel"):
+            try:
+                agent.request_cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        if running:
+            self.log(f"[{sid}] cancel requested")
+        info = self.get_session(sid)
+        info["cancelled"] = bool(running)
+        return info
+
+    def list_active_sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            sessions = [s for s in self._sessions.values() if s.state == "running"]
+            return [session.info() for session in sorted(sessions, key=lambda s: s.id)]
+
+    def cancel_all(self) -> dict[str, Any]:
+        """Request cancellation of every running child session."""
+        with self._lock:
+            running = [s for s in self._sessions.values() if s.state == "running"]
+        ids: list[str] = []
+        for session in running:
+            try:
+                self.cancel_session(session.id)
+                ids.append(session.id)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"cancelled": len(ids), "ids": sorted(ids)}
+
+    def wait_session(self, session_id: str, timeout_s: float = 60.0) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"child session '{sid}' not found")
+        timeout = max(0.1, min(300.0, float(timeout_s or 60.0)))
+        finished = session.done_event.wait(timeout)
+        info = self.get_session(sid)
+        info["waited"] = bool(finished)
+        info["timed_out"] = not bool(finished)
+        return info
+
+    def delete_session(self, session_id: str, *, cancel_running: bool = False) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise ValueError(f"child session '{sid}' not found")
+            if session.state == "running":
+                if not cancel_running:
+                    raise ValueError(f"child session '{sid}' is running; stop it first")
+                session.cancel_requested = True
+                if session.agent is not None:
+                    try:
+                        session.agent.request_cancel()
+                    except Exception:  # noqa: BLE001
+                        pass
+                # leave it registered until its worker finishes; mark for deletion via thread join impossible
+                # to guarantee immediate; raise a clear error unless the caller waits.
+                raise ValueError(f"child session '{sid}' is stopping; wait for it to stop, then delete")
+            agent = session.agent
+            self._sessions.pop(sid, None)
+        if agent is not None:
+            try:
+                agent.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            session_file = self._sessions_dir / f"{sid}.json"
+            if session_file.is_file():
+                session_file.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+        self._save_metadata()
+        self._emit_state_changed()
+        self.log(f"[{sid}] deleted")
+        return {"deleted": sid}
+
+    def clear_idle(self) -> dict[str, Any]:
+        removed: list[str] = []
+        with self._lock:
+            targets = [s for s in self._sessions.values() if s.state != "running"]
+            for session in targets:
+                self._sessions.pop(session.id, None)
+                removed.append(session.id)
+        for sid in removed:
+            try:
+                f = self._sessions_dir / f"{sid}.json"
+                if f.is_file():
+                    f.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+        if removed:
+            self._save_metadata()
+            self._emit_state_changed()
+            self.log(f"[child] cleared {len(removed)} idle session(s)")
+        return {"removed": len(removed), "ids": removed}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            agents = [s.agent for s in self._sessions.values() if s.agent is not None]
+        for agent in agents:
+            if hasattr(agent, "request_cancel"):
+                try:
+                    agent.request_cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+        for agent in agents:
+            if hasattr(agent, "close"):
+                try:
+                    agent.close()
+                except Exception:  # noqa: BLE001
+                    pass

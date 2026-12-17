@@ -956,7 +956,25 @@ def test_overlay_optional_header_and_minimum_80x80(qapp, tmp_path: Path):
         assert image["header"] is False and image["scrollable"] is False
         img_window = manager._blocks[image["id"]]
         assert img_window._view.geometry().y() == FRAME_MARGIN
-        assert img_window._view.geometry().height() == 80 - FRAME_MARGIN
+        assert img_window._view.geometry().height() == 80 - 2 * FRAME_MARGIN
+        # Header height is consistently excluded from content on a normal block.
+        headed = manager.show(kind="text", text="headed", width=300, height=200)
+        qapp.processEvents()
+        headed_window = manager._blocks[headed["id"]]
+        assert headed_window._view.geometry().y() == HEADER_HEIGHT
+        assert headed_window._view.geometry().height() == 200 - HEADER_HEIGHT - FRAME_MARGIN
+        # Border can be turned off for edge-to-edge content.
+        borderless = manager.show(
+            kind="text", text="borderless", width=300, height=200, header=False, border=False
+        )
+        qapp.processEvents()
+        assert borderless["border"] is False
+        borderless_window = manager._blocks[borderless["id"]]
+        assert borderless_window._view.geometry().getRect() == (0, 0, 300, 200)
+        borderless_head = manager.update(block_id=borderless["id"], header=True)
+        qapp.processEvents()
+        assert borderless_head["header"] is True and borderless_head["border"] is False
+        assert borderless_window._view.geometry().getRect() == (0, HEADER_HEIGHT, 300, 200 - HEADER_HEIGHT)
     finally:
         manager.close_all()
 

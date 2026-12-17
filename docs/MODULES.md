@@ -54,10 +54,36 @@ class TTSClient(ABC):
 | `voxcpm2` | Local VoxCPM2 runtime via existing script | `[tts.voxcpm2]` | `script_path` (default `~/.config/opencode/skills/speak-text-vox/scripts/speak.ps1`), optional `mode` (`design`/`reference`, empty = script default), `device` (`cuda`/`cpu`), `description`, `reference`, `style`, `quiet` (default true), `timeout_s`. Runs the script with `-NoPlay -Out <temp.wav>` (text passed via a UTF-8 temp file) and reads the WAV. |
 | `openai` | Cloud or local OpenAI-compatible `/audio/speech` | `[tts.openai]` | `base_url`, `model`, `voice`, `api_key_env` (`OPENAI_API_KEY`), optional `response_format` (`wav`). |
 | `openrouter` | Cloud OpenRouter `/api/v1/audio/speech` (Fish Audio, HeyGen and other speech models) | `[tts.openrouter]` | `base_url` (`https://openrouter.ai/api/v1`), `model` (default `fish-audio/s3-pro:free`; Settings editable combo presets include `fish-audio/s3-pro:free`, `fish-audio/s2.1-pro-free:free`, `heygen/heygen-voice-1-turbo:free`, and any custom model slug can be typed), `voice` (ready voice ID, e.g. HeyGen `nadine`, `tabitha`, `bram`, ...; empty = omit/provider default), `instructions` (delivery/intonation/voice-design instructions for models that accept them; Fish Audio prepends them), `reference_audio` + `reference_text` (stateless voice cloning: local WAV/MP3 path or public URL encoded as `input_audio` in `input_references` plus optional `text` transcript; max 15 MiB decoded), `reference_image` (local JPEG/PNG/WebP or URL as `image_url` for image-based voice design or HeyGen scene conditioning with reference audio), `speed` (0.5–2.0 where supported, omitted at 1.0; HeyGen only supports 1.0 and raises a clear error otherwise), `sample_rate` (PCM rate wrapped into WAV; Fish Audio/HeyGen default 44100), `api_key_env = "OPENROUTER_API_KEY"` (shared with OpenRouter LLM/image modules), `timeout_s = 120`. Requests `response_format: "pcm"` and wraps raw 16-bit mono PCM as WAV for `AudioPlayer` (WAV responses are passed through). Supports per-call overrides via `synthesize_with_options` and `turns` multi-speaker input (`[{text, voice?, instructions?}]`) for models like Fish Audio; HeyGen uses bracketed audio tags (`[sad]`, `[whispers]`, `[laughs]`) and ignores `instructions`; Fish Audio also understands bracketed directions in text (`[whispering] ...`). The `speak` tool exposes all per-call options to the agent on the fly. |
-| `piper` | Fast local neural TTS (ONNX, CPU) | `[tts.piper]` | `voice` (default `ru_RU-irina-medium`; `ru_RU-dmitri-medium` also bundled), `model_dir` (`models/piper`), `device` (`cpu` default / `cuda`), optional `length_scale` (0.5–2.0, default 1.0), `noise_scale`, `noise_w_scale`, `speaker_id`. Uses optional group `piper` (`piper-tts`). Models are downloaded by `python -m mydive download-models piper` and installed with the Windows installer. Cold load ~2–3 s once, then warm synthesis ~0.7 s for a short phrase on CPU (~2× real time) with ~60 MB per voice. |
+| `piper` | Fast local neural TTS (ONNX, CPU) | `[tts.piper]` | `voice` (default `ru_RU-irina-medium`; `ru_RU-dmitri-medium` also bundled), `model_dir` (`models/piper`), `device` (`cpu` default / `cuda`), optional `length_scale` (0.5–2.0, default 1.0), `noise_scale`, `noise_w_scale`, `speaker_id`. Uses optional group `piper` (`piper-tts`). Models are downloaded by `python -m mydive download-models piper`, installed with the Windows installer (`ru_RU-irina-medium`, `ru_RU-dmitri-medium`), or downloaded from Settings → TTS → Piper: the voice combo accepts a custom ID, and «Дополнительные голоса Piper» has a preset/custom voice combo + «Скачать голос» button with background download status/progress (`tts/piper_voices.py`; Russian/Ukrainian/English/German/French/Spanish/Italian/Polish/Turkish presets). Cold load ~2–3 s once, then warm synthesis ~0.7 s for a short phrase on CPU (~2× real time) with ~60 MB per voice. |
 | `sapi` | Local Windows built-in speech | `[tts.sapi]` | Optional `voice` name; when empty, a voice matching the text language is chosen automatically (Russian voice for Cyrillic text). Uses PowerShell `System.Speech` to synthesize a WAV file. No network or extra packages. |
 
 Changing the active TTS is a one-line edit: `[tts] active = "macvox"` → `"voxcpm2"` (or any other registered name). No code changes are needed.
+
+## Sync modules (memory and skills)
+
+Interface (`mydive.sync.base`):
+
+```python
+class SyncClient(ABC):
+    def pull(self, doc: str) -> bytes | None: ...      # doc is "memory" or "skills"; None = missing
+    def upload(self, doc: str, data: bytes) -> None: ...
+    def local_overrides_paths(self) -> bool: ...       # True for storage modules (folder)
+    def storage_path(self, doc: str, default_path: Path) -> Path | None: ...
+    def status(self) -> dict: ...
+    def close(self) -> None: ...
+```
+
+`create_sync_client(cfg)` selects `[sync] active` (built-ins below, entry points `mydive.sync`, dotted path `pkg.mod:Class`). Options come from `[sync.<name>]`, plus `_root` and the document list from `[sync] files` (default `["memory", "skills"]`).
+
+| Active name | Type | Config section | Notes |
+|---|---|---|---|
+| `local` | No sync (default) | `[sync.local]` | Files stay in `.mydive/memory.md` and `.mydive/skills.md`. |
+| `folder` | Direct folder storage (works with any cloud-synced folder) | `[sync.folder]` | `folder_path` is required (e.g. `G:/My Drive/MyDive`, OneDrive/Dropbox/Yandex.Disk folder or network share). `resolve_store_paths(cfg)` returns `folder_path/memory.md` and `folder_path/skills.md`, creates the folder and copies existing `.mydive` files there on first use. No credentials: Google Drive/OneDrive/Dropbox desktop clients do the cloud sync. |
+| `webdav` | WebDAV HTTP(S) | `[sync.webdav]` | `base_url` (required; e.g. `https://webdav.yandex.ru`, Nextcloud/ownCloud/Synology URL), `remote_dir` (default `MyDive`), `username`, `password_env` (default `SYNC_WEBDAV_PASSWORD`), `timeout_s` (30). Uses Basic auth, MKCOL for remote directories, GET/PUT for `memory.md`/`skills.md`. |
+| `s3` | S3-compatible object storage | `[sync.s3]` | `endpoint` and `bucket` required (AWS S3, MinIO, Cloudflare R2, Yandex Object Storage), `prefix` (default `mydive`), `region` (default `us-east-1`), `access_key_env` (`SYNC_S3_ACCESS_KEY`), `secret_key_env` (`SYNC_S3_SECRET_KEY`), optional `session_token_env` (`SYNC_S3_SESSION_TOKEN`), `path_style` (default true for MinIO/R2; false for virtual-host URLs), `timeout_s` (30). Requests are signed with AWS Signature Version 4 using `httpx` (no boto3). |
+| `git` | Private Git repository | `[sync.git]` | `repo_url` (SSH or HTTPS clone URL; uses system `git` and its credentials), `repo_dir` (default `.mydive/sync-repo`), `remote` (`origin`), `branch` (`main`), `remote_dir` (default `mydive`), `timeout_s` (60). Pull uses `git fetch` + `git show origin/<branch>:<path>`; upload checks out the branch, writes the file, commits with `MyDive Sync` author and pushes. |
+
+Common `[sync]` keys: `active`, `on_startup = true` (pull/push remote documents in background at app start/service build), `on_change = true` (push local memory/skills saves asynchronously), `interval_minutes = 10` (desktop periodic sync for remote providers), `files = ["memory", "skills"]`. `sync/manager.py` tracks last synced SHA-256 hashes in `.mydive/sync_state.json`; if only remote changed it pulls, if only local changed it pushes, if both changed (or first sync differs) it keeps local, uploads it and saves the remote variant as `<name>.sync-conflict-<timestamp>.md` beside the local document. The agent tool `sync` exposes `status`/`sync`/`now`/`pull`/`push`; Settings → «Синхронизация» edits all options, stores secrets only in `.env`, and has «Синхронизировать сейчас».
 
 ## Image generation modules
 
@@ -137,6 +163,44 @@ path = ".mydive/memory.md"    # persistent memory list (untracked), injected int
 path = ".mydive/skills.md"    # auto-learned general reusable skills (untracked), injected into the prompt
 auto_learn = true             # extract at most one abstract reusable skill after tool-based tasks
 
+[sync]
+active = "local"              # local | folder | webdav | s3 | git | "pkg.module:Class"
+on_startup = true
+on_change = true
+interval_minutes = 10
+files = ["memory", "skills"]
+
+[sync.local]
+
+[sync.folder]
+folder_path = ""              # e.g. "G:/My Drive/MyDive" (any cloud-synced folder or network share)
+
+[sync.webdav]
+base_url = ""                 # e.g. "https://webdav.yandex.ru"
+remote_dir = "MyDive"
+username = ""
+password_env = "SYNC_WEBDAV_PASSWORD"
+timeout_s = 30
+
+[sync.s3]
+endpoint = ""                 # e.g. "https://s3.amazonaws.com", "http://127.0.0.1:9000"
+bucket = ""
+prefix = "mydive"
+region = "us-east-1"
+access_key_env = "SYNC_S3_ACCESS_KEY"
+secret_key_env = "SYNC_S3_SECRET_KEY"
+session_token_env = "SYNC_S3_SESSION_TOKEN"
+path_style = true
+timeout_s = 30
+
+[sync.git]
+repo_url = ""
+repo_dir = ".mydive/sync-repo"
+remote = "origin"
+branch = "main"
+remote_dir = "mydive"
+timeout_s = 60
+
 [tools.screenshot]
 max_width = 1600              # 0 = original, or max width px (settings offers 0/1920/1600/1280/1024/800)
 jpeg_quality = 80
@@ -152,6 +216,9 @@ indicator_auto_hide = true      # show on state changes and fade out while waiti
 indicator_hide_delay_ms = 1200  # delay before fading out in waiting_wake
 indicator_ready_delay_ms = 1800 # hold "Готов слушать" startup notice before fading out
 indicator_fade_ms = 450         # fade animation duration
+
+[tools.webui]
+port = 39300                  # localhost port for LLM-created interactive pages (fallback: free port)
 
 [tools.browser]
 headless = true              # hide MyDive's own automation browser (menu option «Скрытый браузер»)
@@ -213,14 +280,14 @@ api_key_env = "OPENROUTER_API_KEY"
 timeout_s = 300
 ```
 
-Defaults (v0.1.14): startup ready notice (`desktop.indicator_ready_delay_ms = 1800`) appears as «Готов слушать» when the assistant is ready, then fades out; wake-word detection is disabled while the Windows screen is locked and automatically resumes after unlock. Wake phrase `компьютер` (aliases `["компьютер"]`; stop commands require the wake phrase + stop word, e.g. «компьютер, стоп»; a lone «стоп» is ignored), `audio.input_device = ""` (system default microphone, auto-follows Windows default mic changes / newly connected default mic by reopening the input stream; Settings has a microphone selector with «Системный по умолчанию» plus all input devices and a refresh button), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»), `tools.browser.bridge_port = 39217` for the user's Chrome extension. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields. Experimental v0.1.15 image generation defaults: `images.enabled = true`, `images.active = "zimage"`, `images.output_dir = "artifacts/images"`, `images.max_pixels = 262144` (512×512 budget), `images.zimage.model_profile = "q4_k_s"`, `models_dir = "models"`, `runtime_dir = ""` (bundled stable-diffusion.cpp runtime), `width = height = 512`, `steps = 9`, `images.openrouter.model = "recraft/recraft-v4.1-flash-v2"` (Recraft V4.1 Flash V2; OpenRouter client is capability-aware: when the model does not support `size`/`seed`, width/height are mapped to the nearest `aspect_ratio` value and unsupported fields are omitted). Experimental OpenRouter TTS defaults live in `[tts.openrouter]` (`model = "fish-audio/s3-pro:free"`, `sample_rate = 44100`, `speed = 1.0`, empty voice/instructions/reference fields, `api_key_env = "OPENROUTER_API_KEY"`); the active TTS provider stays `macvox` unless the user selects `openrouter` in Settings or via `tts.active`.
+Defaults (v0.1.14): startup ready notice (`desktop.indicator_ready_delay_ms = 1800`) appears as «Готов слушать» when the assistant is ready, then fades out; wake-word detection is disabled while the Windows screen is locked and automatically resumes after unlock. Wake phrase `компьютер` (aliases `["компьютер"]`; stop commands require the wake phrase + stop word, e.g. «компьютер, стоп»; a lone «стоп» is ignored), `audio.input_device = ""` (system default microphone, auto-follows Windows default mic changes / newly connected default mic by reopening the input stream; Settings has a microphone selector with «Системный по умолчанию» plus all input devices and a refresh button), `audio.start_timeout_s = 3`, `audio.silence_ms = 1200`, `audio.max_command_s = 60`, `audio.clarify_timeout_s = 10`, `audio.block_ms = 50`, `llm.context_window_tokens = 1000000`, `llm.max_steps = 200` (max 20000), `llm.reasoning_effort = "none"` (disables reasoning; tested: sends `reasoning_effort="none"` and produces 0 reasoning tokens, whereas omission lets the provider reason), local STT model `small`, `tools.browser.headless = true` (own automation browser hidden by default; toggle in tray/indicator menu «Скрытый браузер»), `tools.browser.bridge_port = 39217` for the user's Chrome extension. `audio.start_timeout_s` is the wait for speech *after* the wake word, `audio.silence_ms` is the pause that ends a recorded command, `audio.max_command_s` caps one command. The LLM client forwards `reasoning_effort` to the Chat Completions API (`off`/`disabled` normalize to `none`); empty value uses the model/provider default. In the desktop settings dialog, enumerable options are dropdowns with valid values instead of free-form text fields. Experimental v0.1.15 image generation defaults: `images.enabled = true`, `images.active = "zimage"`, `images.output_dir = "artifacts/images"`, `images.max_pixels = 262144` (512×512 budget), `images.zimage.model_profile = "q4_k_s"`, `models_dir = "models"`, `runtime_dir = ""` (bundled stable-diffusion.cpp runtime), `width = height = 512`, `steps = 9`, `images.openrouter.model = "recraft/recraft-v4.1-flash-v2"` (Recraft V4.1 Flash V2; OpenRouter client is capability-aware: when the model does not support `size`/`seed`, width/height are mapped to the nearest `aspect_ratio` value and unsupported fields are omitted). Experimental OpenRouter TTS defaults live in `[tts.openrouter]` (`model = "fish-audio/s3-pro:free"`, `sample_rate = 44100`, `speed = 1.0`, empty voice/instructions/reference fields, `api_key_env = "OPENROUTER_API_KEY"`); the active TTS provider stays `macvox` unless the user selects `openrouter` in Settings or via `tts.active`. Stage 13 defaults: `sync.active = "local"` (no external sync), `sync.on_startup = true`, `sync.on_change = true`, `sync.interval_minutes = 10`, `sync.files = ["memory", "skills"]`, empty folder/webdav/s3/git connection fields, `tools.webui.port = 39300`; overlay state is saved to `.mydive/overlays.json`, child-session metadata to `.mydive/child_sessions.json`, web pages to `.mydive/webui/`.
 
 ## Extending with new modules
 
-1. Create a class implementing the category's base class (e.g. `LLMClient`, `TTSClient`, `STTClient`, `ImageClient`, `WakeWordDetector`).
+1. Create a class implementing the category's base class (e.g. `LLMClient`, `TTSClient`, `STTClient`, `ImageClient`, `WakeWordDetector`, `SyncClient`).
 2. Make it loadable in one of two ways:
    - add it to the built-in registry in `src/mydive/<category>/__init__.py`, or
-   - ship/install a Python package exposing an entry point in the group `mydive.llm`, `mydive.stt`, `mydive.tts`, `mydive.images` or `mydive.wake`, or
+   - ship/install a Python package exposing an entry point in the group `mydive.llm`, `mydive.stt`, `mydive.tts`, `mydive.images`, `mydive.wake` or `mydive.sync`, or
    - set `active = "my_pkg.my_module:MyClass"` in `config.toml`; the factory imports the class directly.
 3. Add a matching `[<category>.<name>]` section with its options. Modules receive an options dict (`base_url`, `model`, keys, etc.) and resolve secrets from environment variables through `api_key_env`.
 4. Document the new module in the table above.

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" width="900" height="360">
+<rect width="900" height="360" rx="22" fill="#f2f6fc"/>
+<rect x="550" y="35" width="270" height="190" rx="60" fill="#dcebf8" stroke="#8bb8df" stroke-width="3"/>
+<text x="685" y="115" text-anchor="middle" font-family="Segoe UI, Arial" font-size="25" fill="#1f5f99">Облако</text>
+<text x="685" y="152" text-anchor="middle" font-family="Segoe UI, Arial" font-size="19" fill="#4d5d6c">Google Диск / OneDrive</text>
+<text x="685" y="182" text-anchor="middle" font-family="Segoe UI, Arial" font-size="19" fill="#4d5d6c">Dropbox / Яндекс.Диск</text>
+<rect x="70" y="70" width="280" height="70" rx="14" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/><text x="210" y="113" text-anchor="middle" font-family="Segoe UI, Arial" font-size="22" fill="#17212b">Компьютер 1</text>
+<rect x="70" y="190" width="280" height="70" rx="14" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/><text x="210" y="233" text-anchor="middle" font-family="Segoe UI, Arial" font-size="22" fill="#17212b">Компьютер 2</text>
+<path d="M355 105 C450 105 470 125 545 125" stroke="#1f5f99" stroke-width="5" fill="none" stroke-dasharray="10 8"/>
+<path d="M355 225 C450 225 470 205 545 205" stroke="#1f5f99" stroke-width="5" fill="none" stroke-dasharray="10 8"/>
+<text x="450" y="320" text-anchor="middle" font-family="Segoe UI, Arial" font-size="22" fill="#1f5f99">Папка «MyDive» с файлами memory.md и skills.md</text>
+</svg>

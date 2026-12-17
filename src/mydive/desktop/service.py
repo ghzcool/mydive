@@ -30,9 +30,15 @@ class AssistantService:
         on_ready: Callable[[], None] | None = None,
         assistant_factory: Callable[..., Any] | None = None,
         overlay: Any = None,
+        child_manager: Any = None,
+        webui_server: Any = None,
+        on_emergency: Callable[[str], None] | None = None,
     ):
         self.cfg = cfg
         self.overlay = overlay
+        self.child_manager = child_manager
+        self.webui_server = webui_server
+        self.on_emergency = on_emergency
         self.on_state = on_state
         self.on_transcript = on_transcript
         self.on_answer = on_answer
@@ -50,6 +56,23 @@ class AssistantService:
         self._paused = threading.Event()
         self._thread: threading.Thread | None = None
         self._assistant: Any = None
+        self._pending_parent_events: list[str] = []
+        self._pending_lock = threading.Lock()
+
+    def enqueue_parent_event(self, text: str) -> None:
+        """Queue a child-session report for the current/next parent assistant turn."""
+        message = str(text or "").strip()
+        if not message:
+            return
+        assistant = self._current_assistant()
+        if assistant is not None and hasattr(assistant, "enqueue_parent_event"):
+            try:
+                assistant.enqueue_parent_event(message)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        with self._pending_lock:
+            self._pending_parent_events.append(message)
 
     @property
     def is_running(self) -> bool:
@@ -110,6 +133,11 @@ class AssistantService:
             }
             if self.overlay is not None:
                 factory_kwargs["overlay"] = self.overlay
+            if self.child_manager is not None:
+                factory_kwargs["child_manager"] = self.child_manager
+            if self.webui_server is not None:
+                factory_kwargs["webui_server"] = self.webui_server
+            factory_kwargs["emergency_callback"] = self._handle_emergency
             try:
                 assistant = self._factory(self.cfg, **factory_kwargs)
             except Exception as exc:  # noqa: BLE001 - surface startup errors in the UI
@@ -129,6 +157,15 @@ class AssistantService:
                 except Exception:  # noqa: BLE001
                     pass
             previous_agent = None
+            with self._pending_lock:
+                pending_events = list(self._pending_parent_events)
+                self._pending_parent_events.clear()
+            if pending_events and hasattr(assistant, "enqueue_parent_event"):
+                for message in pending_events:
+                    try:
+                        assistant.enqueue_parent_event(message)
+                    except Exception:  # noqa: BLE001
+                        pass
             self._assistant = assistant
             reload_requested = False
             try:
@@ -181,6 +218,58 @@ class AssistantService:
                                 self.on_error(message)
                             except Exception:  # noqa: BLE001
                                 pass
+
+    def _handle_emergency(self, action: str) -> None:
+        """Handle emergency stop/shutdown/restart requests from voice or agent tools."""
+        op = str(action or "").strip().lower()
+        assistant = self._current_assistant()
+        if op in {"shutdown", "restart"}:
+            if self.child_manager is not None:
+                try:
+                    self.child_manager.cancel_all()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from ..automation import cancel_all_automation_runs
+
+                cancel_all_automation_runs(self.cfg.root)
+            except Exception:  # noqa: BLE001
+                pass
+            if assistant is not None:
+                try:
+                    stop_playback = getattr(assistant, "_stop_playback", None)
+                    if callable(stop_playback):
+                        stop_playback()
+                except Exception:  # noqa: BLE001
+                    pass
+            if self.on_emergency is not None:
+                try:
+                    self.on_emergency(op)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        # stop_all: cancel background work and stop current playback/agent work.
+        if self.child_manager is not None:
+            try:
+                self.child_manager.cancel_all()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from ..automation import cancel_all_automation_runs
+
+            cancel_all_automation_runs(self.cfg.root)
+        except Exception:  # noqa: BLE001
+            pass
+        if assistant is not None:
+            try:
+                stop_playback = getattr(assistant, "_stop_playback", None)
+                if callable(stop_playback):
+                    stop_playback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def request_emergency(self, action: str) -> None:
+        self._handle_emergency(action)
 
     def _emit_context_action(self, message: str) -> None:
         if self.on_context_action is not None:

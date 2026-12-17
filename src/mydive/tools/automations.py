@@ -6,7 +6,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ..automation import AutomationStore, AutomationTask, describe_next, describe_schedule
+from ..automation import (
+    AutomationStore,
+    AutomationTask,
+    cancel_all_automation_runs,
+    cancel_automation_run,
+    describe_next,
+    describe_schedule,
+    list_active_automation_runs,
+)
 from .base import Tool, ToolResult
 
 
@@ -14,7 +22,7 @@ class AutomationTool(Tool):
     name = "automations"
     description = (
         "Create and manage scheduled automation tasks that run automatically later or regularly. "
-        "Actions: list, add, update, delete, enable, disable. Fields: title, prompt (what the assistant "
+        "Actions: list, list_active (show currently running automation runs), cancel_active (cancel a running run by task_id), cancel_all (cancel all running runs), add, update, delete, enable, disable. Fields: title, prompt (what the assistant "
         "should do/ask when it fires), schedule_type ('once' one-time, 'daily' every day, 'interval' every "
         "N minutes), run_at (local ISO datetime e.g. '2026-12-16T09:30:00' for once), delay_minutes "
         "(alternative to run_at: run once after N minutes), time ('HH:MM' for daily), interval_minutes "
@@ -26,7 +34,7 @@ class AutomationTool(Tool):
     parameters = {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["list", "add", "update", "delete", "enable", "disable"]},
+            "action": {"type": "string", "enum": ["list", "list_active", "cancel_active", "cancel_all", "add", "update", "delete", "enable", "disable"]},
             "task_id": {"type": "string"},
             "title": {"type": "string"},
             "prompt": {"type": "string"},
@@ -36,6 +44,7 @@ class AutomationTool(Tool):
             "time": {"type": "string", "description": "HH:MM local time for daily tasks."},
             "interval_minutes": {"type": "integer"},
             "speak": {"type": "boolean"},
+            "persist_session": {"type": "boolean", "description": "Keep one reusable session per automation across firings (default true); false = no saved session."},
             "enabled": {"type": "boolean"},
         },
         "required": ["action"],
@@ -44,6 +53,7 @@ class AutomationTool(Tool):
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
         root = Path(str(self.options.get("_root", "."))).expanduser()
+        self.root = root
         path = str(self.options.get("path", ".mydive/automations.json"))
         store_path = Path(path).expanduser()
         if not store_path.is_absolute():
@@ -55,7 +65,7 @@ class AutomationTool(Tool):
         status = "вкл" if task.enabled else "выкл"
         return (
             f"{task.id}: {task.title} | {describe_schedule(task)} | следующий: {describe_next(task)} | "
-            f"голос: {'да' if task.speak else 'нет'} | {status} | prompt: {task.prompt}"
+            f"голос: {'да' if task.speak else 'нет'} | {'сессия' if getattr(task, 'persist_session', True) else 'без сессии'} | {status} | prompt: {task.prompt}"
         )
 
     def run(self, action: str, **kwargs: Any) -> ToolResult:
@@ -64,7 +74,38 @@ class AutomationTool(Tool):
             tasks = self.store.load()
             if not tasks:
                 return ToolResult(text="Автоматизации не настроены.")
-            return ToolResult(text="Автоматизации:\n" + "\n".join(self._format(t) for t in tasks))
+            active_ids = {item["task_id"] for item in list_active_automation_runs(self.root)}
+            lines = []
+            for task in tasks:
+                line = self._format(task)
+                if task.id in active_ids:
+                    line += " | ВЫПОЛНЯЕТСЯ"
+                lines.append(line)
+            return ToolResult(text="Автоматизации:\n" + "\n".join(lines))
+        if action == "list_active":
+            runs = list_active_automation_runs(self.root)
+            if not runs:
+                return ToolResult(text="Нет активных выполняющихся автоматизаций.")
+            return ToolResult(
+                text="Активные автоматизации:\n"
+                + "\n".join(
+                    f"{item['task_id']}: {item['title']} | запущено {item['started_at']}"
+                    + (" | отмена запрошена" if item.get("cancelled") else "")
+                    for item in runs
+                )
+            )
+        if action in {"cancel_active", "cancel_all"}:
+            task_id = str(kwargs.get("task_id") or "").strip()
+            if action == "cancel_all":
+                ids = cancel_all_automation_runs(self.root)
+                if not ids:
+                    return ToolResult(text="Нет активных выполняющихся автоматизаций.")
+                return ToolResult(text="Остановлена(ы) активная(ые) автоматизация(и): " + ", ".join(ids))
+            if not task_id:
+                raise ValueError("task_id is required for cancel_active (or use action='cancel_all')")
+            if cancel_automation_run(self.root, task_id):
+                return ToolResult(text=f"Запрошена остановка активной автоматизации {task_id}.")
+            return ToolResult(text=f"Автоматизация {task_id} сейчас не выполняется.")
         if action == "add":
             now = datetime.now()
             prompt = str(kwargs.get("prompt") or "").strip()
@@ -101,6 +142,7 @@ class AutomationTool(Tool):
                 interval_minutes=int(interval) if interval is not None else 60,
                 speak=bool(kwargs.get("speak", True)),
                 enabled=bool(kwargs.get("enabled", True)),
+                persist_session=bool(kwargs.get("persist_session", True)),
             )
             created = self.store.add(task, now)
             return ToolResult(text=f"Автоматизация создана: {self._format(created)}")
@@ -109,9 +151,10 @@ class AutomationTool(Tool):
             if not task_id:
                 raise ValueError("task_id is required")
             if action == "delete":
+                cancel_automation_run(self.root, task_id)
                 if not self.store.delete(task_id):
                     raise ValueError(f"unknown automation id: {task_id}")
-                return ToolResult(text=f"Автоматизация {task_id} удалена.")
+                return ToolResult(text=f"Автоматизация {task_id} удалена (активное выполнение остановлено, если было).")
             enabled = action == "enable"
             task = self.store.set_enabled(task_id, enabled)
             return ToolResult(text=f"Автоматизация обновлена: {self._format(task)}")

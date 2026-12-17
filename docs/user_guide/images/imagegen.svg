@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" width="900" height="360">
+<rect width="900" height="360" rx="22" fill="#eef5fb"/>
+<rect x="40" y="55" width="330" height="250" rx="18" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/>
+<text x="68" y="105" font-family="Segoe UI, Arial" font-size="22" fill="#1f5f99">Ваша просьба:</text>
+<text x="68" y="148" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">«Нарисуй доброго кота</text>
+<text x="68" y="180" font-family="Segoe UI, Arial" font-size="19" fill="#17212b">в шарфе на фоне снега»</text>
+<text x="68" y="250" font-family="Segoe UI, Arial" font-size="18" fill="#4d5d6c">Готово через несколько секунд</text>
+<path d="M395 180 L465 180" stroke="#1f5f99" stroke-width="6" stroke-linecap="round"/><polygon points="465,160 500,180 465,200" fill="#1f5f99"/>
+<rect x="525" y="55" width="330" height="250" rx="18" fill="#ffffff" stroke="#c8dae9" stroke-width="2"/>
+<rect x="550" y="80" width="280" height="200" rx="14" fill="#d9ecfb"/>
+<circle cx="700" cy="165" r="45" fill="#e8a45c"/><polygon points="668,135 675,105 692,128" fill="#e8a45c"/><polygon points="732,135 725,105 708,128" fill="#e8a45c"/><circle cx="686" cy="158" r="5" fill="#2b1b0e"/><circle cx="714" cy="158" r="5" fill="#2b1b0e"/><path d="M690 178 Q700 188 710 178" stroke="#2b1b0e" stroke-width="4" fill="none"/><rect x="675" y="205" width="50" height="24" rx="10" fill="#b04545"/>
+<circle cx="610" cy="115" r="4" fill="#fff"/><circle cx="650" cy="105" r="3" fill="#fff"/><circle cx="775" cy="120" r="4" fill="#fff"/><circle cx="790" cy="160" r="3" fill="#fff"/><circle cx="620" cy="235" r="3" fill="#fff"/>
+</svg>
