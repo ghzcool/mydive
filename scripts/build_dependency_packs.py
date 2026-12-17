@@ -32,11 +32,9 @@ def _include(package: str, rel: PurePosixPath) -> bool:
             return False
         if rel.as_posix() == "tashkeel/model.onnx":
             return False
-        if parts[0] == "espeak-ng-data":
-            if len(parts) == 2:
-                name = parts[1]
-                if name.endswith("_dict") and name != "ru_dict":
-                    return False
+        # Keep all espeak-ng-data dictionaries: espeakbridge loads/checks
+        # multiple dictionaries (e.g. en_dict) during initialization/phonemization;
+        # a trimmed dictionary set caused native access violations in get_phonemes().
     if package == "vosk":
         if parts[0] in {"transcriber"}:
             return False

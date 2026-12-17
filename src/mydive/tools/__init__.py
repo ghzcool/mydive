@@ -10,7 +10,9 @@ from .ask_user import AskUserTool
 from .automations import AutomationTool
 from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
+from .ffmpeg import FFmpegTool
 from .imagegen import ImagegenTool
+from .imagemagick import ImageMagickTool
 from .input_queue import InputQueueTool
 from .keyboard import KeyboardTool
 from .memory import MemoryTool
@@ -36,6 +38,8 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "opencode": OpenCodeTool,
     "browser": BrowserTool,
     "imagegen": ImagegenTool,
+    "imagemagick": ImageMagickTool,
+    "ffmpeg": FFmpegTool,
     "overlay": OverlayTool,
     "speak": SpeakTool,
     "memory": MemoryTool,
@@ -91,7 +95,7 @@ def build_default_registry(
             options["_announce"] = announce
         if name == "imagegen":
             options["_cfg"] = cfg
-        if name == "speak":
+        if name in {"speak", "imagemagick", "ffmpeg"}:
             options["_cfg"] = cfg
         if name in {"imagegen", "overlay"} and overlay is not None:
             options["_overlay"] = overlay

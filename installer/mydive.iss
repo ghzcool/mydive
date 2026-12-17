@@ -65,8 +65,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
 [UninstallDelete]
-; Remove bundled model files; user config.toml and .env stay in {localappdata}\MyDive.
+; Remove bundled model files and portable ImageMagick/FFmpeg; user config.toml and .env stay in {localappdata}\MyDive.
 Type: filesandordirs; Name: "{localappdata}\MyDive\models"
+Type: filesandordirs; Name: "{localappdata}\MyDive\imagemagick"
+Type: filesandordirs; Name: "{localappdata}\MyDive\ffmpeg"
 
 [Code]
 var

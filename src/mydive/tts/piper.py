@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import io
+import threading
 import wave
 from pathlib import Path
 from typing import Any
 
 from .base import TTSClient
+
+# espeak-ng / Piper native state is process-global and not fully thread-safe;
+# serialize every synthesis across all PiperTTS instances.
+_PIPER_LOCK = threading.RLock()
 
 
 class PiperTTS(TTSClient):
@@ -70,25 +75,26 @@ class PiperTTS(TTSClient):
         text = str(text).strip()
         if not text:
             raise ValueError("Text to speak must not be empty")
-        name, onnx_path = self._resolve_model(voice)
-        voice_obj = self._get_voice(name, onnx_path)
-        try:
+        with _PIPER_LOCK:
+            name, onnx_path = self._resolve_model(voice)
+            voice_obj = self._get_voice(name, onnx_path)
             try:
-                from piper_tts import SynthesisConfig  # type: ignore[import-not-found]
-            except ImportError:
-                from piper import SynthesisConfig  # type: ignore[import-not-found]
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("piper-tts is not installed. Run: uv sync --extra piper") from exc
-        config = SynthesisConfig(
-            speaker_id=self.speaker_id,
-            length_scale=self.length_scale,
-            noise_scale=self.noise_scale,
-            noise_w_scale=self.noise_w_scale,
-        )
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as wav_file:
-            voice_obj.synthesize_wav(text, wav_file, syn_config=config)
-        data = buffer.getvalue()
-        if not data.startswith(b"RIFF") or len(data) < 100:
-            raise RuntimeError("Piper produced no audio")
-        return data
+                try:
+                    from piper_tts import SynthesisConfig  # type: ignore[import-not-found]
+                except ImportError:
+                    from piper import SynthesisConfig  # type: ignore[import-not-found]
+            except ImportError as exc:  # pragma: no cover
+                raise RuntimeError("piper-tts is not installed. Run: uv sync --extra piper") from exc
+            config = SynthesisConfig(
+                speaker_id=self.speaker_id,
+                length_scale=self.length_scale,
+                noise_scale=self.noise_scale,
+                noise_w_scale=self.noise_w_scale,
+            )
+            buffer = io.BytesIO()
+            with wave.open(buffer, "wb") as wav_file:
+                voice_obj.synthesize_wav(text, wav_file, syn_config=config)
+            data = buffer.getvalue()
+            if not data.startswith(b"RIFF") or len(data) < 100:
+                raise RuntimeError("Piper produced no audio")
+            return data

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import re
 import sys
 import threading
@@ -39,8 +40,118 @@ PROGRESS_PHRASES = {
     "memory": "Запоминаю.",
     "skills": "Запоминаю навык.",
     "imagegen": "Генерирую изображение.",
+    "imagemagick": "Обрабатываю изображение.",
+    "ffmpeg": "Обрабатываю медиа.",
     "overlay": "Показываю на экране.",
+    "speak": "Говорю.",
 }
+
+
+def split_speech_chunks(
+    text: str,
+    *,
+    first_max_chars: int = 90,
+    max_chars: int = 220,
+) -> list[str]:
+    """Split a spoken reply into chunks so TTS can start speaking early.
+
+    The first chunk is kept short (up to ``first_max_chars``) when possible so
+    the first part starts playing quickly; subsequent chunks are up to
+    ``max_chars``. Splits prefer sentence boundaries, then clauses/words.
+    """
+    normalized = " ".join(str(text or "").split())
+    if not normalized:
+        return []
+    first_limit = max(20, int(first_max_chars))
+    limit = max(first_limit, int(max_chars))
+    if len(normalized) <= first_limit:
+        return [normalized]
+
+    sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?…])\s+", normalized)
+        if part.strip()
+    ] or [normalized]
+
+    def split_words(segment: str, max_len: int) -> list[str]:
+        pieces: list[str] = []
+        current = ""
+        for word in segment.split():
+            if not current:
+                current = word
+            elif len(current) + 1 + len(word) <= max_len:
+                current += " " + word
+            else:
+                pieces.append(current)
+                current = word
+        if current:
+            pieces.append(current)
+        return pieces
+
+    def split_clauses(segment: str, max_len: int) -> list[str]:
+        clauses = [
+            part.strip()
+            for part in re.split(r"(?<=[,;:])\s+", segment)
+            if part.strip()
+        ] or [segment]
+        pieces: list[str] = []
+        current = ""
+        for clause in clauses:
+            parts = [clause] if len(clause) <= max_len else split_words(clause, max_len)
+            for part in parts:
+                if not current:
+                    current = part
+                elif len(current) + 1 + len(part) <= max_len:
+                    current += " " + part
+                else:
+                    pieces.append(current)
+                    current = part
+        if current:
+            pieces.append(current)
+        return pieces
+
+    first_sentence = sentences[0]
+    rest_sentences = sentences[1:]
+    if len(first_sentence) <= first_limit:
+        first_piece = first_sentence
+        following: list[str] = []
+    else:
+        clauses = [
+            part.strip()
+            for part in re.split(r"(?<=[,;:])\s+", first_sentence)
+            if part.strip()
+        ]
+        if len(clauses) >= 2 and 15 <= len(clauses[0]) <= first_limit:
+            first_piece = clauses[0]
+            remainder = " ".join(clauses[1:]).strip()
+            following = split_clauses(remainder, limit) if remainder else []
+        else:
+            words = first_sentence.split()
+            current_words: list[str] = []
+            while words and len(" ".join(current_words + [words[0]])) <= first_limit:
+                current_words.append(words.pop(0))
+            if not current_words:
+                first_piece = first_sentence[:first_limit].strip()
+                remainder = first_sentence[first_limit:].strip()
+            else:
+                first_piece = " ".join(current_words)
+                remainder = " ".join(words).strip()
+            following = split_clauses(remainder, limit) if remainder else []
+    for sentence in rest_sentences:
+        following.extend(split_clauses(sentence, limit))
+
+    packed: list[str] = []
+    for piece in following:
+        piece = piece.strip()
+        if not piece:
+            continue
+        if packed and len(packed[-1]) + 1 + len(piece) <= limit:
+            packed[-1] += " " + piece
+        else:
+            packed.append(piece)
+    if not packed:
+        return [first_piece]
+    return [first_piece, *packed]
 
 
 class VoiceAssistant:
@@ -74,6 +185,9 @@ class VoiceAssistant:
         speak_progress: bool = False,
         progress_delay_s: float = 5.0,
         progress_interval_s: float = 8.0,
+        chunked_speech: bool = True,
+        chunk_first_max_chars: int = 90,
+        chunk_max_chars: int = 220,
     ):
         self.mic = mic
         self.wake = wake
@@ -103,6 +217,9 @@ class VoiceAssistant:
         self.speak_progress = bool(speak_progress)
         self.progress_delay_s = float(progress_delay_s)
         self.progress_interval_s = float(progress_interval_s)
+        self.chunked_speech = bool(chunked_speech)
+        self.chunk_first_max_chars = max(20, int(chunk_first_max_chars))
+        self.chunk_max_chars = max(self.chunk_first_max_chars, int(chunk_max_chars))
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
@@ -222,18 +339,109 @@ class VoiceAssistant:
         except Exception:  # noqa: BLE001
             return True
 
+    def _speech_chunks(self, text: str) -> list[str]:
+        normalized = " ".join(str(text or "").split())
+        if not normalized:
+            return []
+        if not self.chunked_speech:
+            return [normalized]
+        return split_speech_chunks(
+            normalized,
+            first_max_chars=self.chunk_first_max_chars,
+            max_chars=self.chunk_max_chars,
+        )
+
+    def _start_synthesis_worker(
+        self,
+        chunks: list[str],
+        cancel_event: threading.Event,
+        *,
+        log_errors: bool = True,
+    ) -> tuple["queue.Queue[Any]", threading.Thread]:
+        """Synthesize chunks in order, queueing at most one ready chunk ahead of playback."""
+        result_queue: "queue.Queue[Any]" = queue.Queue(maxsize=1)
+
+        def put_item(item: Any) -> bool:
+            while not cancel_event.is_set():
+                try:
+                    result_queue.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def worker() -> None:
+            try:
+                for chunk in chunks:
+                    if cancel_event.is_set():
+                        break
+                    try:
+                        wav = self.tts.synthesize(chunk)
+                    except Exception as exc:  # noqa: BLE001
+                        if log_errors:
+                            print(
+                                f"[voice] TTS error: {type(exc).__name__}: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        continue
+                    if cancel_event.is_set() or not wav:
+                        continue
+                    if not put_item(wav):
+                        break
+            finally:
+                put_item(None)
+
+        thread = threading.Thread(target=worker, daemon=True, name="mydive-tts-synth")
+        thread.start()
+        return result_queue, thread
+
     def _speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
+        chunks = self._speech_chunks(text)
+        if not chunks:
+            return
+        if len(chunks) == 1:
+            try:
+                with self._speak_lock:
+                    wav = self.tts.synthesize(chunks[0])
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    begin = getattr(self.player, "begin", None)
+                    if callable(begin):
+                        begin()
+                    self.player.play_wav_bytes(wav)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return
+        synth_cancel = threading.Event()
+        result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
         try:
             with self._speak_lock:
-                wav = self.tts.synthesize(text)
-                if cancel_event is not None and cancel_event.is_set():
-                    return
                 begin = getattr(self.player, "begin", None)
                 if callable(begin):
                     begin()
-                self.player.play_wav_bytes(wav)
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        item = result_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        if not synth_thread.is_alive():
+                            break
+                        continue
+                    if item is None:
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    # play_wav_bytes blocks until this chunk has finished playing,
+                    # so the next chunk never overlaps the current one.
+                    self.player.play_wav_bytes(item)
         except Exception as exc:  # noqa: BLE001
             print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        finally:
+            synth_cancel.set()
+            if synth_thread.is_alive():
+                synth_thread.join(timeout=0.2)
 
     # --- spoken progress updates ---------------------------------------
     def _speak_progress_async(self, text: str, *, force: bool = False) -> None:
@@ -818,24 +1026,46 @@ class VoiceAssistant:
           - ("empty", None): wake word interrupted playback, but no command followed
           - ("abort", None): the runtime is stopping/pausing
         """
-        try:
-            wav = self.tts.synthesize(text)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            return ("finished", None)
-
+        synth_cancel = threading.Event()
+        chunks = self._speech_chunks(text)
+        result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
         done = threading.Event()
 
         def play_worker() -> None:
             try:
                 # Serialize all sounddevice playback (answers, notifications, confirmations)
-                # so two threads never call sd.play() concurrently.
+                # so two threads never call sd.play() concurrently. Chunks are played
+                # sequentially: the next begins only after the previous finishes.
                 with self._speak_lock:
-                    self.player.play_wav_bytes(wav)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[voice] playback error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    while not synth_cancel.is_set():
+                        try:
+                            item = result_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            if not synth_thread.is_alive():
+                                break
+                            continue
+                        if item is None:
+                            break
+                        if synth_cancel.is_set():
+                            break
+                        try:
+                            self.player.play_wav_bytes(item)
+                        except Exception as exc:  # noqa: BLE001
+                            print(
+                                f"[voice] playback error: {type(exc).__name__}: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            break
             finally:
                 done.set()
+
+        def stop_pipeline() -> None:
+            synth_cancel.set()
+            self._stop_playback()
+            done.wait(0.5)
+            if synth_thread.is_alive():
+                synth_thread.join(timeout=0.2)
 
         self._open_mic()
         self._flush_mic()
@@ -848,24 +1078,20 @@ class VoiceAssistant:
         try:
             while True:
                 if not self._continue():
-                    self._stop_playback()
-                    done.wait(0.5)
+                    stop_pipeline()
                     return ("abort", None)
                 if self._stop_task_event.is_set():
-                    self._stop_playback()
-                    done.wait(0.5)
+                    stop_pipeline()
                     return ("stopped", None)
                 if done.is_set():
                     return ("finished", None)
                 chunk = self._read_chunk()
                 if self._stop_task_event.is_set():
-                    self._stop_playback()
-                    done.wait(0.5)
+                    stop_pipeline()
                     return ("stopped", None)
                 if not self._is_screen_locked() and self.wake.feed(chunk):
                     # The wake word interrupts speech immediately; then record the new command.
-                    self._stop_playback()
-                    done.wait(0.5)
+                    stop_pipeline()
                     print("[voice] playback interrupted by wake word.", flush=True)
                     next_text = self._capture_command_after_wake()
                     if not next_text:
@@ -875,8 +1101,9 @@ class VoiceAssistant:
                     return ("finished", None)
         finally:
             if not done.is_set():
-                self._stop_playback()
-                done.wait(0.5)
+                stop_pipeline()
+            elif synth_thread.is_alive():
+                synth_thread.join(timeout=0.2)
 
     # --- main loop ------------------------------------------------------
     def _listen_command(self) -> str:

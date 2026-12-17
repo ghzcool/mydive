@@ -24,6 +24,13 @@ class OverlayTool(Tool):
         "'text-1' or 'image-1'); pass an existing id to replace its content/geometry. Use action='hide' "
         "with kind='text'/'image' to hide all blocks of that kind (e.g. user says «убери картинку» or "
         "«покажи текст»), or with id to hide one. Use action='clear' to remove block(s). "
+        "Scrolling: `scroll='auto'` (default) shows a vertical scrollbar with mouse-wheel/scrollbar "
+        "scrolling only for HTML/text or mixed content that overflows the block; a pure image block "
+        "(image_path) never scrolls and auto-resizes the picture to fit the block; `scroll='always'` "
+        "keeps a vertical scrollbar for HTML content even when short; `scroll='never'` disables "
+        "scrolling. The title strip is optional: `header=true` (default) shows «Текст»/«Картинка» and "
+        "`header=false` hides it so content uses the full block height. Minimum block size is 80×80 px. "
+        "`list`/`get` report `header`, `scroll_mode` and `scrollable`. "
         "Coordinates and sizes are in real screen pixels (matching screenshot/mouse tools)."
     )
     parameters = {
@@ -71,6 +78,15 @@ class OverlayTool(Tool):
                 "type": "number",
                 "description": "Block opacity 0.2–1.0 (default 0.94).",
             },
+            "scroll": {
+                "type": "string",
+                "enum": ["auto", "always", "never"],
+                "description": "Scrolling: auto (default; vertical scrollbar only when HTML/text content overflows; pure image blocks never scroll and scale with the block), always, or never.",
+            },
+            "header": {
+                "type": "boolean",
+                "description": "Show the title strip «Текст»/«Картинка» (default true); false hides it and gives content the full block height.",
+            },
         },
         "required": ["action"],
     }
@@ -109,6 +125,8 @@ class OverlayTool(Tool):
                 "height",
                 "background",
                 "opacity",
+                "scroll",
+                "header",
             ):
                 if key in kwargs and kwargs[key] is not None:
                     args[key] = kwargs[key]
@@ -129,6 +147,8 @@ class OverlayTool(Tool):
                 "height",
                 "background",
                 "opacity",
+                "scroll",
+                "header",
             ):
                 if key in kwargs and kwargs[key] is not None:
                     args[key] = kwargs[key]

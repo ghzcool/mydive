@@ -69,6 +69,96 @@ try {
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         }
     }
+    # ImageMagick portable is downloaded directly from the manufacturer (official
+    # GitHub release), verified by SHA-256 and extracted into the user data dir
+    # without running an installer or touching the system PATH.
+    $imUrl = "https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/ImageMagick-7.1.2-38-portable-Q16-x64.7z"
+    $imSha256 = "19fa9c5a02bbcb3f980f47b27d2fc3170dc94839dcd412661526676fd92b37a7"
+    $imDir = Join-Path $DataDir "imagemagick"
+    $imExe = Join-Path $imDir "magick.exe"
+    if (Test-Path -LiteralPath $imExe) {
+        Write-Log "ImageMagick portable already present at $imExe"
+    } else {
+        Write-Log "downloading ImageMagick portable from manufacturer: $imUrl"
+        $imArchive = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".7z")
+        $imExtract = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+        try {
+            Invoke-WebRequest -Uri $imUrl -OutFile $imArchive -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-imagemagick/1.0" }
+            $actualImSha = (Get-FileHash -LiteralPath $imArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualImSha -ne $imSha256) { throw "sha256 mismatch for ImageMagick portable: $actualImSha" }
+            New-Item -ItemType Directory -Path $imExtract -Force | Out-Null
+            & tar.exe -xf $imArchive -C $imExtract
+            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract ImageMagick portable (exit $LASTEXITCODE)" }
+            $imMagick = Get-ChildItem -LiteralPath $imExtract -Recurse -Filter "magick.exe" -File | Select-Object -First 1
+            if (-not $imMagick) { throw "magick.exe not found after extracting ImageMagick portable" }
+            $imRoot = Split-Path -Parent $imMagick.FullName
+            if (Test-Path -LiteralPath $imDir) { Remove-Item -LiteralPath $imDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $imDir -Force | Out-Null
+            Get-ChildItem -LiteralPath $imRoot -Force | ForEach-Object {
+                Move-Item -LiteralPath $_.FullName -Destination (Join-Path $imDir $_.Name) -Force
+            }
+            if (-not (Test-Path -LiteralPath $imExe)) { throw "ImageMagick magick.exe was not placed in $imDir" }
+            Write-Log "ImageMagick portable installed to $imDir"
+        } finally {
+            if (Test-Path -LiteralPath $imArchive) { Remove-Item -LiteralPath $imArchive -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $imExtract) { Remove-Item -LiteralPath $imExtract -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    # FFmpeg portable is downloaded from the upstream FFmpeg Windows build provider
+    # (BtbN FFmpeg-Builds on GitHub; linked from ffmpeg.org/download.html), verified
+    # by the release asset SHA-256 digest when available, and extracted to the user
+    # data folder without installing anything system-wide.
+    $ffAssetName = "ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+    $ffUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/$ffAssetName"
+    $ffSha256 = ""
+    $ffDir = Join-Path $DataDir "ffmpeg"
+    $ffExe = Join-Path $ffDir "bin\ffmpeg.exe"
+    $ffProbeExe = Join-Path $ffDir "bin\ffprobe.exe"
+    if ((Test-Path -LiteralPath $ffExe) -and (Test-Path -LiteralPath $ffProbeExe)) {
+        Write-Log "FFmpeg portable already present at $ffExe"
+    } else {
+        try {
+            $ffApi = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest" -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-ffmpeg/1.0"; "Accept" = "application/vnd.github+json" }
+            $ffReleaseAsset = @($ffApi.assets) | Where-Object { $_.name -eq $ffAssetName } | Select-Object -First 1
+            if ($ffReleaseAsset) {
+                if ($ffReleaseAsset.browser_download_url) { $ffUrl = [string]$ffReleaseAsset.browser_download_url }
+                if ($ffReleaseAsset.digest -and (([string]$ffReleaseAsset.digest) -match '^sha256:([0-9a-fA-F]+)$')) {
+                    $ffSha256 = $Matches[1].ToLowerInvariant()
+                }
+            }
+        } catch {
+            Write-Log ("FFmpeg release metadata lookup failed, using direct latest URL: " + $_.Exception.Message)
+        }
+        Write-Log "downloading FFmpeg portable from provider: $ffUrl"
+        $ffArchive = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
+        $ffExtract = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+        try {
+            Invoke-WebRequest -Uri $ffUrl -OutFile $ffArchive -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-ffmpeg/1.0" }
+            if ($ffSha256) {
+                $actualFfSha = (Get-FileHash -LiteralPath $ffArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualFfSha -ne $ffSha256) { throw "sha256 mismatch for FFmpeg portable: $actualFfSha" }
+            }
+            New-Item -ItemType Directory -Path $ffExtract -Force | Out-Null
+            & tar.exe -xf $ffArchive -C $ffExtract
+            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract FFmpeg portable (exit $LASTEXITCODE)" }
+            $ffFound = Get-ChildItem -LiteralPath $ffExtract -Recurse -Filter "ffmpeg.exe" -File | Select-Object -First 1
+            if (-not $ffFound) { throw "ffmpeg.exe not found after extracting FFmpeg portable" }
+            $ffBin = Split-Path -Parent $ffFound.FullName
+            $ffPackageRoot = Split-Path -Parent $ffBin
+            if (Test-Path -LiteralPath $ffDir) { Remove-Item -LiteralPath $ffDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $ffDir -Force | Out-Null
+            Get-ChildItem -LiteralPath $ffPackageRoot -Force | ForEach-Object {
+                Move-Item -LiteralPath $_.FullName -Destination (Join-Path $ffDir $_.Name) -Force
+            }
+            if (-not (Test-Path -LiteralPath $ffExe) -or -not (Test-Path -LiteralPath $ffProbeExe)) {
+                throw "FFmpeg portable extraction did not produce bin\ffmpeg.exe and bin\ffprobe.exe"
+            }
+            Write-Log "FFmpeg portable installed to $ffDir"
+        } finally {
+            if (Test-Path -LiteralPath $ffArchive) { Remove-Item -LiteralPath $ffArchive -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $ffExtract) { Remove-Item -LiteralPath $ffExtract -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
     $tmpStateDir = Join-Path $DataDir ".mydive"
     if (-not (Test-Path -LiteralPath $tmpStateDir)) { New-Item -ItemType Directory -Path $tmpStateDir -Force | Out-Null }
     $state = @{ version = [string]$manifest.version; updated_at = (Get-Date).ToString("o") } | ConvertTo-Json -Compress

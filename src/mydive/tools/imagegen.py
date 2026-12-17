@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..images import ImageClient, ImageGenerationResult, create_image_client
+from ..images.base import limit_image_data
 from .base import Tool, ToolResult
 
 _MIME_EXT = {
@@ -56,16 +57,20 @@ class ImagegenTool(Tool):
         "Generate an image from a text prompt with MyDive's modular image provider, save it to disk "
         "and optionally show it to the user in the «картинка» overlay. Active provider, model profile "
         "and OpenRouter model are selected in Settings (images.active = zimage | openrouter). "
-        "Local provider 'zimage' runs Z-Image-Turbo through stable-diffusion.cpp and auto-downloads "
-        "the selected model files from Hugging Face on first use. Modes let you decide how to trade "
+        "Resolution: default is 512x512; width/height can be omitted or chosen in any aspect ratio, "
+        "but total pixels width*height are capped by Settings → «Максимальное разрешение» "
+        "(images.max_pixels, default 262144 = 512x512): requests over budget are scaled proportionally "
+        "to fit, and cloud results exceeding the budget are downscaled before saving. "
+        "Local provider 'zimage' runs Z-Image-Turbo through the bundled stable-diffusion.cpp runtime "
+        "and auto-downloads the selected model files from Hugging Face into the shared models folder on first use. Modes let you decide how to trade "
         "time vs memory: mode='one_off' loads the model, generates one image and unloads it (good for "
         "a single image); mode='loaded' keeps/reuses a background model server so each next generation "
         "is faster (use for multiple images/variants, then call action='unload' when finished to free "
         "VRAM/RAM); mode='auto' (default) reuses a loaded model if one is already running, otherwise "
         "runs one-off. Cloud provider 'openrouter' generates through OpenRouter's Image API. "
         "Actions: generate (default), load (preload local model), unload (free local model), download "
-        "(download model files only), status. width/height are pixels (local default 1024x1024, "
-        "aligned to multiples of 16; cloud omits size unless given); steps default 9; seed optional "
+        "(download model files only), status. width/height are pixels (default 512x512; any aspect "
+        "ratio; total pixels capped by images.max_pixels); steps default 9; seed optional "
         "(random when omitted); provider optionally overrides the active module ('zimage'/'openrouter'). "
         "show=true (default) displays the saved image in the «Картинка» overlay block 'image-1' (or "
         "block_id) while preserving any position/size the user moved it to; set show=false for images "
@@ -88,8 +93,8 @@ class ImagegenTool(Tool):
                 "type": "string",
                 "description": "Optional things to avoid (local provider).",
             },
-            "width": {"type": "integer", "description": "Image width in pixels (optional)."},
-            "height": {"type": "integer", "description": "Image height in pixels (optional)."},
+            "width": {"type": "integer", "description": "Image width in pixels (optional; default 512; any aspect ratio within images.max_pixels budget)."},
+            "height": {"type": "integer", "description": "Image height in pixels (optional; default 512; any aspect ratio within images.max_pixels budget)."},
             "steps": {"type": "integer", "description": "Sampling steps (local, default 9)."},
             "seed": {"type": "integer", "description": "Optional seed; random if omitted."},
             "provider": {
@@ -124,6 +129,14 @@ class ImagegenTool(Tool):
         self._root = Path(str(self.options.get("_root", getattr(self._cfg, "root", ".")))).expanduser()
         self._clients: dict[str, ImageClient] = {}
         self._lock = threading.RLock()
+
+    def _max_pixels(self) -> int:
+        if self._cfg is not None:
+            try:
+                return max(0, int(self._cfg.get("images.max_pixels", 262144) or 0))
+            except (TypeError, ValueError):
+                return 262144
+        return 262144
 
     def _active_provider(self) -> str:
         if self._cfg is not None:
@@ -312,6 +325,18 @@ class ImagegenTool(Tool):
             negative_prompt=negative,
             mode=mode,
         )
+        max_pixels = self._max_pixels()
+        if max_pixels > 0:
+            data, mime, new_w, new_h, original = limit_image_data(
+                result.data, result.mime, max_pixels
+            )
+            if original is not None:
+                result.data = data
+                result.mime = mime
+                result.width = new_w
+                result.height = new_h
+                result.meta = dict(result.meta or {})
+                result.meta["downscaled_from"] = f"{original[0]}x{original[1]}"
         elapsed = round(time.monotonic() - started, 2)
         saved = self._save_image(
             result,
@@ -331,6 +356,17 @@ class ImagegenTool(Tool):
             f"mode={result.mode or mode}, elapsed={elapsed}s",
         ]
         meta = result.meta or {}
+        max_pixels = self._max_pixels()
+        if max_pixels > 0:
+            lines.append(
+                f"Resolution budget: {result.width * result.height if result.width and result.height else '?'}"
+                f" / {max_pixels} px"
+                + (
+                    f" (downscaled from {meta.get('downscaled_from')})"
+                    if meta.get("downscaled_from")
+                    else ""
+                )
+            )
         if result.provider == "zimage" or name == "zimage":
             profile = meta.get("profile") or status.get("model_profile") or ""
             if profile:

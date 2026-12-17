@@ -17,7 +17,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QFrame, QTextBrowser, QWidget
 
@@ -33,7 +33,7 @@ HEADER_HEIGHT = 24
 FRAME_MARGIN = 2
 RESIZE_MARGIN = 8
 GRIP_SIZE = 18
-MIN_WIDTH = 140
+MIN_WIDTH = 80
 MIN_HEIGHT = 80
 DEFAULT_TEXT_SIZE = (420, 220)
 DEFAULT_IMAGE_SIZE = (480, 480)
@@ -68,6 +68,36 @@ def normalize_kind(value: Any, default: str | None = None) -> str:
     raise ValueError("kind must be 'text' (текст) or 'image' (картинка)")
 
 
+def normalize_scroll(value: Any, default: str = "auto") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "always" if value else "never"
+    text = str(value).strip().lower()
+    if text in {"", "auto"}:
+        return "auto"
+    if text in {"always", "on", "yes", "true", "1", "scroll"}:
+        return "always"
+    if text in {"never", "off", "no", "false", "0", "none"}:
+        return "never"
+    raise ValueError("scroll must be one of: auto, always, never")
+
+
+def _as_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on", "да", "вкл"}:
+        return True
+    if text in {"0", "false", "no", "off", "нет", "выкл"}:
+        return False
+    return bool(value)
+
+
 def _qimage_from_bytes(data: bytes) -> QImage | None:
     try:
         from PIL import Image
@@ -100,17 +130,22 @@ class _HtmlContentView(QTextBrowser):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._resources: dict[str, QImage] = {}
+        self._scroll_enabled = True
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setReadOnly(True)
         self.setOpenExternalLinks(False)
         self.setOpenLinks(False)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.viewport().setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.viewport().setAutoFillBackground(False)
-        self.setStyleSheet("QTextBrowser { background: transparent; border: none; color: #F3F6FA; }")
+        self.setStyleSheet(
+            "QTextBrowser { background: transparent; border: none; color: #F3F6FA; }"
+            "QScrollBar:vertical { background: rgba(255,255,255,18); width: 9px; margin: 2px; border-radius: 4px; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,95); border-radius: 4px; min-height: 22px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Base, Qt.GlobalColor.transparent)
         palette.setColor(QPalette.ColorRole.Text, QColor("#F3F6FA"))
@@ -135,6 +170,17 @@ class _HtmlContentView(QTextBrowser):
             return self._resources[name]
         return super().loadResource(resource_type, url)
 
+    def set_scroll_policy(self, policy: Qt.ScrollBarPolicy, enabled: bool) -> None:
+        self._scroll_enabled = bool(enabled)
+        self.setVerticalScrollBarPolicy(policy)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._scroll_enabled:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
 
 class OverlayWindow(QWidget):
     """One draggable/resizable overlay block with HTML content."""
@@ -147,12 +193,16 @@ class OverlayWindow(QWidget):
         kind: str,
         *,
         base_dir: Path | None = None,
+        scroll_mode: str = "auto",
+        show_header: bool = True,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.block_id = str(block_id)
         self.kind = normalize_kind(kind)
         self._base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
+        self._scroll_mode = normalize_scroll(scroll_mode)
+        self._show_header = bool(show_header)
         self._title_suffix = ""
         self._html = ""
         self._plain_text = ""
@@ -181,7 +231,46 @@ class OverlayWindow(QWidget):
 
         self._view = _HtmlContentView(self)
         self._view.setGeometry(FRAME_MARGIN, HEADER_HEIGHT, 100, 100)
+        self._view.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
+        self._view.viewport().installEventFilter(self)
+        self._apply_scroll_policy()
         self._layout_view()
+
+    def scroll_mode(self) -> str:
+        return self._scroll_mode
+
+    def show_header(self) -> bool:
+        return self._show_header
+
+    def _header_height(self) -> int:
+        return HEADER_HEIGHT if self._show_header else 0
+
+    def set_header(self, visible: bool) -> None:
+        value = bool(visible)
+        if value == self._show_header:
+            return
+        self._show_header = value
+        self._layout_view()
+        if self._image_path is not None:
+            self._render_content()
+        self.update()
+
+    def set_scroll_mode(self, mode: str) -> None:
+        self._scroll_mode = normalize_scroll(mode)
+        self._apply_scroll_policy()
+
+    def _apply_scroll_policy(self) -> None:
+        if self._image_path is not None or self._scroll_mode == "never":
+            self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff, enabled=False)
+        elif self._scroll_mode == "always":
+            self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn, enabled=True)
+        else:
+            self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAsNeeded, enabled=True)
+
+    def is_scrollable(self) -> bool:
+        return bool(
+            self._view._scroll_enabled and self._view.verticalScrollBar().maximum() > 0
+        )
 
     # --- content -------------------------------------------------------
     def _kind_title(self) -> str:
@@ -242,6 +331,7 @@ class OverlayWindow(QWidget):
             self._plain_text = escaped
         else:
             return
+        self._apply_scroll_policy()
         self._render_content()
 
     def has_image(self) -> bool:
@@ -265,7 +355,7 @@ class OverlayWindow(QWidget):
             if self._image_path is not None and self._source_image is not None:
                 image = self._source_image
                 content_w = max(20, self.width() - 2 * FRAME_MARGIN)
-                content_h = max(20, self.height() - HEADER_HEIGHT - FRAME_MARGIN)
+                content_h = max(20, self.height() - self._header_height() - FRAME_MARGIN)
                 avail_w = max(10, content_w - 16)
                 avail_h = max(10, content_h - 16)
                 scale = min(avail_w / max(1, image.width()), avail_h / max(1, image.height()))
@@ -324,8 +414,9 @@ class OverlayWindow(QWidget):
     # --- layout / painting --------------------------------------------
     def _layout_view(self) -> None:
         content_w = max(10, self.width() - 2 * FRAME_MARGIN)
-        content_h = max(10, self.height() - HEADER_HEIGHT - FRAME_MARGIN)
-        self._view.setGeometry(FRAME_MARGIN, HEADER_HEIGHT, content_w, content_h)
+        content_h = max(10, self.height() - self._header_height() - FRAME_MARGIN)
+        top = FRAME_MARGIN if not self._show_header else HEADER_HEIGHT
+        self._view.setGeometry(FRAME_MARGIN, top, content_w, content_h)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
@@ -349,25 +440,26 @@ class OverlayWindow(QWidget):
         painter.setPen(QPen(border, 1.4))
         painter.setBrush(self._background)
         painter.drawRoundedRect(rect, 10.0, 10.0)
-        # Title strip separator
-        sep = QColor(255, 255, 255, 30)
-        painter.setPen(QPen(sep, 1.0))
-        y = float(HEADER_HEIGHT)
-        painter.drawLine(10, y, self.width() - 10, y)
-        # Title label
-        title_font = QFont("Segoe UI", 8)
-        title_font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(title_font)
-        title_color = QColor(accent)
-        title_color.setAlpha(235)
-        painter.setPen(title_color)
-        metrics = QFontMetrics(title_font)
-        title = metrics.elidedText(self._kind_title(), Qt.TextElideMode.ElideRight, max(20, self.width() - 30))
-        painter.drawText(
-            QRectF(12.0, 1.0, max(20.0, self.width() - 24.0), HEADER_HEIGHT - 2.0),
-            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-            title,
-        )
+        if self._show_header:
+            # Title strip separator
+            sep = QColor(255, 255, 255, 30)
+            painter.setPen(QPen(sep, 1.0))
+            y = float(HEADER_HEIGHT)
+            painter.drawLine(10, y, self.width() - 10, y)
+            # Title label
+            title_font = QFont("Segoe UI", 8)
+            title_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(title_font)
+            title_color = QColor(accent)
+            title_color.setAlpha(235)
+            painter.setPen(title_color)
+            metrics = QFontMetrics(title_font)
+            title = metrics.elidedText(self._kind_title(), Qt.TextElideMode.ElideRight, max(20, self.width() - 30))
+            painter.drawText(
+                QRectF(12.0, 1.0, max(20.0, self.width() - 24.0), HEADER_HEIGHT - 2.0),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                title,
+            )
         # Resize grip (bottom-right corner)
         grip_color = QColor(255, 255, 255, 90)
         painter.setPen(QPen(grip_color, 1.2))
@@ -418,26 +510,24 @@ class OverlayWindow(QWidget):
             return Qt.CursorShape.SizeVerCursor
         return Qt.CursorShape.SizeAllCursor
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint()
-            edges = self._edges_at(pos)
-            self._resize_start_global = event.globalPosition().toPoint()
-            self._resize_start_geometry = self.geometry()
-            if edges:
-                self._resize_edges = edges
-                self._drag_offset = None
-            else:
-                self._resize_edges = 0
-                self._drag_offset = self._resize_start_global - self.frameGeometry().topLeft()
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return
-        super().mousePressEvent(event)
+    def _begin_mouse_interaction(self, local_pos: QPoint, global_pos: QPoint, button: Any) -> bool:
+        if button != Qt.MouseButton.LeftButton:
+            return False
+        edges = self._edges_at(local_pos)
+        self._resize_start_global = global_pos
+        self._resize_start_geometry = self.geometry()
+        if edges:
+            self._resize_edges = edges
+            self._drag_offset = None
+        else:
+            self._resize_edges = 0
+            self._drag_offset = global_pos - self.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._view.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        return True
 
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
-        global_pos = event.globalPosition().toPoint()
-        if self._resize_edges and event.buttons() & Qt.MouseButton.LeftButton:
+    def _update_mouse_interaction(self, global_pos: QPoint, buttons: Any) -> bool:
+        if self._resize_edges and buttons & Qt.MouseButton.LeftButton:
             delta = global_pos - self._resize_start_global
             geo = QRect(self._resize_start_geometry)
             if self._resize_edges & int(Qt.Edge.LeftEdge.value):
@@ -451,10 +541,32 @@ class OverlayWindow(QWidget):
             if self._resize_edges & int(Qt.Edge.BottomEdge.value):
                 geo.setBottom(max(geo.top() + MIN_HEIGHT - 1, geo.bottom() + delta.y()))
             self.setGeometry(geo)
+            return True
+        if self._drag_offset is not None and buttons & Qt.MouseButton.LeftButton:
+            self.move(global_pos - self._drag_offset)
+            return True
+        return False
+
+    def _end_mouse_interaction(self) -> bool:
+        if self._drag_offset is None and not self._resize_edges:
+            return False
+        self._drag_offset = None
+        self._resize_edges = 0
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self._view.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
+        self.geometry_changed.emit()
+        return True
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        global_pos = event.globalPosition().toPoint()
+        if self._begin_mouse_interaction(event.position().toPoint(), global_pos, event.button()):
             event.accept()
             return
-        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(global_pos - self._drag_offset)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        global_pos = event.globalPosition().toPoint()
+        if self._update_mouse_interaction(global_pos, event.buttons()):
             event.accept()
             return
         edges = self._edges_at(event.position().toPoint())
@@ -462,16 +574,31 @@ class OverlayWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if event.button() == Qt.MouseButton.LeftButton and (
-            self._drag_offset is not None or self._resize_edges
-        ):
-            self._drag_offset = None
-            self._resize_edges = 0
-            self.setCursor(Qt.CursorShape.SizeAllCursor)
-            self.geometry_changed.emit()
+        if event.button() == Qt.MouseButton.LeftButton and self._end_mouse_interaction():
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
+        if obj is self._view.viewport():
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress:
+                global_pos = event.globalPosition().toPoint()
+                local_pos = self.mapFromGlobal(global_pos)
+                if self._begin_mouse_interaction(local_pos, global_pos, event.button()):
+                    return True
+            elif etype == QEvent.Type.MouseMove:
+                global_pos = event.globalPosition().toPoint()
+                if self._update_mouse_interaction(global_pos, event.buttons()):
+                    return True
+                if not (event.buttons() & Qt.MouseButton.LeftButton):
+                    local_pos = self.mapFromGlobal(global_pos)
+                    cursor = self._cursor_for_edges(self._edges_at(local_pos))
+                    self._view.viewport().setCursor(cursor)
+            elif etype == QEvent.Type.MouseButtonRelease:
+                if event.button() == Qt.MouseButton.LeftButton and self._end_mouse_interaction():
+                    return True
+        return super().eventFilter(obj, event)
 
 
 class OverlayManager(QObject):
@@ -626,6 +753,9 @@ class OverlayManager(QObject):
             "width": width,
             "height": height,
             "has_image": window.has_image(),
+            "header": bool(window.show_header()),
+            "scroll_mode": window.scroll_mode(),
+            "scrollable": window.is_scrollable(),
         }
         if window.has_image():
             info["image_path"] = window.image_path()
@@ -652,6 +782,8 @@ class OverlayManager(QObject):
         height: Any = None,
         background: Any = None,
         opacity: Any = None,
+        scroll: Any = None,
+        header: Any = None,
         require_existing: bool = False,
     ) -> dict[str, Any]:
         """Create or update and show an overlay block (runs on the UI thread)."""
@@ -670,6 +802,8 @@ class OverlayManager(QObject):
                 height=height,
                 background=background,
                 opacity=opacity,
+                scroll=scroll,
+                header=header,
                 require_existing=require_existing,
             )
         if self._closed:
@@ -699,6 +833,8 @@ class OverlayManager(QObject):
                 requested_id,
                 resolved_kind,
                 base_dir=self._root,
+                scroll_mode=normalize_scroll(scroll) if scroll is not None else "auto",
+                show_header=_as_bool(header, True) if header is not None else True,
                 parent=None,
             )
             self._blocks[requested_id] = window
@@ -707,6 +843,11 @@ class OverlayManager(QObject):
             )
             dx, dy, dw, dh = self._default_geometry(resolved_kind, len(self._blocks) - 1)
             window.setGeometry(dx, dy, dw, dh)
+        else:
+            if scroll is not None:
+                window.set_scroll_mode(normalize_scroll(scroll))
+            if header is not None:
+                window.set_header(_as_bool(header, True))
         if title is not None:
             window.set_title(str(title))
         if background is not None or opacity is not None:

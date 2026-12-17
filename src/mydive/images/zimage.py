@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .base import ImageClient, ImageGenerationResult
+from .base import ImageClient, ImageGenerationResult, clamp_pixels
 from .zimage_models import (
     DEFAULT_ZIMAGE_PROFILE,
     component_paths,
@@ -26,6 +26,56 @@ from .zimage_models import (
 )
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_RUNTIME_FILES = ("sd-cli.exe", "sd-server.exe")
+
+
+def bundled_runtime_candidates(root: Path | None = None) -> list[Path]:
+    """Return candidate folders for the stable-diffusion.cpp runtime (bundled first)."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "sdcpp")
+        try:
+            exe_dir = Path(sys.executable).resolve().parent
+        except Exception:  # noqa: BLE001
+            exe_dir = None
+        if exe_dir is not None:
+            candidates.append(exe_dir / "_internal" / "sdcpp")
+            candidates.append(exe_dir / "sdcpp")
+    repo_root = Path(__file__).resolve().parents[3]
+    if root is not None:
+        candidates.append(Path(root) / "packaging" / "sdcpp")
+        candidates.append(Path(root) / "sdcpp")
+        candidates.append(Path(root) / "models" / "sdcpp")
+    candidates.append(repo_root / "packaging" / "sdcpp")
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    return unique
+
+
+def _runtime_ok(path: Path) -> bool:
+    return path.is_dir() and all((path / name).is_file() for name in _RUNTIME_FILES)
+
+
+def find_runtime_dir(root: Path | None = None, explicit: str | Path | None = None) -> Path | None:
+    """Resolve stable-diffusion.cpp runtime: explicit config path, else bundled locations."""
+    raw = str(explicit or "").strip()
+    if raw and raw.lower() not in {"auto", "bundled"}:
+        path = Path(raw).expanduser()
+        if not path.is_absolute() and root is not None:
+            path = Path(root) / path
+        if _runtime_ok(path):
+            return path
+    for candidate in bundled_runtime_candidates(root):
+        if _runtime_ok(candidate):
+            return candidate
+    return None
 
 
 def _normalize_dimension(value: Any, default: int, label: str) -> int:
@@ -71,11 +121,23 @@ class ZImageClient(ImageClient):
         super().__init__(options)
         self.options = dict(options or {})
         self.model_profile = resolve_profile(self.options.get("model_profile", DEFAULT_ZIMAGE_PROFILE))
-        self.models_dir = self.resolve_path(self.options.get("models_dir", "models/zimage"))
-        self.runtime_dir = self.resolve_path(self.options.get("runtime_dir", "models/zimage/sdcpp"))
-        self.default_width = _normalize_dimension(self.options.get("width", 1024), 1024, "width")
-        self.default_height = _normalize_dimension(self.options.get("height", 1024), 1024, "height")
+        self.models_dir = self.resolve_path(self.options.get("models_dir", "models"))
+        raw_runtime = str(self.options.get("runtime_dir", "") or "").strip()
+        self._explicit_runtime_dir = (
+            raw_runtime if raw_runtime.lower() not in {"auto", "bundled"} else ""
+        )
+        resolved_runtime = find_runtime_dir(self.root, raw_runtime)
+        if resolved_runtime is not None:
+            self.runtime_dir = resolved_runtime
+        elif self._explicit_runtime_dir:
+            self.runtime_dir = self.resolve_path(self._explicit_runtime_dir)
+        else:
+            candidates = bundled_runtime_candidates(self.root)
+            self.runtime_dir = candidates[0] if candidates else self.root / "sdcpp"
+        self.default_width = _normalize_dimension(self.options.get("width", 512), 512, "width")
+        self.default_height = _normalize_dimension(self.options.get("height", 512), 512, "height")
         self.default_steps = max(1, min(100, int(self.options.get("steps", 9) or 9)))
+        self.max_pixels = max(0, int(self.options.get("max_pixels", 0) or 0))
         self.cfg_scale = float(self.options.get("cfg_scale", 1.0) if self.options.get("cfg_scale", 1.0) is not None else 1.0)
         self.sampling_method = str(self.options.get("sampling_method", "res_multistep") or "res_multistep")
         self.scheduler = str(self.options.get("scheduler", "simple") or "simple")
@@ -107,11 +169,16 @@ class ZImageClient(ImageClient):
             if not self._exe(name).is_file()
         ]
         if missing:
+            if self._explicit_runtime_dir:
+                hint = (
+                    "Set images.zimage.runtime_dir to a folder with sd-cli.exe, sd-server.exe, "
+                    "stable-diffusion.dll and the CUDA/cuBLAS DLLs, or clear it to use the bundled runtime."
+                )
+            else:
+                hint = "Reinstall MyDive (the runtime is bundled) or set images.zimage.runtime_dir explicitly."
             raise RuntimeError(
-                "stable-diffusion.cpp runtime not found in "
-                f"'{self.runtime_dir}' (missing: {', '.join(missing)}). "
-                "Download a Windows release of stable-diffusion.cpp (sd-cli.exe, sd-server.exe, "
-                "stable-diffusion.dll and CUDA/cuBLAS DLLs) and set images.zimage.runtime_dir."
+                f"stable-diffusion.cpp runtime not found in '{self.runtime_dir}' "
+                f"(missing: {', '.join(missing)}). {hint}"
             )
 
     def _paths(self) -> dict[str, Path]:
@@ -124,6 +191,24 @@ class ZImageClient(ImageClient):
     def _model_state(self) -> dict[str, Any]:
         return get_download_state(self.models_dir, self.model_profile)
 
+    def _apply_resolution_limit(self, width: int, height: int) -> tuple[int, int]:
+        """Fit width/height into the max_pixels budget preserving aspect ratio (multiples of 16)."""
+        if self.max_pixels <= 0:
+            return width, height
+        limit = max(4096, self.max_pixels)
+        w, h = clamp_pixels(width, height, limit)
+        # Keep Z-Image dimensions multiples of 16 while never exceeding the pixel budget.
+        w = min(4096, max(64, int(w) // 16 * 16))
+        h = min(4096, max(64, int(h) // 16 * 16))
+        while w * h > limit and (w > 64 or h > 64):
+            if w >= h and w > 64:
+                w = max(64, w - 16)
+            elif h > 64:
+                h = max(64, h - 16)
+            else:
+                break
+        return w, h
+
     def status(self) -> dict[str, Any]:
         with self._state_lock:
             loaded = self._server_alive()
@@ -135,6 +220,7 @@ class ZImageClient(ImageClient):
             "model_profile": self.model_profile,
             "models_dir": str(self.models_dir),
             "runtime_dir": str(self.runtime_dir),
+            "runtime_bundled": not bool(self._explicit_runtime_dir),
             "runtime_ok": self._exe("sd-cli.exe").is_file() and self._exe("sd-server.exe").is_file(),
             "model_ready": bool(model.get("state") == "ready"),
             "model_state": model.get("state", "missing"),
@@ -144,6 +230,8 @@ class ZImageClient(ImageClient):
             "loaded": loaded,
             "server_port": port,
             "server_pid": proc_pid,
+            "max_pixels": self.max_pixels,
+            "max_resolution": self.max_pixels,  # backwards-compatible alias
             "modes": ["one_off", "loaded", "auto"],
             "defaults": {
                 "width": self.default_width,
@@ -152,6 +240,7 @@ class ZImageClient(ImageClient):
                 "cfg_scale": self.cfg_scale,
                 "sampling_method": self.sampling_method,
                 "scheduler": self.scheduler,
+                "max_pixels": self.max_pixels,
             },
         }
 
@@ -380,6 +469,7 @@ class ZImageClient(ImageClient):
             raise ValueError("prompt must not be empty")
         w = _normalize_dimension(width, self.default_width, "width")
         h = _normalize_dimension(height, self.default_height, "height")
+        w, h = self._apply_resolution_limit(w, h)
         step_count = max(1, min(100, int(steps if steps is not None else self.default_steps)))
         actual_seed = (
             int(seed)

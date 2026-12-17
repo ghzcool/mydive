@@ -48,6 +48,7 @@ from ..automation import (
 )
 from ..audio.capture import list_input_devices, system_default_input_key
 from ..config import Config
+from ..images.zimage import find_runtime_dir as find_zimage_runtime_dir
 from ..images.zimage_models import (
     ZIMAGE_PROFILE_CHOICES,
     format_bytes as format_image_bytes,
@@ -127,8 +128,8 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
     },
     ("images", "zimage"): {
         "model_profile": "q4_k_s",
-        "models_dir": "models/zimage",
-        "runtime_dir": "models/zimage/sdcpp",
+        "models_dir": "models",
+        "runtime_dir": "",
     },
     ("images", "openrouter"): {
         "base_url": "https://openrouter.ai/api/v1",
@@ -140,6 +141,14 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
 IMAGE_CHOICES = [
     ("zimage", "Z-Image (локально, stable-diffusion.cpp)"),
     ("openrouter", "OpenRouter (облако)"),
+]
+IMAGE_MAX_PIXELS_CHOICES = [
+    ("262144", "512×512 — 262 144 пикс. (по умолчанию)"),
+    ("409600", "640×640 — 409 600 пикс."),
+    ("589824", "768×768 — 589 824 пикс."),
+    ("1048576", "1024×1024 — 1 048 576 пикс."),
+    ("2359296", "1536×1536 — 2 359 296 пикс."),
+    ("4194304", "2048×2048 — 4 194 304 пикс."),
 ]
 OPENROUTER_IMAGE_MODEL_PRESETS = [
     "recraft/recraft-v4.1-flash-v2",
@@ -943,9 +952,13 @@ class SettingsDialog(QDialog):
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
             if value == "zimage":
                 profile = self._combo(ZIMAGE_PROFILE_CHOICES, self._val("images", value, "model_profile"))
-                models_dir = self._editable_combo(["models/zimage"], self._val("images", value, "models_dir"))
-                runtime_dir = self._editable_combo(
-                    ["models/zimage/sdcpp"], self._val("images", value, "runtime_dir")
+                models_dir = self._editable_combo(["models"], self._val("images", value, "models_dir"))
+                runtime_dir = QLineEdit(page)
+                runtime_dir.setText(str(self._val("images", value, "runtime_dir") or ""))
+                runtime_dir.setPlaceholderText("пусто = встроенный stable-diffusion.cpp")
+                runtime_dir.setToolTip(
+                    "Папка с sd-cli.exe, sd-server.exe и DLL для stable-diffusion.cpp. Оставьте пустой, "
+                    "чтобы использовать встроенный в программу runtime; укажите путь только для переопределения."
                 )
                 status_label = QLabel(page)
                 status_label.setWordWrap(True)
@@ -970,8 +983,9 @@ class SettingsDialog(QDialog):
                 form.addRow("", buttons_row)
                 note = QLabel(
                     "Модели Z-Image не входят в установщик: выбранный профиль скачивается с Hugging Face "
-                    "в папку моделей (кнопкой или автоматически при первой генерации). Для работы укажите "
-                    "папку runtime stable-diffusion.cpp с sd-cli.exe, sd-server.exe и DLL (Windows CUDA release).",
+                    "в общую папку моделей models (рядом с Vosk/Piper/Whisper; кнопкой или автоматически "
+                    "при первой генерации). stable-diffusion.cpp (sd-cli.exe, sd-server.exe и DLL) "
+                    "поставляется встроенным в программу; поле runtime можно оставить пустым.",
                     page,
                 )
                 note.setWordWrap(True)
@@ -985,7 +999,7 @@ class SettingsDialog(QDialog):
                 self._zimage_download_btn = download_btn
                 profile.currentIndexChanged.connect(lambda _i=0: self._update_zimage_status())
                 models_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
-                runtime_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
+                runtime_dir.textChanged.connect(lambda _t="": self._update_zimage_status())
                 download_btn.clicked.connect(self._download_zimage_clicked)
                 refresh_btn.clicked.connect(self._update_zimage_status)
                 self._update_zimage_status()
@@ -1033,15 +1047,28 @@ class SettingsDialog(QDialog):
             "картинку он отвечает, что генерация изображений отключена (включается в Настройки → "
             "«Генерация изображений»)."
         )
+        self._images_max_pixels = self._combo(
+            IMAGE_MAX_PIXELS_CHOICES,
+            str(int(self.cfg.get("images.max_pixels", 262144) or 262144)),
+        )
+        self._images_max_pixels.setToolTip(
+            "Максимальное разрешение задаётся числом пикселей (ширина × высота). Ассистент может сам "
+            "выбирать пропорции изображения, но общее количество пикселей не превысит выбранное значение; "
+            "превышающие запросы масштабируются пропорционально."
+        )
+        max_pixels_form = QFormLayout()
+        max_pixels_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        max_pixels_form.addRow("Максимальное разрешение (пикселей):", self._images_max_pixels)
         tab_layout = tab.layout()
         if isinstance(tab_layout, QVBoxLayout):
             tab_layout.insertWidget(0, self._images_enabled)
+            tab_layout.insertLayout(1, max_pixels_form)
         self.tabs.addTab(tab, "Генерация изображений")
 
     def _image_models_path(self, text: str | None = None) -> Path:
         if text is None:
             text = self._text_of(self._zimage_models_dir)
-        value = str(text or "").strip() or "models/zimage"
+        value = str(text or "").strip() or "models"
         return self.cfg.resolve_path(value)
 
     def _download_zimage_clicked(self) -> None:
@@ -1073,9 +1100,8 @@ class SettingsDialog(QDialog):
         profile = str(combo.currentData() or "q4_k_s")
         try:
             models_path = self._image_models_path(self._text_of(models_edit))
-            runtime_path = self.cfg.resolve_path(
-                self._text_of(runtime_edit).strip() or "models/zimage/sdcpp"
-            )
+            raw_runtime = self._text_of(runtime_edit).strip()
+            runtime_path = find_zimage_runtime_dir(self.cfg.root, raw_runtime)
             state = zimage_download_state(models_path, profile)
         except Exception as exc:  # noqa: BLE001 - status label must never crash the dialog
             label.setText(f"Не удалось проверить модель «{profile}»: {exc}")
@@ -1083,8 +1109,11 @@ class SettingsDialog(QDialog):
             progress.setVisible(False)
             return
         status = str(state.get("state", "missing"))
-        runtime_ok = (runtime_path / "sd-cli.exe").is_file() and (runtime_path / "sd-server.exe").is_file()
-        runtime_note = "runtime ✓" if runtime_ok else "runtime не найден"
+        runtime_ok = runtime_path is not None
+        if runtime_ok:
+            runtime_note = "runtime ✓" if raw_runtime else "встроенный runtime ✓"
+        else:
+            runtime_note = "runtime не найден"
         if status == "ready":
             size = int(state.get("total") or 0)
             label.setText(
@@ -1592,6 +1621,7 @@ class SettingsDialog(QDialog):
         images_sections: dict[str, Any] = {
             "enabled": bool(self._images_enabled.isChecked()),
             "active": images_active,
+            "max_pixels": int(self._data_of(self._images_max_pixels) or 262144),
         }
         zimage_page = self._images_pages["zimage"]
         images_sections["zimage"] = {
@@ -1679,8 +1709,8 @@ class SettingsDialog(QDialog):
             images_active = str(images.get("active", "zimage") or "zimage")
             if images_active == "zimage":
                 zimage = images.get("zimage", {})
-                if not zimage.get("model_profile") or not zimage.get("models_dir") or not zimage.get("runtime_dir"):
-                    return "Выберите модель Z-Image и укажите папки моделей и runtime."
+                if not zimage.get("model_profile") or not zimage.get("models_dir"):
+                    return "Выберите модель Z-Image и укажите папку моделей."
             elif images_active == "openrouter":
                 openrouter = images.get("openrouter", {})
                 if not openrouter.get("base_url") or not openrouter.get("model"):

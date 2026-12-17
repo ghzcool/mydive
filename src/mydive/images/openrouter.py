@@ -8,7 +8,7 @@ import os
 from typing import Any
 
 from ..config import ConfigError
-from .base import ImageClient, ImageGenerationResult
+from .base import ImageClient, ImageGenerationResult, clamp_pixels
 
 
 def _image_size(data: bytes, mime: str, fallback_w: int, fallback_h: int) -> tuple[int, int]:
@@ -59,6 +59,7 @@ class OpenRouterImageClient(ImageClient):
         self.timeout_s = float(opts.get("timeout_s", 300) or 300)
         self.http_referer = str(opts.get("http_referer", "") or "")
         self.app_title = str(opts.get("app_title", "MyDive") or "MyDive")
+        self.max_pixels = max(0, int(opts.get("max_pixels", 0) or 0))
         self._model_caps_cache: dict[str, dict[str, Any] | None] = {}
 
     def _model_supported_parameters(self, client: Any, headers: dict[str, str]) -> dict[str, Any] | None:
@@ -129,10 +130,11 @@ class OpenRouterImageClient(ImageClient):
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
             supported = self._model_supported_parameters(client, headers)
             if width and height:
+                req_w, req_h = clamp_pixels(int(width), int(height), self.max_pixels)
                 if supported is None or "size" in supported:
-                    payload["size"] = f"{int(width)}x{int(height)}"
+                    payload["size"] = f"{int(req_w)}x{int(req_h)}"
                 elif "aspect_ratio" in supported:
-                    ratio = _nearest_aspect_ratio(int(width), int(height), supported.get("aspect_ratio"))
+                    ratio = _nearest_aspect_ratio(int(req_w), int(req_h), supported.get("aspect_ratio"))
                     if ratio:
                         payload["aspect_ratio"] = ratio
             if seed is not None and (supported is None or "seed" in supported):
@@ -227,5 +229,6 @@ class OpenRouterImageClient(ImageClient):
             "api_key_set": bool(os.environ.get(self.api_key_env, "").strip()),
             "cloud": True,
             "loaded": False,
+            "max_pixels": self.max_pixels,
             "modes": ["cloud"],
         }

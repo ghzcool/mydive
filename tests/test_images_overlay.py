@@ -277,6 +277,135 @@ def test_zimage_loaded_mode_uses_server_and_auto_reuses_it(tmp_path: Path, monke
     assert "not loaded" in client.unload_model().lower()
 
 
+def test_zimage_default_512_and_max_pixels_aspect_budget(tmp_path: Path, monkeypatch):
+    from mydive.images.base import clamp_pixels
+
+    assert clamp_pixels(1024, 512, 262144) == (724, 362)
+    assert clamp_pixels(512, 512, 262144) == (512, 512)
+    assert clamp_pixels(4096, 4096, 0) == (4096, 4096)
+
+    client = _make_zimage(
+        tmp_path, monkeypatch, width=512, height=512, max_pixels=262144
+    )
+    captured: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, cmd, *args, **kwargs):
+            captured.append(list(cmd))
+            self.returncode = 0
+            self.pid = 1
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(PNG_BYTES)
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr("mydive.images.zimage.subprocess.Popen", FakeProc)
+    # Default dimensions without width/height: 512x512.
+    client.generate("default size", mode="one_off")
+    cmd = captured[-1]
+    assert cmd[cmd.index("-W") + 1] == "512"
+    assert cmd[cmd.index("-H") + 1] == "512"
+    # 2:1 request is scaled into the 262144-pixel budget (multiples of 16).
+    client.generate("wide", width=1024, height=512, mode="one_off")
+    cmd = captured[-1]
+    w = int(cmd[cmd.index("-W") + 1])
+    h = int(cmd[cmd.index("-H") + 1])
+    assert w % 16 == 0 and h % 16 == 0
+    assert w * h <= 262144
+    assert abs(w / h - 2.0) < 0.1
+    # Portrait request stays portrait.
+    client.generate("tall", width=512, height=1024, mode="one_off")
+    cmd = captured[-1]
+    w = int(cmd[cmd.index("-W") + 1])
+    h = int(cmd[cmd.index("-H") + 1])
+    assert w * h <= 262144 and h > w
+
+
+def test_limit_image_data_downscales_to_pixel_budget():
+    from mydive.images.base import limit_image_data
+
+    big = _png_bytes(1024, 512)
+    data, mime, w, h, original = limit_image_data(big, "image/png", 262144)
+    assert original == (1024, 512)
+    assert mime == "image/png"
+    assert w * h <= 262144
+    assert abs(w / h - 2.0) < 0.02
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.size == (w, h)
+    unchanged, mime2, w2, h2, original2 = limit_image_data(PNG_BYTES, "image/png", 262144)
+    assert unchanged == PNG_BYTES and original2 is None and w2 == 32 and h2 == 24
+
+
+def test_imagegen_tool_downscales_oversized_cloud_result(tmp_path: Path):
+    class BigClient(_FakeImageClient):
+        def generate(self, prompt, **kwargs):
+            self.calls.append(("generate", {"prompt": prompt, **kwargs}))
+            return ImageGenerationResult(
+                data=_png_bytes(1024, 512),
+                mime="image/png",
+                prompt=prompt,
+                width=1024,
+                height=512,
+                seed=5,
+                provider="fake",
+                mode="cloud",
+                meta={"model": "fake-model"},
+            )
+
+    cfg = Config({"images": {"max_pixels": 262144, "active": "zimage"}}, tmp_path)
+    tool = ImagegenTool(
+        {
+            "_root": str(tmp_path),
+            "_cfg": cfg,
+            "_client_factory": lambda name: BigClient(),
+            "_overlay": _FakeOverlay(),
+        }
+    )
+    result = tool.run(action="generate", prompt="wide banner", show=False)
+    assert not result.is_error
+    assert "Resolution budget:" in result.text and "downscaled from 1024x512" in result.text
+    saved_line = next(line for line in result.text.splitlines() if line.startswith("Saved:"))
+    path = Path(saved_line.split("Saved:", 1)[1].strip())
+    with Image.open(path) as image:
+        assert image.width * image.height <= 262144
+        assert abs(image.width / image.height - 2.0) < 0.05
+
+
+def test_zimage_bundled_runtime_autodetect_and_shared_models_dir(tmp_path: Path):
+    bundled = tmp_path / "packaging" / "sdcpp"
+    bundled.mkdir(parents=True)
+    (bundled / "sd-cli.exe").write_bytes(b"")
+    (bundled / "sd-server.exe").write_bytes(b"")
+    client = ZImageClient({"_root": str(tmp_path), "models_dir": "models"})
+    assert client.runtime_dir == bundled
+    assert client.models_dir == tmp_path / "models"
+    assert client.default_width == 512 and client.default_height == 512
+    status = client.status()
+    assert status["runtime_bundled"] is True and status["runtime_ok"] is True
+    # An explicit valid override wins over the bundled runtime.
+    custom = tmp_path / "custom_runtime"
+    custom.mkdir()
+    (custom / "sd-cli.exe").write_bytes(b"")
+    (custom / "sd-server.exe").write_bytes(b"")
+    override = ZImageClient(
+        {"_root": str(tmp_path), "models_dir": "models", "runtime_dir": str(custom)}
+    )
+    assert override.runtime_dir == custom
+    assert override.status()["runtime_bundled"] is False
+    # Explicit empty means bundled.
+    auto = ZImageClient({"_root": str(tmp_path), "runtime_dir": ""})
+    assert auto.runtime_dir == bundled and auto.status()["runtime_bundled"] is True
+
+
 # --- openrouter provider ---------------------------------------------------
 
 
@@ -706,6 +835,132 @@ def test_overlay_tool_operations_and_missing_manager(qapp, tmp_path: Path):
     assert OverlayTool({}).run(action="list").is_error
 
 
+def test_overlay_scroll_auto_optional_and_image_fits(qapp, tmp_path: Path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        long_html = "<p>" + ("Очень длинный текст для проверки прокрутки. " * 40) + "</p>"
+        info = manager.show(kind="text", html=long_html, x=50, y=50, width=300, height=140)
+        qapp.processEvents()
+        window = manager._blocks[info["id"]]
+        assert info["scroll_mode"] == "auto" and info["scrollable"] is True
+        assert window._view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert window._view.verticalScrollBar().maximum() > 0
+        viewport = window._view.viewport()
+        assert viewport.cursor().shape() == Qt.CursorShape.SizeAllCursor
+        wheel = QWheelEvent(
+            QPointF(60, 60),
+            QPointF(60, 60),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        qapp.sendEvent(viewport, wheel)
+        qapp.processEvents()
+        assert window._view.verticalScrollBar().value() > 0
+
+        # Dragging on the content viewport still moves the block.
+        old_geo = window.geometry().getRect()
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(100, 50))
+        QTest.mouseMove(viewport, QPoint(140, 80))
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(140, 80))
+        qapp.processEvents()
+        new_geo = window.geometry().getRect()
+        assert new_geo[:2] == (old_geo[0] + 40, old_geo[1] + 30)
+        assert new_geo[2:] == old_geo[2:]
+
+        # scroll='never' hides the scrollbar and ignores wheel scrolling.
+        manager.show(block_id=info["id"], scroll="never")
+        qapp.processEvents()
+        bar = window._view.verticalScrollBar()
+        bar.setValue(0)
+        assert window._view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert window._view._scroll_enabled is False and window.is_scrollable() is False
+        qapp.sendEvent(viewport, wheel)
+        qapp.processEvents()
+        assert bar.value() == 0
+
+        # A single-image block never scrolls and scales with the block size.
+        image = tmp_path / "pic.png"
+        Image.new("RGB", (400, 200), "red").save(image)
+        image_info = manager.show(
+            kind="image", image_path=str(image), width=300, height=200, scroll="always"
+        )
+        qapp.processEvents()
+        img_window = manager._blocks[image_info["id"]]
+        assert image_info["scroll_mode"] == "always"
+        assert image_info["scrollable"] is False
+        assert img_window._view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert img_window._view._scroll_enabled is False
+        # Short text with auto scroll does not show a scrollbar (not scrollable).
+        short = manager.show(kind="text", text="Коротко", width=300, height=140)
+        qapp.processEvents()
+        assert short["scroll_mode"] == "auto" and short["scrollable"] is False
+        # Forced always keeps the scrollbar policy on for HTML content.
+        forced = manager.show(kind="text", text="Коротко", width=300, height=140, scroll="always")
+        qapp.processEvents()
+        forced_window = manager._blocks[forced["id"]]
+        assert forced_window._view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+    finally:
+        manager.close_all()
+
+
+def test_overlay_optional_header_and_minimum_80x80(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import (
+        FRAME_MARGIN,
+        HEADER_HEIGHT,
+        MIN_HEIGHT,
+        MIN_WIDTH,
+        OverlayManager,
+    )
+
+    assert MIN_WIDTH == 80 and MIN_HEIGHT == 80
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(
+            kind="text", text="Без заголовка", x=10, y=10, width=400, height=200, header=False
+        )
+        qapp.processEvents()
+        assert info["header"] is False and info["name"] == "Текст"
+        window = manager._blocks[info["id"]]
+        assert window.show_header() is False
+        assert window._view.geometry().y() == FRAME_MARGIN
+        updated = manager.update(block_id=info["id"], header=True)
+        qapp.processEvents()
+        assert updated["header"] is True
+        assert window.show_header() is True
+        assert window._view.geometry().y() == HEADER_HEIGHT
+        small = manager.show(
+            kind="text", text="tiny", x=0, y=0, width=20, height=20, header=False
+        )
+        qapp.processEvents()
+        assert small["width"] == 80 and small["height"] == 80
+        assert small["header"] is False
+        tiny_window = manager._blocks[small["id"]]
+        assert tiny_window.minimumWidth() == 80 and tiny_window.minimumHeight() == 80
+        # Image-only block without header uses the full block height and still scales to fit.
+        image_path = tmp_path / "pic.png"
+        Image.new("RGB", (400, 200), "red").save(image_path)
+        image = manager.show(
+            kind="image", image_path=str(image_path), width=80, height=80, header=False
+        )
+        qapp.processEvents()
+        assert image["header"] is False and image["scrollable"] is False
+        img_window = manager._blocks[image["id"]]
+        assert img_window._view.geometry().y() == FRAME_MARGIN
+        assert img_window._view.geometry().height() == 80 - FRAME_MARGIN
+    finally:
+        manager.close_all()
+
+
 def test_overlay_mouse_drag_and_resize(qapp, tmp_path: Path):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -773,7 +1028,13 @@ def test_overlay_manager_thread_dispatch(qapp, tmp_path: Path):
 
 def test_settings_tool_images_paths(tmp_path: Path):
     source = Path(__file__).resolve().parents[1] / "config.toml"
-    assert Config.load(source).get("images.openrouter.model") == "recraft/recraft-v4.1-flash-v2"
+    default_cfg = Config.load(source)
+    assert default_cfg.get("images.openrouter.model") == "recraft/recraft-v4.1-flash-v2"
+    assert default_cfg.get("images.max_pixels") == 262144
+    assert default_cfg.get("images.zimage.models_dir") == "models"
+    assert default_cfg.get("images.zimage.runtime_dir") == ""
+    assert default_cfg.get("images.zimage.width") == 512
+    assert default_cfg.get("images.zimage.height") == 512
     config_path = tmp_path / "config.toml"
     config_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     tool = SettingsTool({"_root": str(tmp_path), "_config_path": str(config_path)})
@@ -781,6 +1042,7 @@ def test_settings_tool_images_paths(tmp_path: Path):
         action="set",
         changes={
             "images.active": "openrouter",
+            "images.max_pixels": 1048576,
             "images.zimage.model_profile": "q4_k_m",
             "images.zimage.models_dir": "custom/models",
             "images.zimage.runtime_dir": "custom/sdcpp",
@@ -791,6 +1053,7 @@ def test_settings_tool_images_paths(tmp_path: Path):
     assert not result.is_error
     cfg = Config.load(config_path)
     assert cfg.get("images.active") == "openrouter"
+    assert cfg.get("images.max_pixels") == 1048576
     assert cfg.get("images.zimage.model_profile") == "q4_k_m"
     assert cfg.get("images.zimage.models_dir") == "custom/models"
     assert cfg.get("images.zimage.runtime_dir") == "custom/sdcpp"
@@ -802,6 +1065,8 @@ def test_settings_tool_images_paths(tmp_path: Path):
         tool.run(action="set", path="images.zimage.model_profile", value="nope")
     with pytest.raises(ValueError):
         tool.run(action="set", path="images.active", value="unknown")
+    tool.run(action="set", path="images.zimage.runtime_dir", value="")
+    assert Config.load(config_path).get("images.zimage.runtime_dir") == ""
     tool.run(action="set", changes={"images.enabled": False})
     assert Config.load(config_path).get("images.enabled") is False
     assert '"enabled": false' in tool.run(action="get").text
@@ -880,7 +1145,7 @@ def test_settings_dialog_images_disabled_skips_validation(qapp, tmp_path: Path, 
         dialog._images_enabled.setChecked(False)
         zpage = dialog._images_pages["zimage"]
         zpage["models_dir"].setCurrentText("")
-        zpage["runtime_dir"].setCurrentText("")
+        zpage["runtime_dir"].setText("")
         updates, _env = dialog._collect()
         assert updates["images"]["enabled"] is False
         assert dialog._validate(updates) is None
@@ -918,9 +1183,10 @@ def test_settings_dialog_images_tab(qapp, tmp_path: Path, monkeypatch):
         profile = zpage["model_profile"]
         profile.setCurrentIndex(profile.findData("q4_k_m"))
         zpage["models_dir"].setCurrentText("models/zimage-custom")
-        zpage["runtime_dir"].setCurrentText("runtime/sdcpp")
+        zpage["runtime_dir"].setText("runtime/sdcpp")
         updates, env_updates = dialog._collect()
         assert dialog._validate(updates) is None
+        assert updates["images"]["max_pixels"] == 262144
         dialog.accept()
         saved = Config.load(config_path)
         assert saved.get("images.active") == "zimage"

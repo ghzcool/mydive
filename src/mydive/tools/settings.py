@@ -184,13 +184,19 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "tools.screenshot.crosshair": _bool,
     "tools.screenshot.grid_step": _int_range(10, 1000),
     "tools.browser.headless": _bool,
+    "tools.imagemagick.magick_path": _string,
+    "tools.imagemagick.timeout_s": _float_range(5.0, 600.0),
+    "tools.ffmpeg.ffmpeg_path": _string,
+    "tools.ffmpeg.ffprobe_path": _string,
+    "tools.ffmpeg.timeout_s": _float_range(5.0, 3600.0),
     # Image generation
     "images.enabled": _bool,
     "images.active": _enum("zimage", "openrouter"),
     "images.output_dir": _nonempty_str,
+    "images.max_pixels": _int_range(4096, 4194304),
     "images.zimage.model_profile": _zimage_profile,
     "images.zimage.models_dir": _nonempty_str,
-    "images.zimage.runtime_dir": _nonempty_str,
+    "images.zimage.runtime_dir": _string,
     "images.zimage.width": _int_range(64, 4096),
     "images.zimage.height": _int_range(64, 4096),
     "images.zimage.steps": _int_range(1, 100),
@@ -252,10 +258,13 @@ class SettingsTool(Tool):
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
         "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
         "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); tools.browser.headless (bool, hide MyDive's own browser); "
+        "tools.imagemagick.magick_path (empty = portable ImageMagick installed by setup); tools.imagemagick.timeout_s; "
+        "tools.ffmpeg.ffmpeg_path; tools.ffmpeg.ffprobe_path; tools.ffmpeg.timeout_s; "
         "images.enabled (bool, master switch for image generation; false removes imagegen from the agent and it explains that image generation is off); "
+        "images.max_pixels (4096-4194304, max total pixels width*height per image; default 262144 = 512x512; arbitrary aspect ratios are scaled to fit); "
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
-        "images.zimage.runtime_dir; images.openrouter.model; images.openrouter.base_url; images.output_dir; "
+        "images.zimage.runtime_dir (empty = bundled stable-diffusion.cpp runtime); images.openrouter.model; images.openrouter.base_url; images.output_dir; "
         "skills.auto_learn (bool); "
         "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
@@ -360,16 +369,22 @@ class SettingsTool(Tool):
                 "screenshot.grid": cfg.get("tools.screenshot.grid", False),
                 "screenshot.crosshair": cfg.get("tools.screenshot.crosshair", False),
                 "browser.headless": cfg.get("tools.browser.headless", True),
+                "imagemagick.magick_path": cfg.get("tools.imagemagick.magick_path", ""),
+                "imagemagick.timeout_s": cfg.get("tools.imagemagick.timeout_s", 60),
+                "ffmpeg.ffmpeg_path": cfg.get("tools.ffmpeg.ffmpeg_path", ""),
+                "ffmpeg.ffprobe_path": cfg.get("tools.ffmpeg.ffprobe_path", ""),
+                "ffmpeg.timeout_s": cfg.get("tools.ffmpeg.timeout_s", 300),
             },
             "images": {
                 "enabled": cfg.get("images.enabled", True),
                 "active": cfg.get("images.active", "zimage"),
                 "output_dir": cfg.get("images.output_dir", "artifacts/images"),
+                "max_pixels": cfg.get("images.max_pixels", 262144),
                 "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
-                "zimage.models_dir": cfg.get("images.zimage.models_dir", "models/zimage"),
-                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", "models/zimage/sdcpp"),
-                "zimage.width": cfg.get("images.zimage.width", 1024),
-                "zimage.height": cfg.get("images.zimage.height", 1024),
+                "zimage.models_dir": cfg.get("images.zimage.models_dir", "models"),
+                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", ""),
+                "zimage.width": cfg.get("images.zimage.width", 512),
+                "zimage.height": cfg.get("images.zimage.height", 512),
                 "zimage.steps": cfg.get("images.zimage.steps", 9),
                 "openrouter.model": cfg.get("images.openrouter.model", "recraft/recraft-v4.1-flash-v2"),
                 "openrouter.base_url": cfg.get("images.openrouter.base_url", "https://openrouter.ai/api/v1"),

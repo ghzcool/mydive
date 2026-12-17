@@ -67,6 +67,8 @@ def run_selfcheck() -> int:
         "mydive.tools.opencode",
         "mydive.tools.screenshot",
         "mydive.tools.imagegen",
+        "mydive.tools.imagemagick",
+        "mydive.tools.ffmpeg",
         "mydive.tools.overlay",
         "mydive.tools.speak",
         "mydive.images.zimage",
@@ -129,6 +131,32 @@ def run_selfcheck() -> int:
         ext_manifest = extension_source_dir() / "manifest.json"
         checks["browser_extension"] = "ok" if ext_manifest.is_file() else f"MISSING: {ext_manifest}"
         if not ext_manifest.is_file():
+            ok = False
+        from .images.zimage import find_runtime_dir
+
+        runtime_dir = find_runtime_dir(data_dir)
+        checks["sdcpp_runtime"] = (
+            "ok" if runtime_dir is not None else "MISSING: bundled stable-diffusion.cpp runtime"
+        )
+        if runtime_dir is None:
+            ok = False
+        from .tools.imagemagick import find_magick_executable
+
+        magick_exe = find_magick_executable(data_dir)
+        checks["imagemagick"] = (
+            "ok" if magick_exe is not None else "MISSING: portable ImageMagick (magick.exe)"
+        )
+        if magick_exe is None:
+            ok = False
+        from .tools.ffmpeg import find_ffmpeg_executables
+
+        ffmpeg_exe, ffprobe_exe = find_ffmpeg_executables(data_dir)
+        checks["ffmpeg"] = (
+            "ok"
+            if ffmpeg_exe is not None and ffprobe_exe is not None
+            else "MISSING: portable FFmpeg/ffprobe (ffmpeg.exe / ffprobe.exe)"
+        )
+        if ffmpeg_exe is None or ffprobe_exe is None:
             ok = False
     except Exception:  # noqa: BLE001
         checks["setup"] = traceback.format_exc()[-1000:]

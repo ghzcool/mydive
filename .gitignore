@@ -25,6 +25,8 @@ logs/
 artifacts/
 tmp/
 *.wav.tmp
+packaging/sdcpp/
+imagemagick/
 
 # OS / editors
 .DS_Store

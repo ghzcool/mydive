@@ -23,6 +23,7 @@ def create_image_client(cfg: Config, name: str | None = None) -> ImageClient:
     options = dict(cfg.section(section))
     options["_root"] = str(cfg.root)
     options["output_dir"] = str(cfg.get("images.output_dir", "artifacts/images") or "artifacts/images")
+    options["max_pixels"] = int(cfg.get("images.max_pixels", 262144) or 0)
     options["provider_name"] = active
     return load_provider("images", active, options, BUILTINS)
 

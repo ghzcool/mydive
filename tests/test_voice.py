@@ -6,7 +6,7 @@ import numpy as np
 from mydive.agent import Agent
 from mydive.audio.wav import AudioClip
 from mydive.llm.base import LLMClient, LLMResponse, ToolCall
-from mydive.runtime.voice import VoiceAssistant, ERROR_SPEECH
+from mydive.runtime.voice import VoiceAssistant, ERROR_SPEECH, split_speech_chunks
 from mydive.tools.base import ToolRegistry, ToolResult
 
 
@@ -744,3 +744,141 @@ def test_voice_tool_states_acting_and_thinking():
     acting_index = names.index("acting")
     assert "thinking" in names[acting_index + 1 :]
     assert names[-2:] == ["speaking", "waiting_wake"]
+
+
+class RecordingPlayer:
+    """Player that blocks on the first chunk until released, recording playback order."""
+
+    def __init__(self):
+        self.started = []
+        self.finished = []
+        self.first_started = threading.Event()
+        self.second_started = threading.Event()
+        self.release_first = threading.Event()
+
+    def play_wav_bytes(self, wav_bytes, blocking=True):
+        index = len(self.started)
+        self.started.append(wav_bytes)
+        if index == 0:
+            self.first_started.set()
+            self.release_first.wait(5)
+        elif index == 1:
+            self.second_started.set()
+        self.finished.append(index)
+
+
+class PipelinedTTS:
+    """TTS whose second synthesis blocks until the first chunk is being played."""
+
+    def __init__(self, delay_second: bool = True):
+        self.texts = []
+        self.second_started = threading.Event()
+        self.release_second = threading.Event()
+        self.delay_second = delay_second
+
+    def synthesize(self, text, voice=None):
+        index = len(self.texts)
+        self.texts.append(text)
+        if self.delay_second and index == 1:
+            self.second_started.set()
+            self.release_second.wait(5)
+        return AudioClip(np.zeros(800 + index * 100, dtype=np.float32), 16000).to_wav_bytes()
+
+
+LONG_ANSWER = (
+    "Первая часть готова. Вторая часть ответа должна синтезироваться, "
+    "пока звучит первая, и затем проиграться после её окончания."
+)
+
+
+def test_split_speech_chunks_keeps_short_first_sentence():
+    text = (
+        "Первая фраза короткая. Вторая фраза длиннее и содержит несколько слов, "
+        "чтобы её разбили на части при необходимости."
+    )
+    chunks = split_speech_chunks(text, first_max_chars=30, max_chars=50)
+    assert chunks[0] == "Первая фраза короткая."
+    assert " ".join(chunks) == text
+    assert len(chunks) >= 2
+    assert all(len(chunk) <= 50 for chunk in chunks[1:])
+
+
+def test_speak_pipelines_synthesis_while_playing_and_waits_for_each_chunk():
+    expected = split_speech_chunks(LONG_ANSWER, first_max_chars=30, max_chars=50)
+    assert len(expected) >= 2
+    tts = PipelinedTTS()
+    player = RecordingPlayer()
+    assistant = VoiceAssistant(
+        mic=FakeMic([]),
+        wake=FakeWake(triggers=0),
+        stt=FakeSTT(""),
+        tts=tts,
+        player=player,
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+        chunk_first_max_chars=30,
+        chunk_max_chars=50,
+    )
+    errors = []
+
+    def run():
+        try:
+            assistant._speak(LONG_ANSWER)
+        except Exception as exc:  # pragma: no cover - assertion aid
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert player.first_started.wait(5)
+    # The second chunk is synthesized while the first one is still playing.
+    assert tts.second_started.wait(5)
+    tts.release_second.set()
+    # Playback of the next chunk must wait until the first chunk has finished.
+    assert not player.second_started.wait(0.2)
+    assert len(player.finished) == 0
+    player.release_first.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert tts.texts == expected
+    assert len(player.started) == len(expected)
+    assert player.finished == list(range(len(expected)))
+    # Chunks were synthesized/played in order with distinct audio lengths.
+    assert [len(wav) for wav in player.started] == sorted(len(wav) for wav in player.started)
+
+
+def test_speak_chunking_can_be_disabled():
+    tts = FakeTTS()
+    player = FakePlayer()
+    assistant = VoiceAssistant(
+        mic=FakeMic([]),
+        wake=FakeWake(triggers=0),
+        stt=FakeSTT(""),
+        tts=tts,
+        player=player,
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+        chunked_speech=False,
+    )
+    assistant._speak(LONG_ANSWER)
+    assert tts.texts == [LONG_ANSWER]
+    assert len(player.played) == 1
+
+
+def test_speak_interruptible_uses_chunked_pipeline():
+    expected = split_speech_chunks(LONG_ANSWER, first_max_chars=30, max_chars=50)
+    tts = PipelinedTTS(delay_second=False)
+    player = FakePlayer()
+    assistant = VoiceAssistant(
+        mic=FakeMic([]),
+        wake=FakeWake(triggers=0),
+        stt=FakeSTT(""),
+        tts=tts,
+        player=player,
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+        chunk_first_max_chars=30,
+        chunk_max_chars=50,
+    )
+    outcome, next_text = assistant._speak_interruptible(LONG_ANSWER)
+    assert outcome == "finished"
+    assert next_text is None
+    assert tts.texts == expected
+    assert len(player.played) == len(expected)

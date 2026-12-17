@@ -128,13 +128,14 @@ noise_w_scale = 0.8
 enabled = true                 # false = turn image generation off (imagegen tool is not offered; agent explains it is disabled)
 active = "zimage"              # zimage (local Z-Image) | openrouter (cloud) | "pkg.module:Class"
 output_dir = "artifacts/images"
+max_pixels = 262144            # max total pixels (512x512) per image; other aspect ratios are scaled to fit this budget
 
 [images.zimage]
 model_profile = "q4_k_s"       # q3_k_s (~6.0 GB) | q4_k_s (recommended ~7.4 GB) | q4_k_m (~7.8 GB)
-models_dir = "models/zimage"   # downloaded on demand from Hugging Face; not bundled with the app
-runtime_dir = "models/zimage/sdcpp"  # stable-diffusion.cpp runtime: sd-cli.exe, sd-server.exe and DLLs
-width = 1024
-height = 1024
+models_dir = "models"          # downloaded on demand from Hugging Face into the main models folder (same as Vosk/Piper/Whisper)
+runtime_dir = ""               # empty = bundled stable-diffusion.cpp runtime; set a folder to override
+width = 512
+height = 512
 steps = 9
 cfg_scale = 1.0
 sampling_method = "res_multistep"
@@ -205,6 +206,15 @@ jpeg_quality = 80
 grid = false               # default coordinate grid overlay
 crosshair = false          # default cursor crosshair overlay
 grid_step = 100            # grid step in screen pixels
+
+[tools.imagemagick]
+magick_path = ""               # empty = auto (portable ImageMagick downloaded by installer into %LOCALAPPDATA%\MyDive\imagemagick)
+timeout_s = 60
+
+[tools.ffmpeg]
+ffmpeg_path = ""               # empty = auto (portable FFmpeg downloaded by installer into %LOCALAPPDATA%\MyDive\ffmpeg)
+ffprobe_path = ""              # empty = next to ffmpeg.exe
+timeout_s = 300
 
 [tools.shell]
 timeout_s = 60
