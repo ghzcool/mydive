@@ -36,3 +36,4 @@ Thumbs.db
 
 # Local MyDive state (OpenCode session map, etc.)
 .mydive/
+out/
