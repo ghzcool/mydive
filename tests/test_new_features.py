@@ -1310,3 +1310,148 @@ def test_desktop_ready_notice_shows_and_auto_hide_waits_for_ready(monkeypatch, t
     assert any("ready to listen" in line for line in controller.activity.lines)
     window.close()
     app.processEvents()
+
+
+def test_screen_lock_detection_and_voice_ignores_wake_word_when_locked(monkeypatch):
+    from mydive.desktop import screen_lock
+
+    monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: "Default")
+    assert screen_lock.is_screen_locked() is False
+    monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: "Winlogon")
+    assert screen_lock.is_screen_locked() is True
+    monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: None)
+    assert screen_lock.is_screen_locked() is True
+
+    state = {"locked": True}
+    feeds = {"count": 0}
+
+    class CountingWake(FakeWake):
+        def reset(self):
+            pass
+
+        def feed(self, pcm16):
+            feeds["count"] += 1
+            return True
+
+    assistant = VoiceAssistant(
+        mic=FakeMic([_chunk_bytes(0.0)]),
+        wake=CountingWake(),
+        stt=FakeSTT(""),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=DummyAgent(),
+        audio_options={"start_timeout_s": 0.05, "min_command_ms": 10, "silence_ms": 50},
+        is_locked=lambda: state["locked"],
+        screen_lock_check_interval_s=0.0,
+    )
+    outcome: dict[str, Any] = {}
+    thread = threading.Thread(target=lambda: outcome.setdefault("text", assistant._listen_command()))
+    thread.start()
+    time.sleep(0.08)
+    assert thread.is_alive()
+    assert feeds["count"] == 0  # wake word is not fed/recognized while screen is locked
+    state["locked"] = False
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert feeds["count"] >= 1
+    assert outcome.get("text") == ""
+    assistant.close()
+
+
+def test_dependency_packs_extract_and_add_to_sys_path(tmp_path: Path, monkeypatch):
+    import sys as _sys
+    import zipfile
+
+    from mydive.deps import extract_dependency_packs
+
+    deps_dir = tmp_path / "deps"
+    deps_dir.mkdir()
+    pack = deps_dir / "fake_pack.zip"
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("mydive_fake_dep/__init__.py", "VALUE = 42\n")
+    paths = extract_dependency_packs(deps_dir)
+    assert len(paths) == 1 and (paths[0] / ".ready").is_file()
+    old_path = list(_sys.path)
+    old_mod = _sys.modules.pop("mydive_fake_dep", None)
+    try:
+        import mydive_fake_dep
+
+        assert mydive_fake_dep.VALUE == 42
+    finally:
+        for p in paths:
+            if str(p) in _sys.path:
+                _sys.path.remove(str(p))
+        _sys.path[:] = old_path
+        _sys.modules.pop("mydive_fake_dep", None)
+        if old_mod is not None:
+            _sys.modules["mydive_fake_dep"] = old_mod
+
+    # A zip with a path traversal entry is rejected and does not get extracted.
+    bad = deps_dir / "bad_pack.zip"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("../evil.txt", "bad")
+    first_count = len(extract_dependency_packs(deps_dir))
+    assert first_count == 1
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_screenshot_area_native_resolution_and_shared_coordinates(tmp_path: Path, monkeypatch):
+    import io
+    import sys
+    import types
+    from PIL import Image
+
+    from mydive.tools.screenshot import ScreenshotAreaTool, ScreenMapping
+
+    class FakeShot:
+        def __init__(self, bbox):
+            self.size = (int(bbox["width"]), int(bbox["height"]))
+            self.rgb = bytes([10, 20, 30]) * (self.size[0] * self.size[1])
+
+    class FakeMssContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        monitors = [
+            {"left": 0, "top": 0, "width": 400, "height": 300},
+            {"left": 0, "top": 0, "width": 400, "height": 300},
+        ]
+
+        def grab(self, bbox):
+            return FakeShot(bbox)
+
+    module = types.ModuleType("mss")
+    module.mss = lambda: FakeMssContext()
+    monkeypatch.setitem(sys.modules, "mss", module)
+    monkeypatch.setattr("mydive.tools.screenshot._cursor_position", lambda: (35, 45))
+
+    mapping = ScreenMapping()
+    tool = ScreenshotAreaTool({"_screen_map": mapping, "grid": False, "crosshair": False, "jpeg_quality": 92})
+    result = tool.run(x=10, y=20, width=60, height=40)
+    assert not result.is_error and result.images
+    assert "captured area 60x40 px at screen origin (10,20)" in result.text
+    assert "returned screenshot 60x40 px at native 1:1 resolution (no resize)" in result.text
+    assert "coordinate scale factor screen/screenshot = 1.0000 x 1.0000" in result.text
+    assert "screen_x = image_x + 10, screen_y = image_y + 20" in result.text
+    assert "inside captured area at screenshot (25,25)" in result.text
+    img = Image.open(io.BytesIO(result.images[0].data))
+    assert img.size == (60, 40)
+    assert mapping.to_screen(5, 7) == (15, 27)
+
+    with pytest.raises(ValueError, match="outside screen bounds"):
+        tool.run(x=390, y=10, width=20, height=20)
+    with pytest.raises(ValueError, match="width and height must be positive"):
+        tool.run(x=10, y=10, width=0, height=10)
+
+    from mydive.tools import build_default_registry
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = Config.load(repo_root / "config.toml")
+    registry = build_default_registry(cfg)
+    assert "screenshot_area" in registry.names()
+    assert registry.get("screenshot").screen_map is registry.get("screenshot_area").screen_map
+    assert registry.get("screenshot_area").screen_map is registry.get("mouse")._screen_map
+    assert registry.get("screenshot_area").screen_map is registry.get("input_queue")._mouse._screen_map

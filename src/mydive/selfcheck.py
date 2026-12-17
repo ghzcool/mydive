@@ -16,6 +16,22 @@ def run_selfcheck() -> int:
     results: dict[str, object] = {"frozen": is_frozen(), "python": sys.version, "checks": {}}
     checks: dict[str, object] = results["checks"]  # type: ignore[assignment]
     ok = True
+    try:
+        from .stt.compat import ensure_pyav_compat
+
+        ensure_pyav_compat()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .deps import setup_resource_dependencies
+
+        loaded = setup_resource_dependencies()
+        checks["resource_deps"] = "ok" if loaded or not is_frozen() else "MISSING"
+        if is_frozen() and not loaded:
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        checks["resource_deps"] = f"FAIL: {type(exc).__name__}: {exc}"
+        ok = False
 
     modules = [
         "PySide6.QtCore",
@@ -43,6 +59,7 @@ def run_selfcheck() -> int:
         "mydive.desktop.settings_dialog",
         "mydive.desktop.service",
         "mydive.desktop.hotkey",
+        "mydive.desktop.screen_lock",
         "mydive.desktop.autostart",
         "mydive.tools.browser",
         "mydive.tools.browser_bridge",
@@ -50,6 +67,7 @@ def run_selfcheck() -> int:
         "mydive.tools.screenshot",
         "mydive.wake.vosk_wake",
         "mydive.stt.local_whisper",
+        "mydive.stt.compat",
         "mydive.stt.whisper_models",
         "mydive.tools.skills",
         "mydive.tools.ask_user",
@@ -69,6 +87,14 @@ def run_selfcheck() -> int:
             checks[name] = "ok"
         except Exception as exc:  # noqa: BLE001
             checks[name] = f"FAIL: {type(exc).__name__}: {exc}"
+            ok = False
+
+    for name in ("playwright.sync_api", "vosk", "onnxruntime", "ctranslate2", "piper_tts"):
+        try:
+            importlib.import_module(name)
+            checks[f"dep:{name}"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            checks[f"dep:{name}"] = f"FAIL: {type(exc).__name__}: {exc}"
             ok = False
 
     try:

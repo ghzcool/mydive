@@ -27,6 +27,10 @@ if ((-not (Test-Path "models\piper\ru_RU-irina-medium.onnx")) -or (-not (Test-Pa
     if ($LASTEXITCODE -ne 0) { throw "Failed to download Piper voices" }
 }
 
+Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts)..."
+& uv run python scripts\build_dependency_packs.py
+if ($LASTEXITCODE -ne 0) { throw "Failed to build dependency packs" }
+
 if (-not (Test-Path "assets\mydive.ico")) {
     & uv run python scripts\make_icon.py
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate the icon" }

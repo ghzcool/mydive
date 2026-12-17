@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .compat import ensure_pyav_compat
 from .local_whisper import normalize_model_name
 
 ALLOW_PATTERNS = [
@@ -229,6 +230,7 @@ def start_download(download_root: str | Path, model: str) -> dict[str, Any]:
                 "local_files_only": False,
             }
             try:
+                ensure_pyav_compat()
                 from faster_whisper.utils import disabled_tqdm
 
                 kwargs["tqdm_class"] = disabled_tqdm

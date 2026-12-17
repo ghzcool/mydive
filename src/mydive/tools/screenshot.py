@@ -323,3 +323,125 @@ class ScreenshotTool(Tool):
             text=text,
             images=[ImageAttachment(data=buffer.getvalue(), mime="image/jpeg", label="screenshot")],
         )
+
+
+class ScreenshotAreaTool(ScreenshotTool):
+    """Capture a screen region at native 1:1 resolution for precise clicks and tiny text."""
+
+    name = "screenshot_area"
+    description = (
+        "Capture a rectangular area of the screen in native 1:1 resolution (no resizing) for precise mouse "
+        "operations with real screen coordinates or for reading tiny text. Returns the area origin, native size, "
+        "coordinate mapping (screen_x = x + image_x, screen_y = y + image_y), cursor position, optional faint pink "
+        "100-px coordinate grid with edge labels and optional cursor crosshair, plus the native JPEG image. "
+        "After this call mouse/input_queue accept returned image pixels directly with coordinate_space='screenshot', "
+        "or original screen pixels with coordinate_space='screen'."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer", "description": "Capture area left X in original screen pixels."},
+            "y": {"type": "integer", "description": "Capture area top Y in original screen pixels."},
+            "width": {"type": "integer", "description": "Capture area width in original screen pixels (positive)."},
+            "height": {"type": "integer", "description": "Capture area height in original screen pixels (positive)."},
+            "grid": {
+                "type": "boolean",
+                "description": "Overlay a faint translucent pink coordinate grid (step 100 screen px) with edge labels.",
+            },
+            "crosshair": {
+                "type": "boolean",
+                "description": "Overlay a crosshair at the current cursor position (even if cursor is hidden).",
+            },
+        },
+        "required": ["x", "y", "width", "height"],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self.quality = int(self.options.get("jpeg_quality", 92))
+
+    def run(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        grid: bool | None = None,
+        crosshair: bool | None = None,
+    ) -> ToolResult:
+        import mss
+        from PIL import Image
+
+        left = int(x)
+        top = int(y)
+        w = int(width)
+        h = int(height)
+        if w <= 0 or h <= 0:
+            raise ValueError("area width and height must be positive")
+        with mss.mss() as sct:
+            monitors = sct.monitors
+            all_bounds = monitors[0] if monitors else {"left": 0, "top": 0, "width": 0, "height": 0}
+            s_left = int(all_bounds.get("left", 0))
+            s_top = int(all_bounds.get("top", 0))
+            s_w = int(all_bounds.get("width", 0))
+            s_h = int(all_bounds.get("height", 0))
+            if s_w > 0 and s_h > 0:
+                if left < s_left or top < s_top or left + w > s_left + s_w or top + h > s_top + s_h:
+                    raise ValueError(
+                        f"area ({left},{top},{w},{h}) is outside screen bounds "
+                        f"({s_left},{s_top},{s_w},{s_h})"
+                    )
+            bbox = {"left": left, "top": top, "width": w, "height": h}
+            shot = sct.grab(bbox)
+            image = Image.frombytes("RGB", shot.size, shot.rgb)
+        cursor = _cursor_position()
+        ret_w, ret_h = image.size
+        self.screen_map.update(left, top, 1.0, 1.0, ret_w, ret_h)
+        use_grid = self.default_grid if grid is None else bool(grid)
+        use_crosshair = self.default_crosshair if crosshair is None else bool(crosshair)
+        if use_grid or use_crosshair:
+            image = self._draw_overlays(
+                image,
+                origin_x=left,
+                origin_y=top,
+                orig_w=ret_w,
+                orig_h=ret_h,
+                scale_x=1.0,
+                scale_y=1.0,
+                grid=use_grid,
+                crosshair=use_crosshair,
+                cursor=cursor,
+            )
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=self.quality)
+        primary_w = int(monitors[1]["width"]) if len(monitors) > 1 else ret_w
+        primary_h = int(monitors[1]["height"]) if len(monitors) > 1 else ret_h
+        monitor_sizes = "; ".join(
+            f"{i}: {int(m['width'])}x{int(m['height'])} at ({int(m['left'])},{int(m['top'])})"
+            for i, m in enumerate(monitors[1:], start=1)
+        )
+        cursor_text = "n/a"
+        if cursor is not None:
+            cx, cy = cursor
+            in_bounds = left <= cx < left + ret_w and top <= cy < top + ret_h
+            if in_bounds:
+                cursor_text = (
+                    f"screen ({cx},{cy}), inside captured area at screenshot ({cx - left},{cy - top})"
+                )
+            else:
+                cursor_text = f"screen ({cx},{cy}), outside captured area"
+        text = (
+            f"Native-resolution area screenshot: captured area {ret_w}x{ret_h} px at screen origin "
+            f"({left},{top}); full screen {primary_w}x{primary_h} px (monitors: {monitor_sizes or 'n/a'}); "
+            f"returned screenshot {ret_w}x{ret_h} px at native 1:1 resolution (no resize); "
+            "coordinate scale factor screen/screenshot = 1.0000 x 1.0000 "
+            f"(screen_x = image_x + {left}, screen_y = image_y + {top}). "
+            f"Overlays: grid={'on' if use_grid else 'off'} (step {self.grid_step}px), "
+            f"crosshair={'on' if use_crosshair else 'off'}; cursor position: {cursor_text}. "
+            "Use mouse/input_queue coordinate_space='screenshot' with these returned image pixels directly "
+            "for precise operations, or coordinate_space='screen' with original screen coordinates."
+        )
+        return ToolResult(
+            text=text,
+            images=[ImageAttachment(data=buffer.getvalue(), mime="image/jpeg", label="screenshot-area")],
+        )

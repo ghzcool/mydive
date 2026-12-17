@@ -20,6 +20,7 @@ htmlcov/
 
 # Local models and runtime artifacts
 models/
+deps/
 logs/
 artifacts/
 tmp/

@@ -39,6 +39,12 @@ def enable_dpi_awareness() -> None:
 
 
 def _cmd_doctor(cfg: Config, _args: argparse.Namespace) -> int:
+    try:
+        from .stt.compat import ensure_pyav_compat
+
+        ensure_pyav_compat()
+    except Exception:  # noqa: BLE001
+        pass
     print(f"MyDive {__version__}")
     print(f"Python {platform.python_version()} on {platform.system()} {platform.release()}")
     print(f"Config: {cfg.path or '(not found, using defaults)'}")
@@ -246,6 +252,12 @@ def main(argv: list[str] | None = None) -> int:
             ensure_frozen_stdio()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from .deps import setup_resource_dependencies
+
+            setup_resource_dependencies()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[deps] setup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     parser = build_parser()
     args = parser.parse_args(argv)
     setup_logging(args.log_level)

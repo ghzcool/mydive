@@ -11,10 +11,16 @@ Capture the screen on demand.
 - `grid=true` overlays a faint translucent pink coordinate grid every 100 screen pixels with translucent coordinate labels along the top/left edges. `crosshair=true` draws a crosshair at the current mouse cursor (Win32 `GetCursorPos`, so it appears even if the cursor is hidden) with a coordinate label.
 - Returns original/returned dimensions, ratios, screen/screenshot scale factor and origin, overlay/cursor info plus JPEG image. The latest geometry is stored in a shared `ScreenMapping`; `mouse`/`input_queue` can use screenshot pixels directly with `coordinate_space="screenshot"`, or original screen pixels with `coordinate_space="screen"` (default).
 
+### `screenshot_area`
+Capture a rectangular screen area at native 1:1 resolution (no resize) for precise mouse operations with real screen coordinates or for reading tiny text.
+
+- Args: `x`, `y`, `width`, `height` (all in original screen pixels; required, positive area inside the virtual screen bounds), optional `grid`, `crosshair` (defaults inherited from `[tools.screenshot]`; `[tools.screenshot_area]` keys override `jpeg_quality`, `grid`, `crosshair`, `grid_step`).
+- Returns a JPEG at exactly `width×height` (native pixels), area origin, full screen/monitors info, `screen_x = image_x + x`, `screen_y = image_y + y` scale 1.0 mapping, cursor position relative to the area, optional faint pink 100-px coordinate grid with screen-coordinate labels along edges, and optional cursor crosshair. Updates the shared `ScreenMapping` so `mouse`/`input_queue` with `coordinate_space="screenshot"` operate on the returned area pixels directly.
+
 ### `mouse`
 Cursor control via pyautogui.
 
-- Args: `action` (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`), `x`, `y`, `to_x`, `to_y`, `button`, `clicks`, `duration`, `coordinate_space` (`screen` default or `screenshot` for the latest screenshot image).
+- Args: `action` (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`), `x`, `y`, `to_x`, `to_y`, `button`, `clicks`, `duration`, `coordinate_space` (`screen` default or `screenshot` for the latest screenshot/screenshot_area image).
 
 ### `keyboard`
 Typing and key presses.
@@ -74,7 +80,7 @@ Two-target browser tool. `target="own"` (default) uses MyDive's own Playwright b
 
 While an agent turn is running, the voice runtime's interrupt monitor keeps listening for the wake phrase (parallel to LLM/tool work). All mic reads share a reentrant lock, mic read errors reopen the stream, and monitor errors are logged per-iteration without killing the monitor:
 
-- «<wake>, стоп» (e.g. «компьютер, стоп») → `Agent.request_cancel()`: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting. **The wake phrase is required**: a bare «стоп» without the wake phrase is ignored (in the agent monitor, playback, and ask_user answers). The indicator red Stop button calls the same cancel path without voice.
+- «<wake>, стоп» (e.g. «компьютер, стоп») → `Agent.request_cancel()`: interrupts the current LLM wait or tool call, calls `Tool.cancel()` (running shell commands and OpenCode runs are terminated, browser context closed), adds synthetic tool results so history stays valid, raises `TaskCancelled`; the runtime stays silent and returns to waiting. **The wake phrase is required**: a bare «стоп» without the wake phrase is ignored (in the agent monitor, playback, and ask_user answers). The indicator red Stop button calls the same cancel path without voice. While the Windows screen is locked, wake-word commands (including stop/update) are ignored until unlock.
 - «<wake>, ещё нужно …» → `Agent.inject_user_message(text, interrupt=False)`: queued as a supplement and drained before the next LLM step (or before a final answer is accepted); the current tool keeps running.
 - «<wake>, не надо … вместо этого сделай …» / «<wake>, переделай …» / «<wake>, нет …» → `Agent.inject_user_message(text, interrupt=True)`: current step/tool is interrupted/cancelled and the model continues with the correction.
 - `ask_user` and voice confirmation wait loops are aborted by the Stop button or a wake-word stop command.

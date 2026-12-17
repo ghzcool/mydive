@@ -12,17 +12,20 @@ datas = [
     (str(ROOT / "chrome-extension"), "chrome-extension"),
 ]
 binaries = []
-hiddenimports = collect_submodules("mydive")
+hiddenimports = collect_submodules("mydive") + [
+    # Dependencies of dependency-pack packages kept in the bundle:
+    "srt",
+    "requests",
+    "greenlet",
+    "pyee",
+    "psutil",
+]
 
 # Packages imported lazily by MyDive modules or loaded dynamically at runtime.
 collect_packages = [
-    "vosk",
     "faster_whisper",
-    "ctranslate2",
     "tokenizers",
-    "onnxruntime",
     "huggingface_hub",
-    "playwright",
     "pycaw",
     "comtypes",
     "sounddevice",
@@ -36,7 +39,6 @@ collect_packages = [
     "mss",
     "openai",
     "tomlkit",
-    "piper_tts",
 ]
 for package in collect_packages:
     try:
@@ -55,7 +57,22 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["tkinter", "pytest", "_pytest", "matplotlib"],
+    excludes=[
+        "tkinter",
+        "pytest",
+        "_pytest",
+        "matplotlib",
+        # Moved to separate resources-v1 dependency packs (see scripts/build_dependency_packs.py):
+        "playwright",
+        "vosk",
+        "onnxruntime",
+        "ctranslate2",
+        "piper_tts",
+        # Excluded: PyAV is only needed for audio-file decoding (MyDive passes numpy arrays);
+        # hf_xet is an optional Hugging Face download accelerator.
+        "av",
+        "hf_xet",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

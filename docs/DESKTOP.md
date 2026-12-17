@@ -66,6 +66,10 @@ Pulsing halo animation is enabled for `listening`, `thinking`, `acting`, `speaki
 - **`ask_user`**: while the agent runs, the tool callback calls `VoiceAssistant.ask_user(question)`: it temporarily suspends the interrupt monitor's microphone reading, speaks the question, records an answer with the clarify timeout/endpointer (wait bar active), transcribes it and returns it to the tool. On timeout/silence it returns an empty answer so the agent continues with a reasonable assumption. Dangerous-command confirmation uses the same monitor-suspend/wait-progress path.
 - **Spoken progress**: `announce` tool messages are spoken asynchronously; automatic throttled status phrases are spoken on tool calls (`voice.speak_progress`, `progress_interval_s`), and if the agent is still working after `voice.progress_delay_s` it says «Думаю над задачей…». Speech playback is serialized with the shared speech lock.
 
+## Screen lock
+
+While the Windows workstation is locked (`desktop/screen_lock.py` checks `OpenInputDesktop` + input desktop name `Default`, every ~0.2 s), MyDive does not react to the wake word: chunks are not fed to Vosk, command capture/confirmation/`ask_user` listening aborts, the agent interrupt monitor and playback barge-in ignore wake commands, and commands captured as the screen locks are dropped. Lock/unlock transitions are logged (`[voice] screen locked...` / `[voice] screen unlocked...`) and reset the wake recognizer; listening resumes automatically on unlock. The red Stop button on the indicator remains available.
+
 ## Barge-in during speech
 
 While the answer is spoken, TTS playback runs in a worker thread and the microphone remains open feeding Vosk:

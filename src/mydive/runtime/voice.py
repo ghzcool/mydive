@@ -15,6 +15,7 @@ from ..audio.player import AudioPlayer
 from ..audio.vad import Endpointer
 from ..audio.wav import pcm16_to_float32
 from ..config import Config
+from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
 from ..stt import create_stt
 from ..tools.base import ToolResult
@@ -65,6 +66,8 @@ class VoiceAssistant:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_wait_progress: Callable[[float | None], None] | None = None,
         on_ready: Callable[[], None] | None = None,
+        is_locked: Callable[[], bool] | None = None,
+        screen_lock_check_interval_s: float = 0.2,
         agent_interrupt_monitor: bool = False,
         speak_progress: bool = False,
         progress_delay_s: float = 5.0,
@@ -90,6 +93,10 @@ class VoiceAssistant:
         self.on_wait_progress = on_wait_progress
         self.on_ready = on_ready
         self._ready_emitted = False
+        self.is_locked = is_locked
+        self.screen_lock_check_interval_s = max(0.0, float(screen_lock_check_interval_s))
+        self._lock_state = False
+        self._lock_checked_at = 0.0
         self.agent_interrupt_monitor = bool(agent_interrupt_monitor)
         self.speak_progress = bool(speak_progress)
         self.progress_delay_s = float(progress_delay_s)
@@ -302,6 +309,33 @@ class VoiceAssistant:
             pass
         self._close_mic()
 
+    def _is_screen_locked(self, force: bool = False) -> bool:
+        """Return cached Windows lock state; on lock/unlock transitions reset the wake recognizer."""
+        checker = self.is_locked
+        if checker is None:
+            return False
+        now = time.monotonic()
+        if not force and (now - self._lock_checked_at) < self.screen_lock_check_interval_s:
+            return self._lock_state
+        self._lock_checked_at = now
+        try:
+            locked = bool(checker())
+        except Exception:  # noqa: BLE001 - lock detection must never break audio
+            locked = False
+        if locked != self._lock_state:
+            self._lock_state = locked
+            print(
+                "[voice] screen locked; ignoring wake word until unlocked."
+                if locked
+                else "[voice] screen unlocked; listening resumed.",
+                flush=True,
+            )
+            try:
+                self.wake.reset()
+            except Exception:  # noqa: BLE001
+                pass
+        return locked
+
     def _emit_ready_once(self) -> None:
         if self._ready_emitted:
             return
@@ -358,7 +392,7 @@ class VoiceAssistant:
         self._flush_mic()
         try:
             while not endpointer.finished:
-                if not self._continue() or self._stop_task_event.is_set():
+                if not self._continue() or self._stop_task_event.is_set() or self._is_screen_locked():
                     return None
                 self._report_wait(endpointer.wait_progress)
                 chunk = self._read_chunk()
@@ -587,7 +621,7 @@ class VoiceAssistant:
         """Read chunks from a started microphone until the endpointer finishes."""
         try:
             while not endpointer.finished:
-                if not self._can_continue(extra_continue):
+                if not self._can_continue(extra_continue) or self._is_screen_locked():
                     return None
                 self._report_wait(endpointer.wait_progress)
                 endpointer.feed(pcm16_to_float32(self._read_chunk()))
@@ -610,14 +644,22 @@ class VoiceAssistant:
         transcript. In that case listening continues for the real command instead of
         dropping back to waiting for the wake word again.
         """
+        if self._is_screen_locked():
+            self._set_state("waiting_wake")
+            return ""
         self._set_state("listening")
         for _attempt in range(4):
-            if not self._can_continue(extra_continue):
+            if not self._can_continue(extra_continue) or self._is_screen_locked():
+                if self._is_screen_locked():
+                    self._set_state("waiting_wake")
                 return ""
             endpointer = self._make_endpointer()
             clip = self._record_command_open_mic(endpointer, extra_continue=extra_continue)
             if clip is None:
                 if not self._can_continue(extra_continue):
+                    return ""
+                if self._is_screen_locked():
+                    self._set_state("waiting_wake")
                     return ""
                 if endpointer.state == "timeout":
                     self._set_state("waiting_wake")
@@ -706,6 +748,8 @@ class VoiceAssistant:
                     continue
                 if stop_event.is_set() or monitor_state["suspend"].is_set():
                     continue
+                if self._is_screen_locked():
+                    continue
                 try:
                     hit = self.wake.feed(chunk)
                 except Exception as exc:  # noqa: BLE001
@@ -723,6 +767,7 @@ class VoiceAssistant:
                     text = self._capture_command_after_wake(
                         extra_continue=lambda: not stop_event.is_set()
                         and not monitor_state["suspend"].is_set()
+                        and not self._is_screen_locked()
                     )
                 except Exception as exc:  # noqa: BLE001
                     log_monitor_error("capture error", exc)
@@ -815,7 +860,7 @@ class VoiceAssistant:
                     self._stop_playback()
                     done.wait(0.5)
                     return ("stopped", None)
-                if self.wake.feed(chunk):
+                if not self._is_screen_locked() and self.wake.feed(chunk):
                     # The wake word interrupts speech immediately; then record the new command.
                     self._stop_playback()
                     done.wait(0.5)
@@ -844,7 +889,12 @@ class VoiceAssistant:
             if not self._continue():
                 return ""
             chunk = self._read_chunk()
+            if self._is_screen_locked():
+                continue
             if self.wake.feed(chunk):
+                if self._is_screen_locked():
+                    self.wake.reset()
+                    continue
                 # Interrupt background notification speech if it was playing.
                 self._stop_playback()
                 break
@@ -867,6 +917,9 @@ class VoiceAssistant:
         text = self._listen_command()
         if not text:
             return False
+        if self._is_screen_locked():
+            self._set_state("waiting_wake")
+            return False
         self._stop_task_event.clear()
         processed = False
         while True:
@@ -881,6 +934,11 @@ class VoiceAssistant:
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
+            if self._is_screen_locked():
+                print("[voice] screen locked; ignoring command.", flush=True)
+                self._stop_task_event.clear()
+                self._set_state("waiting_wake")
+                return processed
             processed = True
             self._stop_task_event.clear()
             monitor = None
@@ -1074,6 +1132,7 @@ def build_voice_assistant(
         on_progress=on_progress,
         on_wait_progress=on_wait_progress,
         on_ready=on_ready,
+        is_locked=is_screen_locked,
         agent_interrupt_monitor=True,
         speak_progress=bool(cfg.get("voice.speak_progress", True)),
         progress_delay_s=float(cfg.get("voice.progress_delay_s", 5.0)),

@@ -15,7 +15,7 @@ from .keyboard import KeyboardTool
 from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
-from .screenshot import ScreenshotTool, ScreenMapping
+from .screenshot import ScreenshotAreaTool, ScreenshotTool, ScreenMapping
 from .settings import SettingsTool
 from .shell import ShellTool
 from .skills import SkillsTool
@@ -24,6 +24,7 @@ from .windows import WindowsTool
 
 BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "screenshot": ScreenshotTool,
+    "screenshot_area": ScreenshotAreaTool,
     "mouse": MouseTool,
     "keyboard": KeyboardTool,
     "windows": WindowsTool,
@@ -55,8 +56,12 @@ def build_default_registry(
         if name in disabled:
             continue
         options = dict(cfg.section(f"tools.{name}"))
+        if name == "screenshot_area":
+            merged = dict(cfg.section("tools.screenshot"))
+            merged.update(options)
+            options = merged
         options.setdefault("_root", str(cfg.root))
-        if name in {"screenshot", "mouse", "input_queue"}:
+        if name in {"screenshot", "screenshot_area", "mouse", "input_queue"}:
             options["_screen_map"] = screen_map
         if name == "opencode" and notify is not None:
             options["_notify"] = notify

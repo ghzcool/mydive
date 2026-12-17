@@ -9,7 +9,7 @@ Voice-first desktop assistant for Windows with swappable local/cloud modules: wa
 - Continuous microphone listening with a local Vosk wake word (default «компьютер») and silence-based command end detection.
 - LLM providers as modules: OpenCode Go (default `deepseek-v4.1-flash`), OpenRouter, local OpenAI-compatible server.
 - Speech providers as modules: local faster-whisper STT or OpenAI-compatible STT; MacVox, local VoxCPM2, OpenAI-compatible TTS or Windows SAPI.
-- Agent tools: on-demand screenshots (resize choice, optional faint 100-px coordinate grid with edge labels, cursor crosshair even if hidden), mouse/keyboard/input_queue with original screen pixels or screenshot coordinates directly (`coordinate_space="screenshot"`), window management, direct system actions (volume, media, clipboard, lock), shell commands, browser automation (MyDive's own hidden Playwright browser for background web tasks; visible default-browser opening for sites/YouTube the user asks to show/play), OpenCode sessions (blocking or background with completion notifications and per-project session reuse), automations, `ask_user` clarifying questions (waits for answer but continues on timeout) and `announce`/automatic spoken progress updates.
+- Agent tools: on-demand screenshots (resize choice, optional faint 100-px coordinate grid with edge labels, cursor crosshair even if hidden), native-resolution area capture (`screenshot_area x,y,width,height`, 1:1 pixels for precise clicks or reading tiny text), mouse/keyboard/input_queue with original screen pixels or screenshot/area coordinates directly (`coordinate_space="screenshot"`), window management, direct system actions (volume, media, clipboard, lock), shell commands, browser automation (MyDive's own hidden Playwright browser for background web tasks; visible default-browser opening for sites/YouTube the user asks to show/play), OpenCode sessions (blocking or background with completion notifications and per-project session reuse), automations, `ask_user` clarifying questions (waits for answer but continues on timeout) and `announce`/automatic spoken progress updates.
 - Text mode (`ask` / `chat`) for testing without audio.
 
 Example voice commands: «Компьютер, открой на ютубе последнее видео Linus Tech Tips», «Компьютер, поставь лайк и закрой», «Компьютер, сделай звук потише», «Компьютер, сделай андроид приложение в опенкод», «Компьютер, поддержим более старые версии Android».
@@ -32,6 +32,7 @@ uv run python -m mydive voice          # console voice loop; say "компьют
 
 `uv run python -m mydive desktop` (or `.venv\Scripts\pythonw.exe scripts\mydive-desktop.pyw` without a console) starts a tray application:
 
+- **Блокировка экрана**: пока Windows заблокирован, MyDive не реагирует на кодовое слово и не принимает голосовые команды (включая стоп/уточнения); после разблокировки прослушивание автоматически возобновляется.
 - **Tray icon/menu**: open settings, show/hide the indicator, «Скрытый браузер» (checkable: own automation browser hidden for background web tasks; user-visible browser tasks use the user's Chrome profile via the MyDive Browser Bridge extension), pause/resume, quit.
 - **On-screen indicator** (draggable, always on top, double-click opens settings): compact 240 px pill (width/opacity configurable) that appears on state changes and fades out smoothly while waiting; when MyDive startup finishes and it is ready to listen, it shows a green pulsing «Готов слушать» notice, holds it briefly and fades out. It also shows «Жду «компьютер»», «Слушаю…», «Думаю…», «Выполняю: …», «Говорю…», «Пауза», «Ошибка», used/total action count (e.g. `3/200`) while working, buttons on the right for the Journal and a red Stop (cancel current task/speech), plus a thin bottom bar showing wait progress while waiting and otherwise how full the session context is.
 - **Журнал…** (also the Journal button on the indicator): a window with tabs «Сейчас» (live state, last command/answer, context %, buttons «Очистить контекст» and «Сжать контекст») and «Журнал» (everything that was printed to the terminal, persisted to `logs/activity.log`, clear/copy/open logs folder).
@@ -49,7 +50,7 @@ uv run python -m mydive voice          # console voice loop; say "компьют
 
 ## Installer
 
-Build a per-user Windows installer (`dist\installer\MyDiveSetup-0.1.13.exe`) with `scripts\build_installer.ps1` (PyInstaller + Inno Setup 6). The installer bundles the app (including the `chrome-extension/` folder); models/resources are downloaded during installation from the separate `resources-v1` release and updated incrementally later. See [`docs/INSTALLER.md`](docs/INSTALLER.md).
+Build a per-user Windows installer (`dist\installer\MyDiveSetup-0.1.14.exe`) with `scripts\build_installer.ps1` (PyInstaller + Inno Setup 6). The installer bundles the app (including the `chrome-extension/` folder); models and big dependency packs (playwright/vosk/onnxruntime/ctranslate2/piper_tts) are downloaded during installation from the separate `resources-v1` release and updated incrementally later. See [`docs/INSTALLER.md`](docs/INSTALLER.md).
 
 See [`docs/DESKTOP.md`](docs/DESKTOP.md) for desktop details.
 

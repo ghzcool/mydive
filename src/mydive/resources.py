@@ -245,4 +245,11 @@ def local_resource_paths(root: str | Path) -> list[str]:
         if not base.is_dir():
             continue
         paths.extend(str(p.relative_to(root)).replace("\\", "/") for p in base.rglob("*") if p.is_file())
+    deps_base = root / "deps"
+    if deps_base.is_dir():
+        paths.extend(
+            str(p.relative_to(root)).replace("\\", "/")
+            for p in deps_base.glob("*.zip")
+            if p.is_file()
+        )
     return sorted(paths)

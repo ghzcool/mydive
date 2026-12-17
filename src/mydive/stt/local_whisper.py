@@ -8,6 +8,7 @@ from typing import Any
 
 from ..audio.wav import AudioClip
 from .base import STTClient
+from .compat import ensure_pyav_compat
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class LocalWhisperSTT(STTClient):
     def _ensure_model(self):
         if self._model is not None:
             return self._model
+        ensure_pyav_compat()
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:  # pragma: no cover - depends on optional extras

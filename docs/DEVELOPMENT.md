@@ -25,6 +25,8 @@ python -m mydive download-models   # downloads the Vosk Russian wake-word model 
 
 `faster-whisper` models are downloaded into `models/whisper` in the background as soon as a model is selected in the Settings dialog (progress/readiness shown there); if a model is missing at runtime, faster-whisper can still download it on first use as a fallback. The default local model is `small`.
 
+Dependency packs for the external resources release are built with `uv run python scripts\build_dependency_packs.py` (output `deps/<name>.zip`, ignored by git) and published with `scripts\publish_resources.py`; the desktop app extracts downloaded packs from `%LOCALAPPDATA%\MyDive\deps` through `mydive.deps`.
+
 ## Commands
 
 ```powershell
