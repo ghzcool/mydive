@@ -31,6 +31,7 @@ Rules for child sessions:
 - You cannot listen, speak, ask the user questions or send messages to the user. The tools
   `ask_user`, `announce`, `speak` and `child_sessions` are unavailable to you.
 - Use only the tools allocated to you for this task. Work autonomously and efficiently.
+- You may be reused for similar follow-up tasks; use your earlier history when relevant, but focus on the current task.
 - If something is ambiguous, choose the most reasonable assumption and state it in your report.
 - When finished, reply with a concise factual report for the parent session: what you did,
   concrete results (URLs, file paths, answers, numbers) and any errors or assumptions.
@@ -282,7 +283,6 @@ class ChildSessionManager:
             llm,
             registry,
             max_steps=int(cfg.get("llm.max_steps", 200)),
-            max_history_messages=int(cfg.get("llm.max_history_messages", 60)),
             system_prompt=system_prompt,
             confirm=lambda _reason: False,
             on_tool_call=on_tool_call,
@@ -320,11 +320,15 @@ class ChildSessionManager:
         )
         return "\n".join(lines)
 
-    def _deliver_report(self, session: ChildSession, text: str) -> None:
+    def _deliver_report(self, session: ChildSession, text: str, final_state: str = "") -> None:
         self.log(f"[{session.id}] report: {text.splitlines()[3][:160] if len(text.splitlines()) > 3 else text[:160]}")
         if self.on_report is not None:
             try:
-                self.on_report(text, session.info())
+                info = session.info()
+                if final_state:
+                    info["state"] = final_state
+                    info["running"] = final_state == "running"
+                self.on_report(text, info)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"[{session.id}] report callback failed: {type(exc).__name__}: {exc}")
         else:
@@ -402,6 +406,7 @@ class ChildSessionManager:
             status = "completed"
             result_text = ""
             error_text = ""
+            final_state = "idle"
             try:
                 with self._lock:
                     agent = session.agent
@@ -420,7 +425,6 @@ class ChildSessionManager:
                 with self._lock:
                     session.last_result = result_text
                     session.last_error = ""
-                    session.state = "idle"
                     session.current_tool = ""
                     session.current_task = ""
             except TaskCancelled:
@@ -430,17 +434,16 @@ class ChildSessionManager:
                 with self._lock:
                     session.last_error = "cancelled"
                     session.last_result = ""
-                    session.state = "idle"
                     session.current_tool = ""
                     session.current_task = ""
             except Exception as exc:  # noqa: BLE001
                 status = "error"
+                final_state = "error"
                 error_text = f"{type(exc).__name__}: {exc}"
                 result_text = ""
                 with self._lock:
                     session.last_error = error_text
                     session.last_result = ""
-                    session.state = "error"
                     session.current_tool = ""
                     session.current_task = ""
                 self.log(f"[{session.id}] failed: {error_text}\n{traceback.format_exc()}")
@@ -452,16 +455,17 @@ class ChildSessionManager:
                         agent.save_session()
                 except Exception:  # noqa: BLE001
                     pass
-                with self._lock:
-                    session.done_event.set()
-                    session.thread = None
-                self._save_metadata()
-                self._emit_state_changed()
                 if notify_parent:
                     report = self._format_parent_report(
                         session, status=status, result=result_text, error=error_text
                     )
-                    self._deliver_report(session, report)
+                    self._deliver_report(session, report, final_state=final_state)
+                with self._lock:
+                    session.state = final_state
+                    session.done_event.set()
+                    session.thread = None
+                self._save_metadata()
+                self._emit_state_changed()
 
         worker_thread = threading.Thread(
             target=worker,

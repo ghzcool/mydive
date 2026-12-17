@@ -268,3 +268,24 @@ def test_voice_parent_event_reactivates_without_mic(tmp_path: Path):
     assert tts.texts == ["Нашёл: ответ дочерней сессии."]
     assert len(player.played) == 1
     assert assistant._take_parent_events() is None
+
+
+def test_prompt_and_tool_require_immediate_reusable_child_delegation():
+    from mydive.agent import default_system_prompt
+    from mydive.child_sessions import CHILD_SYSTEM_PROMPT
+
+    prompt = default_system_prompt()
+    assert "Immediate delegation" in prompt
+    assert "multi-step or time-consuming tasks" in prompt
+    assert "FIRST tool call" in prompt
+    assert "child_sessions" in prompt
+    assert "Similar tasks reuse an idle child with the same role+tools" in prompt
+    assert "start the child first" in prompt
+    assert "Do only trivial one-step actions locally" in prompt
+
+    desc = ChildSessionsTool().description
+    assert "REQUIRED ROUTING" in desc
+    assert "FIRST tool call" in desc
+    assert "similar follow-up tasks continue in the same worker" in desc
+    assert "REUSED" in desc
+    assert "reused" in CHILD_SYSTEM_PROMPT

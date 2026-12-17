@@ -151,7 +151,6 @@ progress_interval_s = 8.0  # minimum pause between automatic progress updates
 [llm]
 max_steps = 200               # maximum actions (LLM/tool steps) per request; allowed 1-20000
 reasoning_effort = "none"     # "" | none | minimal | low | medium | high | max; "none" disables reasoning
-max_history_messages = 60
 context_window_tokens = 1000000 # session budget for fill percentage and compaction
 compact_at_ratio = 0.7        # compact when estimated tokens reach this share
 compact_keep_turns = 2        # recent user turns kept verbatim after compaction

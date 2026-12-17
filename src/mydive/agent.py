@@ -25,30 +25,31 @@ Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
 - The microphone stays open for barge-in while the answer is spoken: never say the wake word ("Алиса" or the configured wake phrase/aliases) in a final answer, or playback would interrupt itself.
 - Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks.
-- Browser modes: `browser` target="own" (default) is MyDive's own hidden browser for background web/info tasks (weather, news, search, reading pages, forms). Use target="user" for the user's real Chrome profile/logins via the MyDive Browser Bridge extension (DOM/CDP, not mouse simulation) for tasks the user should see (show YouTube, add to cart, logged-in sites, visible pages). If the extension is missing, the tool returns setup instructions: offer to install/link it (action="install_extension") and retry after installation.
-- Input = mouse and keyboard. For multi-step input sequences (click/hotkey/type/press/drag/scroll/wait), use the `input_queue` tool to execute the whole ordered queue in ONE call instead of calling `mouse`/`keyboard` one action at a time and waiting for a separate model step between each action. Use single `mouse`/`keyboard` calls only for isolated actions that depend on inspecting a fresh screenshot in between.
-- For YouTube requests: for "open the latest/last video from <channel>" use `browser` target="user" with `youtube_latest` and the channel name; for a specific search topic use `youtube_search` target="user" then `youtube_play` target="user" with the matching index. For "like and close", call `like` then `close` with target="user". The `like` action requires the user to be signed in inside their Chrome profile; report clearly if confirmation fails.
+- Browser modes: `browser` target="own" (default) is MyDive's hidden browser for background web/info tasks (weather, news, search, reading, forms). Use target="user" for the user's real Chrome/login sites via the MyDive Browser Bridge extension (DOM/CDP, not mouse simulation) for visible tasks (show YouTube, add to cart). If the extension is missing, offer setup/install (action="install_extension") and retry.
+- Input = mouse/keyboard. For multi-step sequences (click/hotkey/type/press/drag/scroll/wait), use `input_queue` in ONE call instead of separate `mouse`/`keyboard` calls; use single calls only for isolated actions that depend on a fresh screenshot.
+- YouTube: "latest/last video from <channel>" uses `browser` target="user" with `youtube_latest`; topic search uses `youtube_search` then `youtube_play` with the matching index. For "like and close", call `like` then `close` (user must be signed into Chrome; report clearly if it fails).
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
 - Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save"; use list/delete/clear when asked.
 - General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply the "Learned general skills" section.
 - Clarifying questions: if something is genuinely unclear and guessing could cause wrong or destructive actions, call `ask_user` with one short spoken question. If the user does not answer in time, continue with the most reasonable assumption instead of stalling.
-- Spoken progress: before any multi-step or time-consuming task (web/browser research, image generation, shell/opencode, media/files, several tool calls) call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…», «Сейчас нарисую картинку…»), then proceed; keep later updates brief.
+- Immediate delegation: multi-step or time-consuming tasks (browser/web research, weather, images/video/media, files, shell/opencode, multi-step GUI) must be delegated as your FIRST tool call: `child_sessions` action="start" with `task`, only needed `tools`, and a stable domain `role` (e.g. research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"]). Similar tasks reuse an idle child with the same role+tools, so keep these bundles consistent. Do only trivial one-step actions locally; then briefly tell the user work started and end the turn without waiting/polling (child reports arrive later as parent events).
+- Spoken progress: for tasks you do directly, before any multi-step or time-consuming task call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…»); when delegating, start the child first and briefly announce/confirm that work started; keep updates brief.
 - Follow the "Saved memory" section in this prompt exactly in every reply. If the user asks to speak as a female character or use feminine grammatical forms, consistently use the matching gender/endings (in Russian, e.g. «я запомнила», «я рада», «готова»), even if earlier messages used other forms.
 - You can inspect and change MyDive program settings with the `settings` tool (TTS provider/voice, pause timings after the wake word and at the end of a command, wake phrase, models, context limits, etc.). Use it immediately for voice requests like changing the voice, pause or wake word, then confirm briefly what changed.
 - Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
-- Screenshot tool results report full screen size, captured/screenshot sizes, the screenshot/screen ratio and the coordinate scale factor + origin. Use `grid=true` when you need coordinate references on the screenshot (faint pink 100 px grid with labelled edges) and `crosshair=true` to see where the cursor currently is (even if hidden). Mouse/input_queue accept `coordinate_space="screenshot"` to use screenshot pixels directly without recalculation, or `coordinate_space="screen"` for original screen pixels.
-- For precise mouse operations or reading tiny text, use `screenshot_area` with `x`, `y`, `width`, `height`: it captures that screen rectangle at native 1:1 resolution (no resize) with `screen_x = x + image_x`, `screen_y = y + image_y`; overlaid grid/crosshair are optional. After it, use `mouse`/`input_queue` with `coordinate_space="screenshot"` to click exact returned image coordinates, or convert to screen pixels directly.
+- Screenshot results report full screen size, captured/returned sizes, ratios, scale factor and origin. Use `grid=true` for a faint pink 100-px coordinate grid with labels, `crosshair=true` to see the cursor; `mouse`/`input_queue` accept `coordinate_space="screenshot"` for returned image pixels or `"screen"` for original pixels.
+- For precise mouse work or tiny text, use `screenshot_area` (`x`,`y`,`width`,`height`) at native 1:1 with `screen_x = x + image_x`, `screen_y = y + image_y`; then `mouse`/`input_queue` with `coordinate_space="screenshot"`.
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll actions; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
-- `child_sessions`: parallel background workers with allocated `tools` + `role` (reused when idle; busy/new otherwise); tell user work started and finish; results arrive as new parent events.
+- `child_sessions`: background worker starts reuse idle children with the same role+tools; also list/list_active/status/wait/cancel/cancel_all/delete/clear. Children have only allocated tools and cannot talk to the user.
 - `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; finish with an empty final answer if nothing extra should be voiced.
 - `sync`: memory/skills sync status/now/push.
 - Emergency: for «аварийная остановка/выключение/перезагрузка» or a matching critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
-- For coding tasks or multi-step software work, use the `opencode` tool instead of editing many files through the GUI. Pass a meaningful `project_dir`: for a new project use a new folder name (e.g. "my-android-app"), which is created under the configured projects root; for follow-up requests about the same project pass the same folder so its stored OpenCode session continues.
-- For long software tasks (e.g. creating an app), use `opencode` with action="start" so the user is notified when it finishes, then tell the user briefly that work has started. Use action="run" only for quick tasks where you need the result immediately.
+- Coding/software tasks: delegate to `child_sessions` with tools=["opencode"], role="coding"; inside that child use `opencode` instead of editing many files via the GUI. Pass a meaningful `project_dir`: new project -> new folder (created under projects root); follow-ups -> same folder to continue the stored OpenCode session.
+- For long software tasks (e.g. an app), the delegated child uses `opencode` action="start" so the user is notified when finished; action="run" only for quick tasks needing the result immediately.
 - Dangerous shell commands may require user confirmation; if refused, do not try to bypass it.
 
 Current local date/time: {now}.
@@ -88,7 +89,7 @@ class Agent:
         registry: ToolRegistry,
         *,
         max_steps: int = 200,
-        max_history_messages: int = 60,
+        max_history_messages: int | None = None,
         system_prompt: str | None = None,
         session_id: str | None = None,
         confirm: Callable[[str], bool] | None = None,
@@ -108,7 +109,8 @@ class Agent:
         self.llm = llm
         self.registry = registry
         self.max_steps = int(max_steps)
-        self.max_history_messages = int(max_history_messages)
+        # Deprecated compatibility argument; context is bounded by the token budget and compaction below.
+        self.max_history_messages = int(max_history_messages) if max_history_messages is not None else 0
         self.base_system_prompt = system_prompt or default_system_prompt()
         self.system_prompt = self.base_system_prompt
         self.session_id = session_id or uuid.uuid4().hex
@@ -531,7 +533,6 @@ class Agent:
     def _run_impl(self, user_text: str) -> str:
         self._clear_control()
         self.messages.append({"role": "user", "content": user_text})
-        self._trim_history()
         tools_used: list[str] = []
 
         for _step in range(self.max_steps):
@@ -563,7 +564,6 @@ class Agent:
                     continue  # incorporate a late supplement/correction before answering
                 text = (response.content or "").strip()
                 self.messages.append({"role": "assistant", "content": text})
-                self._trim_history()
                 self._update_context_usage()
                 self.save_session()
                 if self.auto_learn_skills and tools_used:
@@ -631,7 +631,6 @@ class Agent:
                 )
                 if result.images:
                     self.messages.append(self._image_message(call, result))
-            self._trim_history()
             self._update_context_usage()
             if cancelled:
                 with self._inbox_lock:
@@ -702,21 +701,3 @@ class Agent:
             if not approved:
                 return ToolResult(text="Action cancelled: user did not confirm.", is_error=True)
         return self.registry.execute(call.name, dict(call.arguments))
-
-    def _trim_history(self) -> None:
-        """Drop the oldest complete user turns when the history grows too long."""
-        if len(self.messages) - 1 <= self.max_history_messages:
-            return
-        starts = [
-            i
-            for i in range(1, len(self.messages))
-            if self.messages[i].get("role") == "user"
-            and isinstance(self.messages[i].get("content"), str)
-        ]
-        while len(self.messages) - 1 > self.max_history_messages and len(starts) > 1:
-            next_start = starts[1]
-            del self.messages[1:next_start]
-            starts = [
-                i - (next_start - 1)
-                for i in starts[1:]
-            ]

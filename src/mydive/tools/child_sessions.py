@@ -12,20 +12,26 @@ from .base import Tool, ToolResult
 class ChildSessionsTool(Tool):
     name = "child_sessions"
     description = (
-        "Run long or parallel work in background child sessions so the main session stays responsive. "
-        "The parent session allocates ONLY the tools a child needs via the required `tools` list "
-        "(e.g. tools=['browser'] for research or tools=['imagegen','overlay'] for images). Child sessions "
-        "cannot listen to the user, ask questions, speak to the user or create other child sessions; they "
-        "work autonomously and report only back to the parent session. When a task can run in the "
-        "background: call action='start' with a clear task and role, briefly tell the user that the work "
-        "started and that you will report when it is done, then finish your reply. When the child finishes, "
-        "a [Child session report] arrives later as a new parent event; inform the user about the result "
-        "in their language. Several children can run in parallel. Child sessions are REUSED: if an idle "
-        "session with the same role and tool set exists, action='start' reuses it (its conversation history "
-        "is kept, e.g. a role='imagegen' worker for repeated image tasks); if it is busy or none matches, "
-        "a new child session is created. Use action='list' to inspect sessions, 'status' for one session, "
-        "'wait' to wait for a result (blocks up to timeout_s), 'list_active' for running sessions, 'cancel'/'stop' to interrupt one running task, 'cancel_all' to stop every running child session, "
-        "'delete' to remove an idle session and 'clear' to remove all idle sessions."
+        "Delegate background work to reusable child sessions so the main session stays free. "
+        "REQUIRED ROUTING: any task with multiple steps or noticeable duration (browser/web research, "
+        "weather, image/video/media work, file processing, shell/OpenCode/coding, multi-step GUI automation) "
+        "MUST be delegated immediately by calling action='start' as your FIRST tool call, before announce "
+        "or doing steps in the parent. Do only trivial one-step actions locally. The parent allocates ONLY "
+        "the tools a child needs via the required `tools` list (e.g. research: tools=['browser'] with "
+        "role='research'; images: tools=['imagegen','overlay'] with role='imagegen'; media: "
+        "tools=['ffmpeg','imagemagick'] with role='media'; coding: tools=['opencode'] with role='coding'; GUI: needed screenshot/mouse/keyboard/input_queue/windows tools with role='gui'). "
+        "Use a stable domain role and consistent tool bundle for similar tasks: child sessions are REUSED "
+        "when an idle session with the same role and tool set exists (its conversation history is kept), "
+        "so similar follow-up tasks continue in the same worker; if matching session is busy or none "
+        "matches, a new child session is created. Children cannot listen to the user, ask questions, "
+        "speak to the user or create other child sessions; they work autonomously and report only back "
+        "to the parent session. After action='start', briefly tell the user work started (announce or "
+        "short answer) and end the turn; do not wait/poll in the parent. When the child finishes, a "
+        "[Child session report] arrives later as a new parent event; inform the user about the result "
+        "in their language. Several children can run in parallel. Use action='list' to inspect sessions, "
+        "'status' for one session, 'wait' to wait for a result (blocks up to timeout_s), 'list_active' "
+        "for running sessions, 'cancel'/'stop' to interrupt one running task, 'cancel_all' to stop every "
+        "running child session, 'delete' to remove an idle session and 'clear' to remove all idle sessions."
     )
     parameters = {
         "type": "object",
@@ -46,7 +52,7 @@ class ChildSessionsTool(Tool):
             },
             "role": {
                 "type": "string",
-                "description": "Optional role/profile label for reusing an idle matching child session (e.g. 'imagegen', 'research'). Reuse requires the same role and the same tool set.",
+                "description": "Stable domain role/profile for reusing an idle matching child session for similar tasks (e.g. 'research', 'imagegen', 'media', 'coding', 'weather'). Reuse requires the same role and the same tool set.",
             },
             "name": {
                 "type": "string",

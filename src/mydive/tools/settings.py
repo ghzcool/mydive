@@ -118,7 +118,6 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "llm.local.base_url": _nonempty_str,
     "llm.max_steps": _int_range(1, 20000),
     "llm.reasoning_effort": _enum("", "none", "minimal", "low", "medium", "high", "max"),
-    "llm.max_history_messages": _int_range(10, 500),
     "llm.context_window_tokens": _int_range(2000, 2000000),
     "llm.compact_at_ratio": _float_range(0.3, 0.95),
     "llm.compact_keep_turns": _int_range(0, 10),

@@ -178,7 +178,7 @@ def test_confirmation_flow():
     assert "confirmation" in llm.seen_messages[1][-1]["content"]
 
 
-def test_history_trimming_keeps_complete_turns():
+def test_history_keeps_complete_turns_without_early_message_count_trimming():
     registry = ToolRegistry()
     registry.register(EchoTool())
     responses = []
@@ -186,14 +186,18 @@ def test_history_trimming_keeps_complete_turns():
         responses.append(LLMResponse(tool_calls=[ToolCall(id=f"c{i}", name="echo", arguments={"text": str(i)})]))
         responses.append(LLMResponse(content=f"answer {i}"))
     llm = FakeLLM(responses)
+    # Legacy constructor argument must not silently drop context before token compaction.
     agent = Agent(llm, registry, max_history_messages=6)
     for i in range(6):
         assert agent.run(f"q{i}") == f"answer {i}"
-    # System message is always kept, and no orphan tool messages at the start.
+    # System message is always kept, all turns remain, and no orphan tool messages exist.
     assert agent.messages[0]["role"] == "system"
     assert agent.messages[1]["role"] == "user"
     assert isinstance(agent.messages[1]["content"], str)
-    # Every tool message has a preceding assistant tool_call with matching id.
+    user_texts = [m.get("content") for m in agent.messages if m.get("role") == "user"]
+    for i in range(6):
+        assert f"q{i}" in user_texts
+    assert len(agent.messages) > 20
     call_ids = set()
     for msg in agent.messages:
         if msg["role"] == "assistant":

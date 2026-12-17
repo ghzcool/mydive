@@ -76,7 +76,6 @@ def build_agent(
         llm,
         registry,
         max_steps=int(cfg.get("llm.max_steps", 200)),
-        max_history_messages=int(cfg.get("llm.max_history_messages", 60)),
         system_prompt=system_prompt,
         confirm=confirm,
         on_tool_call=on_tool_call,
