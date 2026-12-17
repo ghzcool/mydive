@@ -86,5 +86,5 @@ def render_message_for_summary(message: dict[str, Any]) -> str:
     for call in message.get("tool_calls") or []:
         fn = call.get("function") if isinstance(call, dict) else None
         if isinstance(fn, dict):
-            lines.append(f"  -> tool_call {fn.get('name')}({str(fn.get('arguments', ''))[:500]})")
+            lines.append(f"  -> tool_call {fn.get('name')}({str(fn.get('arguments', ''))})")
     return "\n".join(lines)

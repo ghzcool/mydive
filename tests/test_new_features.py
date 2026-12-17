@@ -966,16 +966,20 @@ def test_indicator_stop_and_log_buttons_and_paint(tmp_path: Path):
 
     window = IndicatorWindow()
     window.set_state("acting", "browser")
+    assert window.actions_badge_rect() is None
     window.set_actions(3, 200)
     assert not window.grab().isNull()
     stops: list[bool] = []
     logs: list[bool] = []
     window.stop_requested.connect(lambda: stops.append(True))
     window.log_requested.connect(lambda: logs.append(True))
+    assert not hasattr(window, "log_button_rect")
+    badge = window.actions_badge_rect()
+    assert badge is not None
     stop_event = FakeMouseEvent(window.stop_button_rect().center())
     window.mousePressEvent(stop_event)
-    log_event = FakeMouseEvent(window.log_button_rect().center())
-    window.mousePressEvent(log_event)
+    badge_event = FakeMouseEvent(badge.center())
+    window.mousePressEvent(badge_event)
     assert stops == [True] and logs == [True]
     assert window._drag_offset is None
     window.close()

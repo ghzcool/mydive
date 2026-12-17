@@ -311,9 +311,9 @@ class ChildSessionManager:
             f"Status: {status}",
         ]
         if result:
-            lines.append(f"Result:\n{result[:6000]}")
+            lines.append(f"Result:\n{result}")
         if error:
-            lines.append(f"Error: {error[:2000]}")
+            lines.append(f"Error: {error}")
         lines.append(
             "This is a background child session result. Briefly inform the user about the outcome "
             "in their language. Do not repeat the task unless the user asks."

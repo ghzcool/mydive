@@ -282,6 +282,21 @@ class AssistantService:
         with self._lock:
             return self._assistant
 
+    def speak_async(self, text: str, *, force: bool = False) -> bool:
+        """Speak background/automation text when active user voice input has finished."""
+        assistant = self._current_assistant()
+        if assistant is None or not hasattr(assistant, "speak_when_idle"):
+            return False
+
+        def worker() -> None:
+            try:
+                assistant.speak_when_idle(text, force=force)
+            except Exception as exc:  # noqa: BLE001 - speech must never break automation
+                print(f"[desktop] background speech error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=worker, daemon=True, name="mydive-background-speech").start()
+        return True
+
     def request_cancel(self) -> bool:
         """Cancel the current task/answer in the running voice assistant."""
         assistant = self._current_assistant()

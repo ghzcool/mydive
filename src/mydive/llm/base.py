@@ -19,6 +19,7 @@ class LLMResponse:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     raw: Any = None
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 class LLMClient(ABC):

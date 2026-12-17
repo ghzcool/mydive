@@ -39,6 +39,8 @@ Stage 13 (v0.1.16) development notes:
 - Sync providers live in `src/mydive/sync/` (`folder`, `webdav`, `s3`, `git`, `local`, `manager.py`); unit tests mock WebDAV/S3 with `httpx.MockTransport` and use a local bare Git repo. Secrets only come from `.env` (`SYNC_WEBDAV_PASSWORD`, `SYNC_S3_ACCESS_KEY`, `SYNC_S3_SECRET_KEY`, `SYNC_S3_SESSION_TOKEN`).
 - Local web UI server `mydive.webui` binds 127.0.0.1 (`tools.webui.port`, default 39300; choose port 0 in tests) and persists pages in `.mydive/webui`; tests use loopback HTTP and a fake overlay.
 - Child sessions (`mydive.child_sessions`, tool `child_sessions`) use a restricted tool registry built with `build_default_registry(..., only=...)`; tests monkeypatch `mydive.child_sessions.create_llm` and verify reuse/busy/new-session behavior, metadata persistence and queued parent events in `VoiceAssistant`.
+- Prompt-cache/context invariants (`tests/test_prompt_cache.py`): the system prompt + prior messages are append-only between compactions, memory/skills updates become appended context-update messages, `session_id`/system snapshot survive save/load/adopt, compaction keeps the full transcript, and LLM usage parsing exposes `cached_tokens`. There is no message-count trimming or per-field context truncation; token-threshold compaction is the only automatic cleanup.
+- Voice-priority invariants (`tests/test_voice_priority.py`): queued child reports wait for quiet mic audio and yield to an active wake word/command; `speak_when_idle` waits for voice input to end; automation speech goes through `AssistantService.speak_async`.
 - The user guide is `docs/user_guide/index.html` with SVG illustrations in `docs/user_guide/images/`; it is bundled via `packaging/mydive.spec` datas as `docs/user_guide`.
 
 ## Commands

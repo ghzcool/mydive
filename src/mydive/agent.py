@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from . import __version__ as APP_VERSION
 from .context import estimate_context_tokens, render_message_for_summary
 from .llm.base import LLMClient, LLMResponse, ToolCall
 from .tools.base import ToolRegistry, ToolResult
@@ -52,7 +53,6 @@ Operating rules:
 - For long software tasks (e.g. an app), the delegated child uses `opencode` action="start" so the user is notified when finished; action="run" only for quick tasks needing the result immediately.
 - Dangerous shell commands may require user confirmation; if refused, do not try to bypass it.
 
-Current local date/time: {now}.
 """
 
 
@@ -71,7 +71,6 @@ _IMAGE_DISABLED_RULE = (
 
 def default_system_prompt(images_enabled: bool = True) -> str:
     return DEFAULT_SYSTEM_PROMPT.format(
-        now=datetime.now().strftime("%Y-%m-%d %H:%M"),
         image_rule=_IMAGE_TOOL_RULE if images_enabled else _IMAGE_DISABLED_RULE,
     )
 
@@ -128,6 +127,9 @@ class Agent:
         self.on_compaction = on_compaction
         self._compacted_summary = ""
         self.last_context_tokens = 0
+        self._last_llm_usage: dict[str, Any] = {}
+        self._context_memory_items: list[str] = []
+        self._context_skills_items: list[str] = []
         self._cancel_event = threading.Event()
         self._interrupt_event = threading.Event()
         self.current_tool_name = ""
@@ -135,7 +137,8 @@ class Agent:
         self._inbox: list[tuple[bool, str]] = []
         self._inbox_lock = threading.Lock()
         self.session_path = Path(session_path).expanduser() if session_path else None
-        self.messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_content()}]
+        self.messages: list[dict[str, Any]] = []
+        self._rebuild_system_prompt()
         self._load_session_if_exists()
         self._update_context_usage()
 
@@ -147,6 +150,9 @@ class Agent:
             data = json.loads(self.session_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
+            saved_session_id = data.get("session_id")
+            if isinstance(saved_session_id, str) and saved_session_id.strip():
+                self.session_id = saved_session_id.strip()
             summary = data.get("compacted_summary")
             if isinstance(summary, str):
                 self._compacted_summary = summary
@@ -155,8 +161,26 @@ class Agent:
                 conversation = [
                     m for m in raw_messages if isinstance(m, dict) and m.get("role") in {"user", "assistant", "tool"}
                 ]
-                self._refresh_system_prompt()
-                self.messages = [{"role": "system", "content": self._system_content()}] + conversation
+                saved_system = data.get("system_content")
+                saved_version = data.get("prompt_version")
+                if (
+                    isinstance(saved_system, str)
+                    and saved_system.strip()
+                    and saved_version == APP_VERSION
+                ):
+                    self.messages = [{"role": "system", "content": saved_system}] + conversation
+                    saved_state = data.get("context_state")
+                    if isinstance(saved_state, dict):
+                        self._context_memory_items = [str(x) for x in saved_state.get("memory", []) or []]
+                        self._context_skills_items = [str(x) for x in saved_state.get("skills", []) or []]
+                    else:
+                        _, _, mem_items, skill_items = self._dynamic_blocks()
+                        self._context_memory_items = mem_items
+                        self._context_skills_items = skill_items
+                    self.system_prompt = saved_system
+                else:
+                    self.messages = conversation
+                    self._rebuild_system_prompt()
             else:
                 self._refresh_system_prompt()
         except Exception as exc:  # noqa: BLE001 - corrupted session must not block startup
@@ -169,10 +193,20 @@ class Agent:
             import os as _os
 
             self.session_path.parent.mkdir(parents=True, exist_ok=True)
+            system_content = ""
+            if self.messages and self.messages[0].get("role") == "system":
+                system_content = str(self.messages[0].get("content") or "")
             payload = {
                 "version": 1,
                 "saved_at": datetime.now().isoformat(timespec="seconds"),
+                "session_id": self.session_id,
+                "prompt_version": APP_VERSION,
+                "system_content": system_content,
                 "compacted_summary": self._compacted_summary,
+                "context_state": {
+                    "memory": list(self._context_memory_items),
+                    "skills": list(self._context_skills_items),
+                },
                 "messages": [m for m in self.messages if m.get("role") != "system"],
             }
             tmp = self.session_path.with_suffix(self.session_path.suffix + ".tmp")
@@ -282,33 +316,111 @@ class Agent:
         return holder.get("result"), "done"
 
     # --- memory / context ----------------------------------------------
-    def _system_content(self) -> str:
-        parts = [self.base_system_prompt.rstrip()]
+    def _dynamic_blocks(self) -> tuple[str, str, list[str], list[str]]:
+        memory_block = ""
+        memory_items: list[str] = []
         if self.memory_store is not None:
             try:
+                memory_items = [str(x) for x in self.memory_store.load()]
                 memory_block = self.memory_store.as_prompt()
             except Exception:  # noqa: BLE001 - memory must never break the agent
+                memory_items = []
                 memory_block = ""
-            if memory_block:
-                parts.append(memory_block)
+        skills_block = ""
+        skill_items: list[str] = []
         if self.skill_store is not None:
             try:
+                skill_items = [str(x) for x in self.skill_store.load()]
                 skills_block = self.skill_store.as_prompt()
             except Exception:  # noqa: BLE001 - skills must never break the agent
+                skill_items = []
                 skills_block = ""
-            if skills_block:
-                parts.append(skills_block)
+        return memory_block, skills_block, memory_items, skill_items
+
+    def _render_system_content(self, memory_block: str, skills_block: str) -> str:
+        parts = [self.base_system_prompt.rstrip()]
+        if memory_block:
+            parts.append(memory_block)
+        if skills_block:
+            parts.append(skills_block)
         if self._compacted_summary:
             parts.append("## Earlier conversation summary (compacted)\n" + self._compacted_summary)
         return "\n\n".join(parts)
 
-    def _refresh_system_prompt(self) -> None:
-        content = self._system_content()
-        self.system_prompt = content
+    def _system_content(self) -> str:
+        memory_block, skills_block, _, _ = self._dynamic_blocks()
+        return self._render_system_content(memory_block, skills_block)
+
+    def _rebuild_system_prompt(self) -> None:
+        """Rebuild the leading system message (only at start, reset, adopt change or compaction)."""
+        memory_block, skills_block, memory_items, skill_items = self._dynamic_blocks()
+        content = self._render_system_content(memory_block, skills_block)
         if self.messages and self.messages[0].get("role") == "system":
             self.messages[0]["content"] = content
         else:
             self.messages.insert(0, {"role": "system", "content": content})
+        self._context_memory_items = memory_items
+        self._context_skills_items = skill_items
+        self.system_prompt = content
+
+    def _refresh_system_prompt(self, *, rebuild: bool = False) -> None:
+        """Keep the prompt-cache prefix stable: dynamic memory/skills changes append updates."""
+        if rebuild or not self.messages or self.messages[0].get("role") != "system":
+            self._rebuild_system_prompt()
+            return
+        memory_block, skills_block, memory_items, skill_items = self._dynamic_blocks()
+        old_memory = list(self._context_memory_items)
+        old_skills = list(self._context_skills_items)
+        if memory_items == old_memory and skill_items == old_skills:
+            self.system_prompt = str(self.messages[0].get("content") or "")
+            return
+        added_memory = [item for item in memory_items if item not in old_memory]
+        added_skills = [item for item in skill_items if item not in old_skills]
+        removed_memory = [item for item in old_memory if item not in memory_items]
+        removed_skills = [item for item in old_skills if item not in skill_items]
+        if not removed_memory and not removed_skills:
+            lines = [
+                "[MyDive context update — new persistent context additions; follow these together with the system prompt]"
+            ]
+            if added_memory:
+                lines.append("## Saved memory additions (persistent)")
+                lines.extend(f"- {item}" for item in added_memory)
+            if added_skills:
+                lines.append("## Learned general skills additions (reusable)")
+                lines.extend(f"- {item}" for item in added_skills)
+            if len(lines) > 1:
+                self.messages.append({"role": "user", "content": "\n".join(lines)})
+        else:
+            lines = [
+                "[MyDive context update — persistent memory/learned skills changed; this replaces the earlier Saved memory and Learned general skills sections in the system prompt]"
+            ]
+            lines.append(memory_block if memory_block else "## Saved memory (persistent)\n(empty)")
+            lines.append(skills_block if skills_block else "## Learned general skills (reusable)\n(empty)")
+            self.messages.append({"role": "user", "content": "\n\n".join(lines)})
+        self._context_memory_items = memory_items
+        self._context_skills_items = skill_items
+        self.system_prompt = str(self.messages[0].get("content") or "")
+
+    def _auxiliary_session_id(self, purpose: str) -> str:
+        """Separate cache-affinity key for utility LLM calls (compaction/skill extraction)."""
+        base = str(self.session_id or "").strip() or "mydive"
+        suffix = f"-{purpose}"
+        limit = 128 - len(suffix)
+        return base[:limit] + suffix
+
+    def _record_llm_usage(self, response: LLMResponse) -> None:
+        usage = dict(getattr(response, "usage", {}) or {})
+        self._last_llm_usage = usage
+        if not usage:
+            return
+        prompt = int(usage.get("prompt_tokens") or 0)
+        cached = int(usage.get("cached_tokens") or 0)
+        if prompt:
+            percent = int(round((cached / prompt) * 100)) if prompt else 0
+            print(
+                f"[llm] prompt={prompt} cached={cached} input={max(0, prompt - cached)} cache_hit={percent}%",
+                flush=True,
+            )
 
     def _update_context_usage(self) -> int:
         try:
@@ -380,11 +492,6 @@ class Agent:
             parts.append("Previous summary:\n" + self._compacted_summary)
         parts.extend(render_message_for_summary(m) for m in older)
         transcript = "\n".join(parts)
-        max_chars = max(2000, int(self.context_window_tokens * 0.45 * 2.5))
-        if len(transcript) > max_chars:
-            head = int(max_chars * 0.6)
-            tail = int(max_chars * 0.35)
-            transcript = transcript[:head] + "\n...[truncated]...\n" + transcript[-tail:]
 
         summary = ""
         try:
@@ -398,16 +505,17 @@ class Agent:
                 [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": "Summarize the earlier conversation:\n\n" + transcript},
-                ]
+                ],
+                session_id=self._auxiliary_session_id("compact"),
             )
             summary = (response.content or "").strip()
         except Exception as exc:  # noqa: BLE001 - compaction must never crash a session
             logger.warning("context compaction summarization failed: %s", exc)
         if not summary:
-            summary = "(Automatic summary unavailable; earlier messages were dropped.)\n" + transcript[:2000]
+            summary = "(Automatic summary unavailable; earlier messages were kept in the fallback transcript.)\n" + transcript
         self._compacted_summary = summary
         self.messages = [self.messages[0]] + recent
-        self._refresh_system_prompt()
+        self._rebuild_system_prompt()
         self._update_context_usage()
         self.save_session()
         message = (
@@ -425,10 +533,19 @@ class Agent:
 
     def adopt_session(self, other: "Agent") -> None:
         """Copy conversation state from another agent (e.g. after a settings reload)."""
-        self.messages = [self.messages[0]] + list(other.messages[1:])
+        new_base = self.base_system_prompt
+        old_base = other.base_system_prompt
+        self.base_system_prompt = old_base
+        self.messages = [dict(other.messages[0])] + list(other.messages[1:])
+        self.session_id = other.session_id
         self._compacted_summary = other._compacted_summary
         self.last_context_tokens = other.last_context_tokens
-        self._refresh_system_prompt()
+        self._context_memory_items = list(other._context_memory_items)
+        self._context_skills_items = list(other._context_skills_items)
+        self.system_prompt = str(self.messages[0].get("content") or "")
+        if new_base != old_base:
+            self.base_system_prompt = new_base
+            self._rebuild_system_prompt()
         self._update_context_usage()
         self.save_session()
 
@@ -436,7 +553,8 @@ class Agent:
         with self._run_lock:
             self._clear_control()
             self._compacted_summary = ""
-            self.messages = [{"role": "system", "content": self._system_content()}]
+            self.messages = []
+            self._rebuild_system_prompt()
             self._update_context_usage()
             self.save_session()
 
@@ -480,11 +598,11 @@ class Agent:
         """Extract at most one abstract reusable skill from a completed task in the background."""
         if self.skill_store is None:
             return
-        task = " ".join(str(user_text or "").split())[:1200]
-        outcome = " ".join(str(answer_text or "").split())[:800]
+        task = " ".join(str(user_text or "").split())
+        outcome = " ".join(str(answer_text or "").split())
         tools_text = ", ".join(sorted(set(tool_names))) or "(none)"
         store = self.skill_store
-        session_id = self.session_id
+        session_id = self._auxiliary_session_id("skill")
 
         def worker() -> None:
             try:
@@ -512,8 +630,6 @@ class Agent:
                 content = " ".join(str(response.content or "").split()).strip().strip("\"'")
                 if not content or content.upper() in {"NONE", "NO", "N/A", "(NONE)"} or len(content) < 8:
                     return
-                if len(content) > 360:
-                    content = content[:360].rsplit(" ", 1)[0]
                 store.save(content)
                 logger.info("auto-learned general skill: %s", content)
             except Exception as exc:  # noqa: BLE001 - learning must never break tasks
@@ -532,6 +648,7 @@ class Agent:
 
     def _run_impl(self, user_text: str) -> str:
         self._clear_control()
+        self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_text})
         tools_used: list[str] = []
 
@@ -556,6 +673,8 @@ class Agent:
                     session_id=self.session_id,
                 )
             )
+            if status != "interrupt":
+                self._record_llm_usage(response)
             if status == "interrupt":
                 self._interrupt_event.clear()
                 continue

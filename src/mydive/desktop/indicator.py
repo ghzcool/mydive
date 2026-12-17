@@ -38,7 +38,7 @@ class IndicatorWindow(QWidget):
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip(
             "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
-            "кнопки справа: журнал и стоп"
+            "счётчик действий открывает журнал; кнопка справа — стоп"
         )
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
@@ -270,10 +270,16 @@ class IndicatorWindow(QWidget):
         top = (self.height() - 6.0 - size) / 2.0
         return QRectF(self.width() - 8.0 - size, top, size, size)
 
-    def log_button_rect(self) -> QRectF:
+    def actions_badge_rect(self) -> QRectF | None:
+        """Clickable used/total action counter that opens the journal."""
+        text = self.actions_text()
+        if not text:
+            return None
         stop = self.stop_button_rect()
-        size = 20.0
-        return QRectF(stop.left() - 4.0 - size, stop.top(), size, size)
+        font = QFont("Segoe UI", 8)
+        metrics = QFontMetrics(font)
+        badge_w = metrics.horizontalAdvance(text) + 12.0
+        return QRectF(stop.left() - 6.0 - badge_w, stop.top() + 1.0, badge_w, 18.0)
 
     # --- painting -------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -324,20 +330,12 @@ class IndicatorWindow(QWidget):
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
         actions_text = self.actions_text()
-        log_rect = self.log_button_rect()
         stop_rect = self.stop_button_rect()
-        badge_left_limit = log_rect.left() - 6.0
-        if actions_text:
+        badge_rect = self.actions_badge_rect()
+        badge_left_limit = badge_rect.left() - 4.0 if badge_rect is not None else stop_rect.left() - 6.0
+        if actions_text and badge_rect is not None:
             actions_font = QFont("Segoe UI", 8)
             painter.setFont(actions_font)
-            actions_metrics = QFontMetrics(actions_font)
-            badge_w = actions_metrics.horizontalAdvance(actions_text) + 12.0
-            badge_rect = QRectF(
-                badge_left_limit - badge_w,
-                stop_rect.top() + 1.0,
-                badge_w,
-                18.0,
-            )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 28))
             painter.drawRoundedRect(badge_rect, 7.0, 7.0)
@@ -346,18 +344,6 @@ class IndicatorWindow(QWidget):
                 badge_rect,
                 int(Qt.AlignmentFlag.AlignCenter),
                 actions_text,
-            )
-            badge_left_limit = badge_rect.left() - 4.0
-        # Journal button (list icon)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 26))
-        painter.drawRoundedRect(log_rect, 6.0, 6.0)
-        line_pen = QPen(QColor("#D5DEE8"), 1.3)
-        painter.setPen(line_pen)
-        for offset in (6.5, 10.0, 13.5):
-            painter.drawLine(
-                QPointF(log_rect.left() + 5.0, log_rect.top() + offset),
-                QPointF(log_rect.right() - 5.0, log_rect.top() + offset),
             )
         # Stop button (filled square)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -417,7 +403,8 @@ class IndicatorWindow(QWidget):
                 self.stop_requested.emit()
                 event.accept()
                 return
-            if self.log_button_rect().contains(pos):
+            badge = self.actions_badge_rect()
+            if badge is not None and badge.contains(pos):
                 self.log_requested.emit()
                 event.accept()
                 return

@@ -548,11 +548,16 @@ class DesktopController(QObject):
             self.bridge.notification.emit(f"{task.title}: {answer}"[:300])
             if task.speak and answer:
                 try:
-                    from ..audio.player import AudioPlayer
-                    from ..tts import create_tts
+                    service = getattr(self, "service", None)
+                    spoke = False
+                    if service is not None and hasattr(service, "speak_async"):
+                        spoke = bool(service.speak_async(answer, force=True))
+                    if not spoke:
+                        from ..audio.player import AudioPlayer
+                        from ..tts import create_tts
 
-                    wav = create_tts(cfg).synthesize(answer)
-                    AudioPlayer(cfg.section("audio")).play_wav_bytes(wav)
+                        wav = create_tts(cfg).synthesize(answer)
+                        AudioPlayer(cfg.section("audio")).play_wav_bytes(wav)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[automation] TTS error: {exc}", flush=True)
         except Exception:  # noqa: BLE001
@@ -1071,6 +1076,7 @@ class DesktopController(QObject):
                 self._log_window.set_context(self._context_used, self._context_limit, self._context_ratio)
             self._log_window.clear_context_requested.connect(self.clear_context)
             self._log_window.compact_context_requested.connect(self.compact_context)
+        self._log_window.tabs.setCurrentIndex(1)
         self._log_window.show()
         self._log_window.raise_()
         self._log_window.activateWindow()

@@ -121,3 +121,34 @@ def test_factory_dotted_custom(monkeypatch):
         __import__("pathlib").Path("."),
     )
     assert isinstance(create_llm(cfg), LocalLLM)
+
+
+def test_opencode_usage_extracts_cached_tokens():
+    import os
+
+    os.environ["OPENCODE_TEST_KEY"] = "secret"
+    try:
+        llm = OpenCodeLLM(
+            {"base_url": "https://x.invalid/v1", "model": "m", "api_key_env": "OPENCODE_TEST_KEY"}
+        )
+    finally:
+        os.environ.pop("OPENCODE_TEST_KEY", None)
+    usage = SimpleNamespace(
+        model_dump=lambda: {
+            "prompt_tokens": 3338,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 3200},
+            "opencode": {"tokens": {"input": 138, "output": 5, "cache_read": 3200}},
+        }
+    )
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+        usage=usage,
+    )
+    llm.client = FakeClient(response)
+    result = llm.complete([{"role": "user", "content": "hi"}], session_id="stable-session")
+    assert result.content == "ok"
+    assert result.usage["prompt_tokens"] == 3338
+    assert result.usage["cached_tokens"] == 3200
+    assert result.usage["completion_tokens"] == 5
+    assert llm.client.chat.completions.kwargs["extra_headers"] == {"x-opencode-session": "stable-session"}

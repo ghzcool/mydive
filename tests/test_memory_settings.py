@@ -91,17 +91,22 @@ def test_agent_injects_memory_and_updates_after_save(tmp_path: Path):
     memory_tool = MemoryTool({"_root": str(tmp_path), "path": "memory.md"})
     registry.register(memory_tool)
     agent = Agent(llm, registry, memory_store=store)
-    assert "Пользователя зовут Павел" in agent.messages[0]["content"]
+    initial_system = agent.messages[0]["content"]
+    assert "Пользователя зовут Павел" in initial_system
     assert agent.run("Привет") == "Привет, Павел!"
-    # Save new preference via tool and verify it is injected on the next LLM step.
+    # Save new preference via tool and verify it is injected on the next LLM step
+    # as an append-only context update (the cached system prefix stays byte-identical).
     llm.responses = [
         LLMResponse(tool_calls=[ToolCall(id="m1", name="memory", arguments={"action": "save", "content": "Говори от имени женского персонажа"})]),
         LLMResponse(content="Запомнила."),
     ]
     assert agent.run("Говори от имени женского персонажа") == "Запомнила."
-    system_prompt = llm.calls[-1][0]["content"]
-    assert "Говори от имени женского персонажа" in system_prompt
-    assert "Пользователя зовут Павел" in system_prompt
+    last_call = llm.calls[-1]
+    assert last_call[0]["content"] == initial_system
+    assert "Пользователя зовут Павел" in last_call[0]["content"]
+    appended = "\n".join(str(m.get("content") or "") for m in last_call[1:])
+    assert "Говори от имени женского персонажа" in appended
+    assert "Saved memory additions" in appended
 
 
 # --- context fill / compaction -----------------------------------------

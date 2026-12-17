@@ -720,7 +720,7 @@ wheels = [
 
 [[package]]
 name = "mydive"
-version = "0.1.17"
+version = "0.1.18"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

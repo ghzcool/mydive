@@ -27,6 +27,49 @@ def _content_to_text(content: Any) -> str:
     return str(content)
 
 
+def _extract_usage(usage: Any) -> dict[str, Any]:
+    """Normalize prompt-cache usage fields from OpenAI-compatible providers."""
+    if usage is None:
+        return {}
+    data: dict[str, Any] = {}
+    if isinstance(usage, dict):
+        data = dict(usage)
+    elif hasattr(usage, "model_dump"):
+        try:
+            dumped = usage.model_dump()
+            if isinstance(dumped, dict):
+                data = dict(dumped)
+        except Exception:  # noqa: BLE001 - usage parsing must not break completions
+            data = {}
+    if not data:
+        return {}
+    prompt = data.get("prompt_tokens")
+    if prompt is None:
+        prompt = data.get("input_tokens")
+    completion = data.get("completion_tokens")
+    if completion is None:
+        completion = data.get("output_tokens")
+    details = data.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = data.get("cache_read_input_tokens")
+    opencode = data.get("opencode")
+    if isinstance(opencode, dict):
+        tokens = opencode.get("tokens")
+        if isinstance(tokens, dict):
+            if cached is None:
+                cached = tokens.get("cache_read")
+            if prompt is None:
+                prompt = int(tokens.get("input") or 0) + int(tokens.get("cache_read") or 0)
+    normalized = dict(data)
+    if prompt is not None:
+        normalized["prompt_tokens"] = int(prompt or 0)
+    if completion is not None:
+        normalized["completion_tokens"] = int(completion or 0)
+    normalized["cached_tokens"] = int(cached or 0)
+    return normalized
+
+
 class OpenAICompatibleLLM(LLMClient):
     """LLM client backed by the OpenAI SDK and any Chat Completions endpoint."""
 
@@ -91,8 +134,9 @@ class OpenAICompatibleLLM(LLMClient):
             kwargs["extra_headers"] = {self.session_header: session_id}
 
         response = self.client.chat.completions.create(**kwargs)
+        usage = _extract_usage(getattr(response, "usage", None))
         if not response.choices:
-            return LLMResponse(content="", tool_calls=[], raw=response)
+            return LLMResponse(content="", tool_calls=[], raw=response, usage=usage)
         message = response.choices[0].message
         content = _content_to_text(getattr(message, "content", None))
 
@@ -112,4 +156,4 @@ class OpenAICompatibleLLM(LLMClient):
                 args = {"value": args}
             calls.append(ToolCall(id=str(tc.id), name=str(tc.function.name), arguments=args))
 
-        return LLMResponse(content=content, tool_calls=calls, raw=response)
+        return LLMResponse(content=content, tool_calls=calls, raw=response, usage=usage)

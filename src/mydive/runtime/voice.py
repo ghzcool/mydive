@@ -317,6 +317,14 @@ class VoiceAssistant:
         self._voice_input_lock = threading.Lock()
         self._voice_input_depth = 0
         self._voice_input_event = threading.Event()
+        self._last_mic_activity_at = 0.0
+        self._rms_threshold = float(self.audio_options.get("rms_threshold", 0.02))
+        self._voice_activity_quiet_s = max(
+            0.0, float(self.audio_options.get("voice_activity_quiet_s", 0.45))
+        )
+        self._parent_event_quiet_s = max(
+            0.0, float(self.audio_options.get("parent_event_quiet_s", self._voice_activity_quiet_s))
+        )
         self.reload_requested = False
         self.sample_rate = int(self.audio_options.get("sample_rate", 16000))
         self._speak_lock = threading.Lock()
@@ -381,7 +389,9 @@ class VoiceAssistant:
                                 self.wake.reset()
                             except Exception:  # noqa: BLE001
                                 pass
-                    return self.mic.read_chunk()
+                    chunk = self.mic.read_chunk()
+                    self._note_mic_chunk(chunk)
+                    return chunk
             except Exception as exc:  # noqa: BLE001 - recover from stale/broken input streams
                 last_exc = exc
                 print(
@@ -444,6 +454,10 @@ class VoiceAssistant:
             return
         with self._parent_events_lock:
             self._parent_events.append(message)
+
+    def _has_parent_events(self) -> bool:
+        with self._parent_events_lock:
+            return bool(self._parent_events)
 
     def _take_parent_events(self) -> str | None:
         with self._parent_events_lock:
@@ -742,6 +756,20 @@ class VoiceAssistant:
         if self.speak_replies and self._wait_for_voice_input_idle():
             self._speak(text)
 
+    def speak_when_idle(self, text: str, *, force: bool = False) -> bool:
+        """Speak background/automation text only after active user voice input is finished."""
+        message = " ".join(str(text or "").split()).strip()
+        if not message:
+            return False
+        if not force and not self.speak_replies:
+            return False
+        if not self._continue():
+            return False
+        if not self._wait_for_voice_input_idle():
+            return False
+        self._speak(message, cancel_event=self._stop_task_event)
+        return True
+
     def _make_endpointer(self) -> Endpointer:
         opts = self.audio_options
         return Endpointer(
@@ -1002,6 +1030,17 @@ class VoiceAssistant:
                 return True
         return True
 
+    def _note_mic_chunk(self, chunk: bytes) -> None:
+        try:
+            pcm = pcm16_to_float32(chunk)
+            if not len(pcm):
+                return
+            rms = float((pcm * pcm).mean()) ** 0.5
+            if rms >= self._rms_threshold:
+                self._last_mic_activity_at = time.monotonic()
+        except Exception:  # noqa: BLE001 - energy tracking must never break recording
+            pass
+
     def _begin_voice_input(self) -> None:
         with self._voice_input_lock:
             self._voice_input_depth += 1
@@ -1013,16 +1052,23 @@ class VoiceAssistant:
             if self._voice_input_depth == 0:
                 self._voice_input_event.clear()
 
-    def _wait_for_voice_input_idle(self, timeout: float | None = None) -> bool:
-        """Wait while the user is actively speaking a command/question; never interrupt voice input."""
+    def _wait_for_voice_input_idle(
+        self, timeout: float | None = None, quiet_s: float | None = None
+    ) -> bool:
+        """Wait while the user is speaking/recording a command or question; never interrupt input."""
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
-        while self._voice_input_event.is_set():
+        quiet = self._voice_activity_quiet_s if quiet_s is None else max(0.0, float(quiet_s))
+        while True:
+            active = self._voice_input_event.is_set() or self._user_interaction_active.is_set()
+            if not active and quiet > 0:
+                active = (time.monotonic() - self._last_mic_activity_at) < quiet
+            if not active:
+                return True
             if not self._continue() or self._stop_task_event.is_set():
                 return False
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             time.sleep(0.02)
-        return True
 
     def _record_command_open_mic(
         self,
@@ -1052,6 +1098,15 @@ class VoiceAssistant:
             self._end_voice_input()
 
     def _capture_command_after_wake(self, extra_continue: Callable[[], bool] | None = None) -> str:
+        self._begin_voice_input()
+        try:
+            return self._capture_command_after_wake_inner(extra_continue)
+        finally:
+            self._end_voice_input()
+
+    def _capture_command_after_wake_inner(
+        self, extra_continue: Callable[[], bool] | None = None
+    ) -> str:
         """Record a command after the wake word, tolerating pauses and wake-word-only fragments.
 
         The wake detector may fire while the wake word is still being spoken, so the first
@@ -1373,22 +1428,16 @@ class VoiceAssistant:
     # --- main loop ------------------------------------------------------
     def _listen_command(self) -> str:
         """Wait for the wake word and record/transcribe the following command."""
-        event = self._take_parent_events()
-        if event is not None:
-            self._emit_ready_once()
-            return PARENT_EVENT_MARK + event
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
         self._open_mic()
         self._flush_mic()
         self.wake.reset()
         self._emit_ready_once()
+        parent_pending_since: float | None = None
         while True:
             if not self._continue():
                 return ""
-            event = self._take_parent_events()
-            if event is not None:
-                return PARENT_EVENT_MARK + event
             chunk = self._read_chunk()
             if self._is_screen_locked():
                 continue
@@ -1399,6 +1448,19 @@ class VoiceAssistant:
                 # Interrupt background notification speech if it was playing.
                 self._stop_playback()
                 break
+            if self._has_parent_events():
+                if parent_pending_since is None:
+                    parent_pending_since = time.monotonic()
+                quiet_since = max(parent_pending_since, self._last_mic_activity_at)
+                if time.monotonic() - quiet_since >= self._parent_event_quiet_s:
+                    event = self._take_parent_events()
+                    if event is not None:
+                        return PARENT_EVENT_MARK + event
+                    parent_pending_since = None
+                else:
+                    time.sleep(0.01)
+            else:
+                parent_pending_since = None
         print("[voice] wake word detected; listening for command...", flush=True)
         text = self._capture_command_after_wake()
         if not text:
