@@ -35,6 +35,7 @@ def build_agent(
     compact_at_ratio: float | None = None,
     session_path: str | Path | None = None,
     emergency_callback: Any = None,
+    state_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
@@ -48,6 +49,7 @@ def build_agent(
         child_manager=child_manager,
         webui_server=webui_server,
         emergency_callback=emergency_callback,
+        state_provider=state_provider,
     )
     images_enabled = bool(cfg.get("images.enabled", True))
     system_prompt = default_system_prompt(images_enabled=images_enabled)

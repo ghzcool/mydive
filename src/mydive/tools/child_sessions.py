@@ -86,6 +86,30 @@ class ChildSessionsTool(Tool):
         super().__init__(options)
         self._manager = self.options.get("_child_manager")
 
+    @staticmethod
+    def _session_summary(info: dict[str, Any], *, include_reused: bool = False) -> dict[str, Any]:
+        """Compact session status for tool output (no task/history payloads)."""
+        keys = (
+            "session_id",
+            "id",
+            "name",
+            "role",
+            "state",
+            "running",
+            "allowed_tools",
+            "task_count",
+            "current_tool",
+            "last_error",
+            "last_used_at",
+            "messages",
+        )
+        summary = {key: info[key] for key in keys if key in info}
+        if include_reused and "reused" in info:
+            summary["reused"] = bool(info["reused"])
+        if "cancelled" in info:
+            summary["cancelled"] = bool(info["cancelled"])
+        return summary
+
     def _get_manager(self):
         if self._manager is not None:
             return self._manager
@@ -123,10 +147,16 @@ class ChildSessionsTool(Tool):
                 notify_parent=bool(kwargs.get("notify_parent", True)),
                 reuse=bool(kwargs.get("reuse", True)),
             )
-            return ToolResult(text=json.dumps(result, ensure_ascii=False))
+            return ToolResult(
+                text=json.dumps(
+                    self._session_summary(result, include_reused=True),
+                    ensure_ascii=False,
+                )
+            )
         if op in {"list", "list_active"}:
             sessions = manager.list_active_sessions() if op == "list_active" else manager.list_sessions()
-            return ToolResult(text=json.dumps(sessions, ensure_ascii=False, indent=2))
+            summaries = [self._session_summary(item) for item in sessions]
+            return ToolResult(text=json.dumps(summaries, ensure_ascii=False, indent=2))
         if op == "cancel_all":
             result = manager.cancel_all()
             return ToolResult(text=json.dumps(result, ensure_ascii=False))
@@ -143,7 +173,7 @@ class ChildSessionsTool(Tool):
             info = manager.cancel_session(
                 str(kwargs.get("session_id") or kwargs.get("id") or "")
             )
-            return ToolResult(text=json.dumps(info, ensure_ascii=False))
+            return ToolResult(text=json.dumps(self._session_summary(info), ensure_ascii=False))
         if op in {"delete", "remove"}:
             result = manager.delete_session(
                 str(kwargs.get("session_id") or kwargs.get("id") or "")

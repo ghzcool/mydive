@@ -289,3 +289,25 @@ def test_prompt_and_tool_require_immediate_reusable_child_delegation():
     assert "similar follow-up tasks continue in the same worker" in desc
     assert "REUSED" in desc
     assert "reused" in CHILD_SYSTEM_PROMPT
+
+
+def test_child_sessions_tool_responses_are_compact(tmp_path: Path, monkeypatch):
+    llm = EchoLLM()
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    manager = ChildSessionManager(_cfg(tmp_path))
+    tool = ChildSessionsTool({"_child_manager": manager})
+    long_task = "\n".join(f"step {i}: do something detailed" for i in range(80))
+    try:
+        started = json.loads(tool.run(action="start", task=long_task, tools=["memory"], role="memory-worker").text)
+        assert started["session_id"] == "child-1" and started["state"] == "running"
+        assert started["reused"] is False
+        for forbidden in ("last_task", "last_result", "current_task", "step 1:"):
+            assert forbidden not in started
+            assert forbidden not in json.dumps(started)
+        _wait_idle(manager, "child-1")
+        listed = json.loads(tool.run(action="list").text)
+        assert listed and listed[0]["session_id"] == "child-1"
+        serialized = json.dumps(listed)
+        assert "last_task" not in serialized and "last_result" not in serialized and "step 1:" not in serialized
+    finally:
+        manager.close()

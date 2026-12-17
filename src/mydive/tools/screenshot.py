@@ -123,6 +123,10 @@ class ScreenshotTool(Tool):
                 "maxItems": 4,
                 "description": "Optional capture region [x, y, width, height] in screen pixels.",
             },
+            "window": {
+                "type": "string",
+                "description": "Optional window title substring; captures that window's rectangle instead of monitor/region.",
+            },
             "max_width": {
                 "type": "integer",
                 "description": "Maximum width of the returned image in pixels (0 = original, no resize).",
@@ -228,13 +232,21 @@ class ScreenshotTool(Tool):
         max_width: int | None = None,
         grid: bool | None = None,
         crosshair: bool | None = None,
+        window: str | None = None,
     ) -> ToolResult:
         import mss
         from PIL import Image
 
         with mss.mss() as sct:
             monitors = sct.monitors
-            if region is not None:
+            if window:
+                if region is not None:
+                    raise ValueError("provide either window or region, not both")
+                from .windows import get_window_rect
+
+                wx, wy, ww, wh = get_window_rect(str(window))
+                bbox = {"left": wx, "top": wy, "width": ww, "height": wh}
+            elif region is not None:
                 if len(region) != 4:
                     raise ValueError("region must be [x, y, width, height]")
                 x, y, w, h = (int(v) for v in region)
@@ -344,6 +356,10 @@ class ScreenshotAreaTool(ScreenshotTool):
             "y": {"type": "integer", "description": "Capture area top Y in original screen pixels."},
             "width": {"type": "integer", "description": "Capture area width in original screen pixels (positive)."},
             "height": {"type": "integer", "description": "Capture area height in original screen pixels (positive)."},
+            "window": {
+                "type": "string",
+                "description": "Window title substring; captures the full window rectangle (x/y/width/height optional).",
+            },
             "grid": {
                 "type": "boolean",
                 "description": "Overlay a faint translucent pink coordinate grid (step 100 screen px) with edge labels.",
@@ -353,7 +369,7 @@ class ScreenshotAreaTool(ScreenshotTool):
                 "description": "Overlay a crosshair at the current cursor position (even if cursor is hidden).",
             },
         },
-        "required": ["x", "y", "width", "height"],
+        "required": [],
     }
 
     def __init__(self, options: dict[str, Any] | None = None):
@@ -362,20 +378,30 @@ class ScreenshotAreaTool(ScreenshotTool):
 
     def run(
         self,
-        x: int,
-        y: int,
-        width: int,
-        height: int,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
         grid: bool | None = None,
         crosshair: bool | None = None,
+        window: str | None = None,
     ) -> ToolResult:
         import mss
         from PIL import Image
 
-        left = int(x)
-        top = int(y)
-        w = int(width)
-        h = int(height)
+        window_title = ""
+        if window:
+            from .windows import get_window_rect
+
+            left, top, w, h = get_window_rect(str(window))
+            window_title = str(window)
+        else:
+            if x is None or y is None or width is None or height is None:
+                raise ValueError("provide x, y, width, height or a window title")
+            left = int(x)
+            top = int(y)
+            w = int(width)
+            h = int(height)
         if w <= 0 or h <= 0:
             raise ValueError("area width and height must be positive")
         with mss.mss() as sct:
@@ -430,8 +456,9 @@ class ScreenshotAreaTool(ScreenshotTool):
                 )
             else:
                 cursor_text = f"screen ({cx},{cy}), outside captured area"
+        window_note = f"window={window_title!r}; " if window_title else ""
         text = (
-            f"Native-resolution area screenshot: captured area {ret_w}x{ret_h} px at screen origin "
+            f"Native-resolution area screenshot: {window_note}captured area {ret_w}x{ret_h} px at screen origin "
             f"({left},{top}); full screen {primary_w}x{primary_h} px (monitors: {monitor_sizes or 'n/a'}); "
             f"returned screenshot {ret_w}x{ret_h} px at native 1:1 resolution (no resize); "
             "coordinate scale factor screen/screenshot = 1.0000 x 1.0000 "

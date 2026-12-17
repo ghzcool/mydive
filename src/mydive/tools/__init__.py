@@ -12,11 +12,13 @@ from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
 from .child_sessions import ChildSessionsTool
 from .emergency import EmergencyTool
+from .file_tools import EditFileTool, ReadFileTool, SearchFilesTool, WriteFileTool
 from .ffmpeg import FFmpegTool
 from .imagegen import ImagegenTool
 from .imagemagick import ImageMagickTool
 from .input_queue import InputQueueTool
 from .keyboard import KeyboardTool
+from .logs import LogsTool
 from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
@@ -26,6 +28,7 @@ from .settings import SettingsTool
 from .shell import ShellTool
 from .skills import SkillsTool
 from .speak import SpeakTool
+from .state import StateTool
 from .sync import SyncTool
 from .system import SystemTool
 from .webui import WebUITool
@@ -46,6 +49,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "ffmpeg": FFmpegTool,
     "overlay": OverlayTool,
     "speak": SpeakTool,
+    "state": StateTool,
     "memory": MemoryTool,
     "skills": SkillsTool,
     "settings": SettingsTool,
@@ -57,6 +61,11 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "webui": WebUITool,
     "sync": SyncTool,
     "emergency": EmergencyTool,
+    "read_file": ReadFileTool,
+    "write_file": WriteFileTool,
+    "edit_file": EditFileTool,
+    "search_files": SearchFilesTool,
+    "logs": LogsTool,
 }
 
 
@@ -71,6 +80,7 @@ def build_default_registry(
     child_manager: Any = None,
     webui_server: Any = None,
     emergency_callback: Any = None,
+    state_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     screen_map = ScreenMapping()
@@ -133,6 +143,8 @@ def build_default_registry(
             options["_cfg"] = cfg
             if emergency_callback is not None:
                 options["_emergency_action"] = emergency_callback
+        if name == "state" and state_provider is not None:
+            options["_state_provider"] = state_provider
         registry.register(cls(options))
     return registry
 

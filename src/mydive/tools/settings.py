@@ -178,6 +178,11 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "audio.block_ms": _int_range(20, 500),
     "audio.pre_roll_ms": _int_range(0, 2000),
     # Tools
+    "tools.shell.shell": _enum("powershell", "cmd"),
+    "tools.shell.encoding": _nonempty_str,
+    "tools.shell.log_dir": _nonempty_str,
+    "tools.shell.timeout_s": _int_range(1, 3600),
+    "tools.shell.max_output_chars": _int_range(100, 200000),
     "tools.screenshot.max_width": _int_range(0, 10000),
     "tools.screenshot.grid": _bool,
     "tools.screenshot.crosshair": _bool,

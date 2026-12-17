@@ -18,6 +18,7 @@ from ..audio.wav import pcm16_to_float32
 from ..config import Config
 from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
+from ..speech import get_speech_coordinator
 from ..stt import create_stt
 from ..tools.base import ToolResult
 from ..tts import create_tts
@@ -459,6 +460,10 @@ class VoiceAssistant:
         with self._parent_events_lock:
             return bool(self._parent_events)
 
+    def parent_event_count(self) -> int:
+        with self._parent_events_lock:
+            return len(self._parent_events)
+
     def _take_parent_events(self) -> str | None:
         with self._parent_events_lock:
             if not self._parent_events:
@@ -524,52 +529,78 @@ class VoiceAssistant:
         thread.start()
         return result_queue, thread
 
-    def _speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
+    def _speak(
+        self,
+        text: str,
+        cancel_event: threading.Event | None = None,
+        *,
+        owner: str = "voice",
+        recent_window_s: float | None = None,
+    ) -> bool:
         chunks = self._speech_chunks(text)
         if not chunks:
-            return
-        if len(chunks) == 1:
+            return False
+        coordinator = get_speech_coordinator()
+        lease, reason = coordinator.acquire(
+            text,
+            owner=owner,
+            cancel_event=cancel_event,
+            recent_window_s=recent_window_s,
+        )
+        if lease is None:
+            print(f"[speech] skipped ({reason}) owner={owner}: {str(text)[:100]}", flush=True)
+            return False
+        completed = False
+        try:
+            if len(chunks) == 1:
+                try:
+                    with self._speak_lock:
+                        wav = self.tts.synthesize(chunks[0])
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
+                        begin = getattr(self.player, "begin", None)
+                        if callable(begin):
+                            begin()
+                        self.player.play_wav_bytes(wav)
+                    completed = not (cancel_event is not None and cancel_event.is_set())
+                    return completed
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    return False
+            synth_cancel = threading.Event()
+            result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
             try:
                 with self._speak_lock:
-                    wav = self.tts.synthesize(chunks[0])
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
                     begin = getattr(self.player, "begin", None)
                     if callable(begin):
                         begin()
-                    self.player.play_wav_bytes(wav)
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        try:
+                            item = result_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            if not synth_thread.is_alive():
+                                break
+                            continue
+                        if item is None:
+                            break
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        # play_wav_bytes blocks until this chunk has finished playing,
+                        # so the next chunk never overlaps the current one.
+                        self.player.play_wav_bytes(item)
+                completed = not (cancel_event is not None and cancel_event.is_set())
+                return completed
             except Exception as exc:  # noqa: BLE001
                 print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            return
-        synth_cancel = threading.Event()
-        result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
-        try:
-            with self._speak_lock:
-                begin = getattr(self.player, "begin", None)
-                if callable(begin):
-                    begin()
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    try:
-                        item = result_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        if not synth_thread.is_alive():
-                            break
-                        continue
-                    if item is None:
-                        break
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    # play_wav_bytes blocks until this chunk has finished playing,
-                    # so the next chunk never overlaps the current one.
-                    self.player.play_wav_bytes(item)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[voice] TTS error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                return False
+            finally:
+                synth_cancel.set()
+                if synth_thread.is_alive():
+                    synth_thread.join(timeout=0.2)
         finally:
-            synth_cancel.set()
-            if synth_thread.is_alive():
-                synth_thread.join(timeout=0.2)
+            coordinator.release(lease, completed=completed)
 
     def _handle_emergency_command(self, action: str) -> None:
         op = str(action or "").strip().lower()
@@ -767,8 +798,7 @@ class VoiceAssistant:
             return False
         if not self._wait_for_voice_input_idle():
             return False
-        self._speak(message, cancel_event=self._stop_task_event)
-        return True
+        return self._speak(message, cancel_event=self._stop_task_event)
 
     def _make_endpointer(self) -> Endpointer:
         opts = self.audio_options
@@ -830,7 +860,7 @@ class VoiceAssistant:
         try:
             self._set_state("speaking")
             if self.speak_replies:
-                self._speak(question, cancel_event=self._stop_task_event)
+                self._speak(question, cancel_event=self._stop_task_event, recent_window_s=0)
             else:
                 print(question, flush=True)
             if not self._continue() or self._stop_task_event.is_set():
@@ -882,7 +912,7 @@ class VoiceAssistant:
         try:
             self._set_state("speaking")
             if self.speak_replies:
-                self._speak(text, cancel_event=self._stop_task_event)
+                self._speak(text, cancel_event=self._stop_task_event, recent_window_s=0)
             else:
                 print(text, flush=True)
             if not self._continue() or self._stop_task_event.is_set():
@@ -1337,7 +1367,31 @@ class VoiceAssistant:
             return ("stop", cleaned)
         return ("command", cleaned)
 
-    def _speak_interruptible(self, text: str) -> tuple[str, str | None]:
+    def _speak_interruptible(
+        self,
+        text: str,
+        *,
+        owner: str = "voice_answer",
+        recent_window_s: float | None = None,
+    ) -> tuple[str, str | None]:
+        coordinator = get_speech_coordinator()
+        lease, reason = coordinator.acquire(
+            text,
+            owner=owner,
+            recent_window_s=recent_window_s,
+        )
+        if lease is None:
+            print(f"[speech] skipped ({reason}) owner={owner}: {str(text)[:100]}", flush=True)
+            return ("finished", None)
+        completed = False
+        try:
+            outcome, next_text = self._speak_interruptible_inner(text)
+            completed = outcome == "finished"
+            return outcome, next_text
+        finally:
+            coordinator.release(lease, completed=completed)
+
+    def _speak_interruptible_inner(self, text: str) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
 
         Returns (outcome, transcript):
@@ -1570,7 +1624,9 @@ class VoiceAssistant:
                 self._emit_answer(answer)
                 if self.speak_replies and self._continue():
                     self._set_state("speaking")
-                    outcome, next_text = self._speak_interruptible(answer)
+                    outcome, next_text = self._speak_interruptible(
+                        answer, recent_window_s=15.0 if is_parent_event else None
+                    )
                     if outcome == "command" and next_text:
                         cleaned_next = self._strip_wake_prefix(next_text)
                         if not cleaned_next:
@@ -1692,6 +1748,58 @@ def build_voice_assistant(
         else:
             print(f"[announce] {text}", flush=True)
 
+    def state_provider() -> dict[str, Any]:
+        assistant_state = holder.get("assistant")
+        coordinator = get_speech_coordinator().status()
+        active_children: list[dict[str, Any]] = []
+        if child_manager is not None and hasattr(child_manager, "list_active_sessions"):
+            try:
+                active_children = [
+                    {
+                        "session_id": item.get("session_id") or item.get("id"),
+                        "name": item.get("name"),
+                        "role": item.get("role"),
+                        "state": item.get("state"),
+                        "current_tool": item.get("current_tool"),
+                    }
+                    for item in child_manager.list_active_sessions()
+                    if isinstance(item, dict)
+                ]
+            except Exception:  # noqa: BLE001
+                active_children = []
+        if assistant_state is None:
+            return {
+                "state": "starting",
+                "recording_voice_input": False,
+                "pending_child_reports": 0,
+                "child_sessions_running": len(active_children),
+                "active_child_sessions": active_children,
+                "current_tool": "",
+                "speaking": bool(coordinator.get("speaking")),
+                "current_speech": str(coordinator.get("current_text") or ""),
+                "speech_owner": str(coordinator.get("owner") or ""),
+                "speech_queue": int(coordinator.get("queue") or 0),
+            }
+        current_tool = ""
+        agent_obj = getattr(assistant_state, "agent", None)
+        if agent_obj is not None:
+            current_tool = str(getattr(agent_obj, "current_tool_name", "") or "")
+        return {
+            "state": str(getattr(assistant_state, "_state_name", "") or "unknown"),
+            "recording_voice_input": bool(
+                assistant_state._voice_input_event.is_set()
+                or assistant_state._user_interaction_active.is_set()
+            ),
+            "pending_child_reports": assistant_state.parent_event_count(),
+            "child_sessions_running": len(active_children),
+            "active_child_sessions": active_children,
+            "current_tool": current_tool,
+            "speaking": bool(coordinator.get("speaking")),
+            "current_speech": str(coordinator.get("current_text") or ""),
+            "speech_owner": str(coordinator.get("owner") or ""),
+            "speech_queue": int(coordinator.get("queue") or 0),
+        }
+
     audio_options = cfg.section("audio")
     agent = build_agent(
         cfg,
@@ -1709,6 +1817,7 @@ def build_voice_assistant(
         child_manager=child_manager,
         webui_server=webui_server,
         emergency_callback=emergency_callback,
+        state_provider=state_provider,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),

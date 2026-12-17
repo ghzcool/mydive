@@ -2,11 +2,32 @@
 
 from __future__ import annotations
 
+import difflib
+import hashlib
+import re
 from pathlib import Path
 from typing import Callable
 
 HEADER = "# MyDive persistent memory"
 SKILLS_HEADER = "# MyDive learned skills"
+
+
+def entry_id(text: str) -> str:
+    """Stable short id derived from normalized entry text (for list/search/delete/replace)."""
+    norm = " ".join(str(text or "").lower().replace("ё", "е").split())
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
+
+
+def _similar_entries(first: str, second: str) -> bool:
+    a = " ".join(str(first or "").lower().replace("ё", "е").split())
+    b = " ".join(str(second or "").lower().replace("ё", "е").split())
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 12:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
 
 
 class MemoryStore:
@@ -116,6 +137,20 @@ class SkillStore(MemoryStore):
 
     def __init__(self, path: str | Path):
         super().__init__(path, header=SKILLS_HEADER)
+
+    def save(self, text: str) -> int:
+        item = " ".join(str(text or "").split()).strip()
+        if not item:
+            raise ValueError("skill content must not be empty")
+        items = self.load()
+        if item in items:
+            return items.index(item) + 1
+        for index, existing in enumerate(items):
+            if _similar_entries(existing, item):
+                return index + 1
+        items.append(item)
+        self._write(items)
+        return len(items)
 
     def as_prompt(self) -> str:
         items = self.load()

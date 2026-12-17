@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import wave
@@ -10,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..speech import get_speech_coordinator
 from .base import Tool, ToolResult
 
 
@@ -56,11 +58,23 @@ class SpeakTool(Tool):
         "For an intermediate line during a long task while it keeps running, use `announce` (non-blocking) "
         "or set background=true so playback runs in a background thread without delaying task execution. "
         "If speak delivers your entire reply to the user, finish with an empty final answer so the "
-        "default voice does not repeat it."
+        "default voice does not repeat it. Playback is coordinated globally: only one speech plays at a time, "
+        "duplicate text that is already speaking/recently spoken is skipped, and action='status' reports "
+        "whether speech is active/queued/current. Use action='status' before starting critical narration; "
+        "if another speech is active and wait=false, playback is skipped instead of overlapping."
     )
     parameters = {
         "type": "object",
         "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["speak", "status", "stop"],
+                "description": "Operation: speak (default), status (current/queued speech state), or stop (stop tool playback).",
+            },
+            "wait": {
+                "type": "boolean",
+                "description": "When another speech is active, wait for it to finish instead of skipping (default false).",
+            },
             "text": {
                 "type": "string",
                 "description": "Text to speak aloud (omit when using turns).",
@@ -208,12 +222,33 @@ class SpeakTool(Tool):
             return 0.0
 
     def run(self, text: str = "", turns: Any = None, **kwargs: Any) -> ToolResult:
+        action = str(kwargs.get("action") or "speak").strip().lower()
+        coordinator = get_speech_coordinator()
+        if action in {"status", "state"}:
+            return ToolResult(text=json.dumps(coordinator.status(), ensure_ascii=False, indent=2))
+        if action in {"stop", "cancel"}:
+            player = self._player
+            if player is not None:
+                try:
+                    stop = getattr(player, "stop", None)
+                    if callable(stop):
+                        stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            return ToolResult(text=json.dumps({"stopped_tool_player": True, **coordinator.status()}, ensure_ascii=False, indent=2))
+        if action not in {"speak", "say", "play"}:
+            raise ValueError(f"Unsupported speak action: {action}")
         if turns is not None and not isinstance(turns, list):
             raise ValueError("turns must be a list of {text, voice?, instructions?} objects")
         if turns and text and str(text).strip():
             raise ValueError("provide either text or turns, not both")
         if not turns and not str(text or "").strip():
             raise ValueError("text or turns is required for speak")
+        spoken_text = (
+            " ".join(str(t.get("text", "")).strip() for t in turns if isinstance(t, dict) and str(t.get("text", "")).strip())
+            if turns
+            else str(text or "").strip()
+        )
         provider_arg = kwargs.get("provider")
         name, client = self._get_client(str(provider_arg) if provider_arg else None)
         options: dict[str, Any] = {}
@@ -240,28 +275,50 @@ class SpeakTool(Tool):
         played = False
         playback_error = ""
         background = _bool_arg(kwargs.get("background"), False)
+        wait_for_slot = _bool_arg(kwargs.get("wait"), False)
         background_error: list[str] = []
+        speech_note = ""
         if play:
-            try:
-                player = self._get_player()
-                if player is not None:
+            lease, reason = coordinator.acquire(
+                spoken_text,
+                owner="speak_tool",
+                wait=wait_for_slot,
+            )
+            if lease is None:
+                status = coordinator.status()
+                current = status.get("current_text") or "(none)"
+                speech_note = (
+                    f"Speech playback skipped: {reason} "
+                    f"(active_speech={'yes' if status.get('speaking') else 'no'}, "
+                    f"current={current!r}, queue={status.get('queue', 0)})."
+                )
+            else:
+                try:
+                    player = self._get_player()
+                    if player is None:
+                        raise RuntimeError("no audio player available")
                     begin = getattr(player, "begin", None)
                     if callable(begin):
                         begin()
 
                     def _play_audio() -> None:
+                        completed = False
                         try:
                             player.play_wav_bytes(wav)
+                            completed = True
                         except Exception as exc:  # noqa: BLE001
                             background_error.append(f"{type(exc).__name__}: {exc}")
+                        finally:
+                            coordinator.release(lease, completed=completed)
 
                     if background:
                         threading.Thread(target=_play_audio, daemon=True, name="mydive-speak-tool").start()
                     else:
                         _play_audio()
                     played = True
-            except Exception as exc:  # noqa: BLE001 - playback failure should not hide synthesis info
-                playback_error = f"{type(exc).__name__}: {exc}"
+                except Exception as exc:  # noqa: BLE001 - playback failure should not hide synthesis info
+                    coordinator.release(lease, completed=False)
+                    playback_error = f"{type(exc).__name__}: {exc}"
         saved: Path | None = None
         output_path = kwargs.get("output_path")
         if output_path or not play:
@@ -284,7 +341,16 @@ class SpeakTool(Tool):
             lines.append(f"Speed: {options['speed']}")
         if turns:
             lines.append(f"Turns: {len([t for t in turns if isinstance(t, dict) and str(t.get('text', '')).strip()])}")
-        lines.append((("Started playback in background." if background else "Played aloud.") if played else ("Playback skipped." if not play else f"Playback failed ({playback_error}).")))
+        if speech_note:
+            lines.append(speech_note)
+        else:
+            lines.append((("Started playback in background." if background else "Played aloud.") if played else ("Playback skipped." if not play else f"Playback failed ({playback_error}).")))
+        if background and played:
+            status = coordinator.status()
+            lines.append(
+                f"Speech state: speaking={'yes' if status.get('speaking') else 'no'}, "
+                f"current={status.get('current_text', '')!r}, queue={status.get('queue', 0)}"
+            )
         if background_error:
             lines.append(f"Background playback error: {background_error[-1]}")
         if saved is not None:

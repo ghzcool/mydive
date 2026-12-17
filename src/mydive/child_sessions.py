@@ -315,8 +315,10 @@ class ChildSessionManager:
         if error:
             lines.append(f"Error: {error}")
         lines.append(
-            "This is a background child session result. Briefly inform the user about the outcome "
-            "in their language. Do not repeat the task unless the user asks."
+            "Decide whether the user needs a spoken reply. If this result adds nothing new, duplicates an "
+            "answer or announcement already spoken, or no user-facing voice output is needed, finish with an "
+            "empty final answer so nothing extra is voiced. Otherwise briefly inform the user about the outcome "
+            "in their language without repeating the task, and never start a second narration while another speech is active."
         )
         return "\n".join(lines)
 

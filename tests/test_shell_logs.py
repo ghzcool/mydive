@@ -1,0 +1,137 @@
+"""Tests for improved shell background/log/UTF-8 behavior, logs tool and window/screenshot helpers."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from mydive.tools.logs import LogsTool
+from mydive.tools.shell import ShellTool
+from mydive.tools.windows import WindowsTool
+
+
+def test_shell_powershell_utf8_and_explicit_truncation(tmp_path):
+    tool = ShellTool({"_root": str(tmp_path), "shell": "powershell", "timeout_s": 20, "max_output_chars": 80})
+    result = tool.run("Write-Output 'Привет, UTF-8'")
+    assert not result.is_error
+    assert "Привет, UTF-8" in result.text
+    long_result = tool.run("1..40 | ForEach-Object { 'line-' + $_ }")
+    assert "truncated:" in long_result.text
+    assert "stdout=yes" in long_result.text
+    assert "chars omitted" in long_result.text
+    cmd_result = tool.run("echo cmd-ok", shell="cmd")
+    assert not cmd_result.is_error and "cmd-ok" in cmd_result.text
+
+
+def test_shell_background_job_log_tail_filter_and_stop(tmp_path):
+    tool = ShellTool({"_root": str(tmp_path), "shell": "powershell", "timeout_s": 20})
+    started = tool.run(
+        "Write-Output 'bg-first'; Start-Sleep -Milliseconds 250; Write-Output 'bg-second-Русский'",
+        background=True,
+    )
+    assert not started.is_error
+    job_id = next(line.split(": ", 1)[1] for line in started.text.splitlines() if line.startswith("job_id: "))
+    log_path = next(line.split(": ", 1)[1] for line in started.text.splitlines() if line.startswith("log_path: "))
+    assert Path(log_path).is_file()
+    deadline = time.monotonic() + 5
+    status_text = ""
+    while time.monotonic() < deadline:
+        status_text = tool.run(action="status", job_id=job_id).text
+        if "status: exited" in status_text:
+            break
+        time.sleep(0.05)
+    assert "status: exited" in status_text
+    log = tool.run(action="read_log", job_id=job_id, filter="bg-second", tail=5)
+    assert "bg-second-Русский" in log.text
+    assert "bg-first" not in log.text
+    listed = tool.run(action="list")
+    assert job_id in listed.text
+
+    sleeper = tool.run("Start-Sleep -Seconds 30", background=True)
+    sleeper_id = next(line.split(": ", 1)[1] for line in sleeper.text.splitlines() if line.startswith("job_id: "))
+    stopped = tool.run(action="stop", job_id=sleeper_id)
+    assert "status: stopped" in stopped.text
+
+
+def test_logs_tool_tail_and_filter(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "activity.log").write_text(
+        "\n".join(["line-1", "ERROR voice loop failed", "line-3", "ERROR second failure"]),
+        encoding="utf-8",
+    )
+    tool = LogsTool({"_root": str(tmp_path)})
+    tailed = tool.run(name="activity", tail=2)
+    assert "line-3" in tailed.text and "line-1" not in tailed.text
+    filtered = tool.run(name="activity", filter="error")
+    assert "ERROR voice loop failed" in filtered.text and "line-3" not in filtered.text
+    assert "matched=2" in filtered.text
+
+
+def test_windows_list_filter_and_get_window_rect(monkeypatch):
+    class FakeGW:
+        def getActiveWindowTitle(self):
+            return "Active"
+
+        def getAllTitles(self):
+            return ["MyDive — Log", "Chrome — News", "Notepad"]
+
+        def getAllWindows(self):
+            return [
+                SimpleNamespace(title="MyDive — Log", visible=True, left=10, top=20, width=300, height=200, _hWnd=1),
+                SimpleNamespace(title="Chrome — News", visible=True, left=1, top=2, width=30, height=40, _hWnd=2),
+            ]
+
+    fake = FakeGW()
+    monkeypatch.setattr(WindowsTool, "_gw", staticmethod(lambda: fake))
+    tool = WindowsTool({})
+    listed = tool.run(action="list", filter="log")
+    assert "MyDive — Log" in listed.text and "Chrome" not in listed.text
+    import mydive.tools.windows as win_mod
+
+    monkeypatch.setattr(win_mod, "find_window_by_title", lambda title: fake.getAllWindows()[0])
+    # Avoid Win32 GetWindowRect in this fake (no real HWND); use pygetwindow properties path.
+    import os
+
+    rect = win_mod.get_window_rect("MyDive")
+    assert rect[2] > 0 and rect[3] > 0
+
+
+def test_screenshot_area_by_window_title(monkeypatch):
+    import mydive.tools.windows as win_mod
+    from mydive.tools.screenshot import ScreenshotAreaTool
+
+    monkeypatch.setattr(win_mod, "get_window_rect", lambda title: (10, 20, 60, 40))
+
+    class FakeShot:
+        def __init__(self):
+            self.size = (60, 40)
+            self.rgb = b"\x00" * (60 * 40 * 3)
+
+    class FakeMSS:
+        def __init__(self):
+            self.monitors = [
+                {"left": 0, "top": 0, "width": 100, "height": 100},
+                {"left": 0, "top": 0, "width": 100, "height": 100},
+            ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def grab(self, bbox):
+            assert bbox == {"left": 10, "top": 20, "width": 60, "height": 40}
+            return FakeShot()
+
+    monkeypatch.setitem(sys.modules, "mss", SimpleNamespace(mss=lambda: FakeMSS()))
+    tool = ScreenshotAreaTool({"grid": False, "crosshair": False, "jpeg_quality": 80})
+    result = tool.run(window="My Window")
+    assert not result.is_error and result.images
+    assert "window='My Window'" in result.text
+    assert "captured area 60x40 px at screen origin (10,20)" in result.text

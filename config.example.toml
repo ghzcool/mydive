@@ -260,6 +260,9 @@ timeout_s = 300
 port = 39300                  # localhost port for LLM-created pages (falls back to a free port if busy)
 
 [tools.shell]
+shell = "powershell"         # powershell (default) or cmd
+encoding = "utf-8"            # output decoding preference
+log_dir = ".mydive/shell"     # background job log directory
 timeout_s = 60
 max_output_chars = 8000
 

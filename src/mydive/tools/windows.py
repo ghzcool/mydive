@@ -30,6 +30,10 @@ class WindowsTool(Tool):
                 "type": "string",
                 "description": "Case-insensitive window title substring (for window actions).",
             },
+            "filter": {
+                "type": "string",
+                "description": "Optional case-insensitive title filter for action='list'.",
+            },
             "target": {
                 "type": "string",
                 "description": "URL, application name or filesystem path for action='open'.",
@@ -75,8 +79,14 @@ class WindowsTool(Tool):
             except Exception:  # noqa: BLE001
                 active_title = ""
             titles = [t.strip() for t in gw.getAllTitles() if t and t.strip()]
+            filter_text = str(kwargs.get("filter") or kwargs.get("query") or "").strip()
+            if filter_text:
+                needle = filter_text.lower()
+                titles = [t for t in titles if needle in t.lower()]
             lines = [f"Active window: {active_title or '(unknown)'}", "Windows:"]
             lines.extend(f"- {t}" for t in titles)
+            if filter_text:
+                lines.append(f"(filtered by: {filter_text}; showing {len(titles)} window(s))")
             return ToolResult(text="\n".join(lines))
 
         if action == "open":
@@ -121,3 +131,45 @@ class WindowsTool(Tool):
             window.close()
             return ToolResult(text=f"Closed window: {label}")
         raise ValueError(f"Unsupported windows action: {action}")
+
+
+def find_window_by_title(title: str):
+    """Find a visible top-level window whose title contains the given substring."""
+    import pygetwindow as gw
+
+    needle = str(title or "").strip().lower()
+    if not needle:
+        raise ValueError("window title must not be empty")
+    windows = [
+        w for w in gw.getAllWindows() if (getattr(w, "title", "") or "").strip() and needle in str(w.title).lower()
+    ]
+    if not windows:
+        raise RuntimeError(f"No window title contains '{title}'")
+    visible = [w for w in windows if getattr(w, "visible", True)]
+    return (visible or windows)[0]
+
+
+def get_window_rect(title: str) -> tuple[int, int, int, int]:
+    """Return physical screen rectangle (left, top, width, height) for a window title substring."""
+    window = find_window_by_title(title)
+    hwnd = getattr(window, "_hWnd", None)
+    if hwnd and os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+                width = int(rect.right - rect.left)
+                height = int(rect.bottom - rect.top)
+                if width > 0 and height > 0:
+                    return int(rect.left), int(rect.top), width, height
+        except Exception:  # noqa: BLE001
+            pass
+    left = int(getattr(window, "left", 0))
+    top = int(getattr(window, "top", 0))
+    width = int(getattr(window, "width", 0))
+    height = int(getattr(window, "height", 0))
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"window '{title}' has no valid rectangle")
+    return left, top, width, height
