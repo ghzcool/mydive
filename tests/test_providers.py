@@ -206,7 +206,7 @@ def test_voxcpm2_uses_script_and_reads_wav(monkeypatch, tmp_path: Path):
     wav = AudioClip(np.zeros(1600, dtype=np.float32), 16000).to_wav_bytes()
     captured = {}
 
-    def fake_run(cmd, capture_output, timeout):
+    def fake_run(cmd, capture_output, timeout, **kwargs):
         captured["cmd"] = cmd
         text_path = Path(cmd[cmd.index("-Path") + 1])
         out_path = Path(cmd[cmd.index("-Out") + 1])

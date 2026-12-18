@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..proc import hidden_process_kwargs
 from .base import TTSClient
 
 
@@ -54,6 +55,7 @@ class SapiTTS(TTSClient):
                 capture_output=True,
                 timeout=self.timeout,
                 env=env,
+                **hidden_process_kwargs(),
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")[-500:]

@@ -334,11 +334,12 @@ class DesktopController(QObject):
         if args:
             args_q = args.replace("'", "''")
             script += f" -ArgumentList '{args_q}'"
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        from ..proc import hidden_process_kwargs
+
         subprocess.Popen(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script],
-            creationflags=flags,
             close_fds=True,
+            **hidden_process_kwargs(),
         )
 
     # --- service liveness -----------------------------------------------
@@ -785,8 +786,8 @@ class DesktopController(QObject):
         self.sync_action = QAction("Синхронизация…", self)
         self.sync_action.triggered.connect(lambda: self.open_settings(tab="sync"))
 
-        self.children_action = QAction("Дочерние сессии…", self)
-        self.children_action.triggered.connect(lambda: self.open_settings(tab="children"))
+        self.children_action = QAction("Активные сессии…", self)
+        self.children_action.triggered.connect(lambda: self.open_active_sessions())
 
         self.guide_action = QAction("Инструкция", self)
         self.guide_action.triggered.connect(self.open_guide)
@@ -1063,10 +1064,9 @@ class DesktopController(QObject):
             self.open_settings()
 
     # --- windows / actions ---------------------------------------------
-    @_guard_slot
-    def open_log(self) -> None:
+    def _ensure_log_window(self) -> LogWindow:
         if self._log_window is None:
-            self._log_window = LogWindow(self.activity)
+            self._log_window = LogWindow(self.activity, child_manager=self.child_manager)
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
             self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(self.indicator.state(), self.indicator.detail())
@@ -1076,10 +1076,22 @@ class DesktopController(QObject):
                 self._log_window.set_context(self._context_used, self._context_limit, self._context_ratio)
             self._log_window.clear_context_requested.connect(self.clear_context)
             self._log_window.compact_context_requested.connect(self.compact_context)
-        self._log_window.tabs.setCurrentIndex(1)
-        self._log_window.show()
-        self._log_window.raise_()
-        self._log_window.activateWindow()
+        return self._log_window
+
+    def _show_log_tab(self, index: int) -> None:
+        window = self._ensure_log_window()
+        window.tabs.setCurrentIndex(index)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    @_guard_slot
+    def open_log(self) -> None:
+        self._show_log_tab(1)
+
+    @_guard_slot
+    def open_active_sessions(self) -> None:
+        self._show_log_tab(2)
 
     @_guard_slot
     def stop_current_task(self) -> None:
@@ -1217,7 +1229,6 @@ class DesktopController(QObject):
         dialog = SettingsDialog(
             self.cfg,
             self.config_path,
-            child_manager=self.child_manager,
             initial_tab=tab,
         )
         dialog.setWindowIcon(self._icon(self.indicator.state()))

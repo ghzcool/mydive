@@ -317,8 +317,9 @@ class ChildSessionManager:
         lines.append(
             "Decide whether the user needs a spoken reply. If this result adds nothing new, duplicates an "
             "answer or announcement already spoken, or no user-facing voice output is needed, finish with an "
-            "empty final answer so nothing extra is voiced. Otherwise briefly inform the user about the outcome "
-            "in their language without repeating the task, and never start a second narration while another speech is active."
+            "empty string (no text at all; never write words like 'пусто' or 'empty') so nothing is voiced. "
+            "Otherwise briefly inform the user about the outcome in their language without repeating the task, "
+            "and never start a second narration while another speech is active."
         )
         return "\n".join(lines)
 

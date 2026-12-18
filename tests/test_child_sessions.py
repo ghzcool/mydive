@@ -153,8 +153,8 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         manager.close()
 
 
-def test_child_session_metadata_and_settings_dialog_tab(qapp, tmp_path: Path, monkeypatch):
-    from mydive.desktop.settings_dialog import SettingsDialog
+def test_child_session_metadata_and_log_window_sessions_tab(qapp, tmp_path: Path, monkeypatch):
+    from mydive.desktop.activity import ActivityLog, LogWindow
 
     monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: EchoLLM())
     cfg = _cfg(tmp_path)
@@ -170,21 +170,16 @@ def test_child_session_metadata_and_settings_dialog_tab(qapp, tmp_path: Path, mo
     try:
         listed = manager2.list_sessions()
         assert listed and listed[0]["session_id"] == sid and listed[0]["state"] == "idle"
-        config_path = tmp_path / "config.toml"
-        config_path.write_text("[llm]\nactive = \"opencode\"\n", encoding="utf-8")
-        monkeypatch.setattr("mydive.desktop.settings_dialog.is_autostart_enabled", lambda: False)
-        monkeypatch.setattr("mydive.desktop.settings_dialog.set_autostart", lambda enabled, config_path=None: None)
-        dialog = SettingsDialog(Config.load(config_path), config_path, child_manager=manager2)
+        window = LogWindow(ActivityLog(tmp_path / "activity.log"), child_manager=manager2)
         try:
-            dialog.select_tab("children")
-            assert dialog.tabs.tabText(dialog.tabs.currentIndex()) == "Дочерние сессии"
-            assert dialog._children_table.rowCount() == 1
-            assert dialog._children_table.item(0, 0).text() == sid
-            dialog._children_table.selectRow(0)
-            dialog._delete_selected_child()
+            assert window.tabs.tabText(2) == "Активные сессии"
+            assert window._sessions_table.rowCount() == 1
+            assert window._sessions_table.item(0, 0).text() == sid
+            window._sessions_table.selectRow(0)
+            window._delete_selected_session()
             assert manager2.list_sessions() == []
         finally:
-            dialog.close()
+            window.close()
     finally:
         manager2.close()
 
@@ -268,6 +263,72 @@ def test_voice_parent_event_reactivates_without_mic(tmp_path: Path):
     assert tts.texts == ["Нашёл: ответ дочерней сессии."]
     assert len(player.played) == 1
     assert assistant._take_parent_events() is None
+
+
+def test_voice_parent_event_placeholder_word_is_not_spoken(tmp_path: Path):
+    from mydive.agent import Agent
+    from mydive.audio.wav import AudioClip
+    from mydive.runtime.voice import VoiceAssistant
+    from mydive.tools.base import ToolRegistry
+
+    class FakeMic:
+        def start(self):
+            pass
+
+        def read_chunk(self):
+            return b"\x00" * 3200
+
+        def stop(self):
+            pass
+
+    class FakeWake:
+        def reset(self):
+            pass
+
+        def feed(self, pcm):
+            return False
+
+    class FakeSTT:
+        def transcribe(self, clip, language=None):
+            return ""
+
+    class FakeTTS:
+        def __init__(self):
+            self.texts = []
+
+        def synthesize(self, text, voice=None):
+            self.texts.append(text)
+            return AudioClip([0.0] * 800, 16000).to_wav_bytes()
+
+    class FakePlayer:
+        def __init__(self):
+            self.played = []
+
+        def play_wav_bytes(self, wav, blocking=True):
+            self.played.append(wav)
+
+    class PlaceholderLLM(LLMClient):
+        def complete(self, messages, tools=None, session_id=None):
+            return LLMResponse(content="пусто")
+
+    tts = FakeTTS()
+    player = FakePlayer()
+    assistant = VoiceAssistant(
+        mic=FakeMic(),
+        wake=FakeWake(),
+        stt=FakeSTT(),
+        tts=tts,
+        player=player,
+        agent=Agent(PlaceholderLLM(), ToolRegistry()),
+        speak_replies=True,
+    )
+    try:
+        assistant.enqueue_parent_event("[Child session report]\nResult: всё уже сказано")
+        assert assistant.run_once() is True
+        assert tts.texts == []
+        assert player.played == []
+    finally:
+        assistant.close()
 
 
 def test_prompt_and_tool_require_immediate_reusable_child_delegation():

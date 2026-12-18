@@ -199,29 +199,40 @@ class OpenCodeManager:
         return cmd
 
     def _default_runner(self, cmd: list[str], cwd: str, timeout: float):
+        from ..proc import hidden_process_kwargs
+
         return subprocess.run(
             cmd,
             cwd=cwd,
             capture_output=True,
             timeout=timeout,
             env=dict(os.environ),
+            **hidden_process_kwargs(),
         )
 
     def _run_cancellable(self, cmd: list[str], cwd: str, timeout: float, cancel_event: Any):
         """Run the default opencode subprocess while allowing cancellation."""
+        from ..proc import hidden_process_kwargs
+
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=dict(os.environ),
+            **hidden_process_kwargs(),
         )
         deadline = time.monotonic() + timeout
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 if os.name == "nt":
                     try:
-                        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=5,
+                            **hidden_process_kwargs(),
+                        )
                     except Exception:  # noqa: BLE001
                         pass
                 else:
@@ -238,7 +249,12 @@ class OpenCodeManager:
                 if time.monotonic() >= deadline:
                     if os.name == "nt":
                         try:
-                            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+                            subprocess.run(
+                                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                capture_output=True,
+                                timeout=5,
+                                **hidden_process_kwargs(),
+                            )
                         except Exception:  # noqa: BLE001
                             pass
                     else:

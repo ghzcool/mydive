@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from ..agent import TaskCancelled
+from ..agent import TaskCancelled, is_silent_child_report_answer
 from ..app import build_agent
 from ..audio.capture import Microphone
 from ..audio.player import AudioPlayer
@@ -1608,6 +1608,10 @@ class VoiceAssistant:
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
+            if is_parent_event and is_silent_child_report_answer(answer):
+                if answer:
+                    print(f"[voice] ignoring placeholder child-report answer: {answer!r}", flush=True)
+                answer = ""
             if captured_text:
                 kind, captured_clean = self._handle_post_task_monitor_text(self.agent, captured_text)
                 if kind == "command" and captured_clean:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,22 @@ from types import SimpleNamespace
 from mydive.tools.logs import LogsTool
 from mydive.tools.shell import ShellTool
 from mydive.tools.windows import WindowsTool
+
+
+def test_hidden_process_kwargs_hide_console_on_windows():
+    import subprocess
+
+    from mydive.proc import hidden_process_kwargs
+
+    if os.name == "nt":
+        kwargs = hidden_process_kwargs()
+        assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+        assert kwargs["startupinfo"].wShowWindow == subprocess.SW_HIDE
+        background = hidden_process_kwargs(new_process_group=True)
+        assert background["creationflags"] & subprocess.CREATE_NO_WINDOW
+        assert background["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert hidden_process_kwargs() == {}
 
 
 def test_shell_powershell_utf8_and_explicit_truncation(tmp_path):

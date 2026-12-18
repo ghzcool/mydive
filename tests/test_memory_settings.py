@@ -106,7 +106,7 @@ def test_agent_injects_memory_and_updates_after_save(tmp_path: Path):
     assert "Пользователя зовут Павел" in last_call[0]["content"]
     appended = "\n".join(str(m.get("content") or "") for m in last_call[1:])
     assert "Говори от имени женского персонажа" in appended
-    assert "Saved memory additions" in appended
+    assert "Saved memory added/updated" in appended
 
 
 # --- context fill / compaction -----------------------------------------

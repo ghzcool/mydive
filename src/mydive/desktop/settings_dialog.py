@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..proc import hidden_process_kwargs
 from ..automation import (
     AutomationStore,
     AutomationTask,
@@ -408,14 +409,12 @@ class SettingsDialog(QDialog):
         config_path: Path,
         parent: QWidget | None = None,
         *,
-        child_manager: Any = None,
         initial_tab: str | None = None,
     ):
         super().__init__(parent)
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
-        self.child_manager = child_manager
         self._sync_result: dict[str, Any] | None = None
         self._sync_busy = False
         self._sync_secret_fields: list[tuple[QLineEdit, QLineEdit]] = []
@@ -452,7 +451,6 @@ class SettingsDialog(QDialog):
         self._build_voice_tab()
         self._build_system_tab()
         self._build_automation_tab()
-        self._build_children_tab()
         self._build_about_tab()
         self._whisper_timer = QTimer(self)
         self._whisper_timer.setInterval(300)
@@ -474,11 +472,6 @@ class SettingsDialog(QDialog):
         self._automation_timer.setInterval(400)
         self._automation_timer.timeout.connect(self._update_automation_session_result)
         self._automation_timer.start()
-        if self.child_manager is not None:
-            self._children_timer = QTimer(self)
-            self._children_timer.setInterval(800)
-            self._children_timer.timeout.connect(self._refresh_children)
-            self._children_timer.start()
         if initial_tab:
             self.select_tab(initial_tab)
 
@@ -606,6 +599,7 @@ class SettingsDialog(QDialog):
                 ["powershell", "-NoProfile", "-Command", script],
                 capture_output=True,
                 timeout=8,
+                **hidden_process_kwargs(),
             )
             names = [line.strip() for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
         except Exception:  # noqa: BLE001
@@ -1383,8 +1377,7 @@ class SettingsDialog(QDialog):
             "voice": 6,
             "system": 7,
             "automation": 8,
-            "children": 9,
-            "about": 10,
+            "about": 9,
         }
         key = str(name or "").strip().lower()
         index = mapping.get(key)
@@ -1804,151 +1797,6 @@ class SettingsDialog(QDialog):
             if entry.get("conflict_path"):
                 lines.append(f"Конфликт по {entry.get('name')}: сохранена копия {entry.get('conflict_path')}")
         self._sync_status_label.setText("\n".join(lines))
-
-    def _build_children_tab(self) -> None:
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
-        hint = QLabel(
-            "Фоновые дочерние сессии, которые основная сессия запускает для долгих или параллельных задач. "
-            "Свободные сессии переиспользуются для похожих задач (та же роль и набор инструментов). "
-            "Здесь их можно остановить, удалить или посмотреть результат.",
-            tab,
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #555;")
-        layout.addWidget(hint)
-        self._children_table = QTableWidget(0, 7, tab)
-        self._children_table.setHorizontalHeaderLabels(
-            ["ID", "Имя", "Роль", "Статус", "Инструменты", "Задача", "Результат"]
-        )
-        self._children_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._children_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._children_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        header = self._children_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self._children_table, 1)
-        buttons = QHBoxLayout()
-        self._children_refresh_button = QPushButton("Обновить", tab)
-        self._children_stop_button = QPushButton("Остановить", tab)
-        self._children_delete_button = QPushButton("Удалить", tab)
-        self._children_clear_button = QPushButton("Удалить свободные", tab)
-        self._children_refresh_button.clicked.connect(self._refresh_children)
-        self._children_stop_button.clicked.connect(self._stop_selected_child)
-        self._children_delete_button.clicked.connect(self._delete_selected_child)
-        self._children_clear_button.clicked.connect(self._clear_idle_children)
-        for btn in (
-            self._children_refresh_button,
-            self._children_stop_button,
-            self._children_delete_button,
-            self._children_clear_button,
-        ):
-            buttons.addWidget(btn)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
-        self._children_status_label = QLabel(tab)
-        self._children_status_label.setWordWrap(True)
-        self._children_status_label.setStyleSheet("color: #555;")
-        layout.addWidget(self._children_status_label)
-        if self.child_manager is None:
-            self._children_status_label.setText(
-                "Управление дочерними сессиями доступно в запущенном приложении MyDive."
-            )
-        self._add_tab(tab, "Дочерние сессии")
-        self._refresh_children()
-
-    def _selected_child_id(self) -> str:
-        table = getattr(self, "_children_table", None)
-        if table is None:
-            return ""
-        row = table.currentRow()
-        if row < 0:
-            return ""
-        item = table.item(row, 0)
-        return item.text().strip() if item is not None else ""
-
-    def _refresh_children(self) -> None:
-        table = getattr(self, "_children_table", None)
-        if table is None:
-            return
-        if self.child_manager is None:
-            return
-        try:
-            sessions = self.child_manager.list_sessions()
-        except Exception as exc:  # noqa: BLE001
-            self._children_status_label.setText(f"Не удалось получить список сессий: {exc}")
-            return
-        selected = self._selected_child_id()
-        table.setRowCount(len(sessions))
-        selected_row = -1
-        for row, info in enumerate(sessions):
-            values = [
-                str(info.get("id") or ""),
-                str(info.get("name") or ""),
-                str(info.get("role") or "общая"),
-                str(info.get("state") or ""),
-                ", ".join(info.get("allowed_tools") or []),
-                str(info.get("current_task") or info.get("last_task") or ""),
-                str(info.get("last_result") or info.get("last_error") or ""),
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value.replace("\n", " ")[:300])
-                if col == 0 and value == selected:
-                    selected_row = row
-                table.setItem(row, col, item)
-        if selected_row >= 0:
-            table.selectRow(selected_row)
-        running = sum(1 for info in sessions if info.get("state") == "running")
-        self._children_status_label.setText(f"Всего сессий: {len(sessions)}; выполняются сейчас: {running}.")
-
-    def _child_action_error(self, exc: Exception) -> None:
-        label = getattr(self, "_children_status_label", None)
-        if label is not None:
-            label.setText(f"Ошибка: {exc}")
-
-    def _stop_selected_child(self) -> None:
-        if self.child_manager is None:
-            return
-        sid = self._selected_child_id()
-        if not sid:
-            self._children_status_label.setText("Выберите строку с дочерней сессией.")
-            return
-        try:
-            self.child_manager.cancel_session(sid)
-            self._children_status_label.setText(f"Запрошена остановка сессии {sid}.")
-        except Exception as exc:  # noqa: BLE001
-            self._child_action_error(exc)
-        self._refresh_children()
-
-    def _delete_selected_child(self) -> None:
-        if self.child_manager is None:
-            return
-        sid = self._selected_child_id()
-        if not sid:
-            self._children_status_label.setText("Выберите строку с дочерней сессией.")
-            return
-        try:
-            self.child_manager.delete_session(sid)
-            self._children_status_label.setText(f"Сессия {sid} удалена.")
-        except Exception as exc:  # noqa: BLE001
-            self._child_action_error(exc)
-        self._refresh_children()
-
-    def _clear_idle_children(self) -> None:
-        if self.child_manager is None:
-            return
-        try:
-            result = self.child_manager.clear_idle()
-            self._children_status_label.setText(f"Удалено свободных сессий: {result.get('removed', 0)}.")
-        except Exception as exc:  # noqa: BLE001
-            self._child_action_error(exc)
-        self._refresh_children()
 
     def _build_voice_tab(self) -> None:
         tab = QWidget(self)

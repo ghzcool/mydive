@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..proc import hidden_process_kwargs
 from .base import SyncClient
 
 
@@ -48,6 +49,7 @@ class GitSyncClient(SyncClient):
             timeout=self.timeout_s,
             env=env,
             **({"text": True, "encoding": "utf-8", "errors": "replace"} if text else {"text": False}),
+            **hidden_process_kwargs(),
         )
         if check and proc.returncode != 0:
             stderr = proc.stderr if text else proc.stderr.decode("utf-8", errors="replace")

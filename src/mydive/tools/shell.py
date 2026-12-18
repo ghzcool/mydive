@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..proc import hidden_process_kwargs
 from .base import Tool, ToolResult
 
 DANGEROUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -271,18 +272,13 @@ class ShellTool(Tool):
             path.parent.mkdir(parents=True, exist_ok=True)
             log_handle = open(path, "wb")
             try:
-                creationflags = 0
-                if os.name == "nt":
-                    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                        subprocess, "CREATE_NO_WINDOW", 0
-                    )
                 proc = subprocess.Popen(
                     argv,
                     cwd=workdir,
                     stdin=subprocess.DEVNULL,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
+                    **hidden_process_kwargs(new_process_group=True),
                 )
             finally:
                 log_handle.close()
@@ -308,6 +304,7 @@ class ShellTool(Tool):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **hidden_process_kwargs(),
         )
         with self._proc_lock:
             self._current_proc = proc
@@ -366,6 +363,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=5,
+                **hidden_process_kwargs(),
             )
         else:
             proc.kill()

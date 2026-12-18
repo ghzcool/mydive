@@ -14,17 +14,23 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from typing import Any
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -246,14 +252,21 @@ def install_activity_capture(log: ActivityLog) -> None:
 
 
 class LogWindow(QDialog):
-    """Non-modal window with 'Сейчас' (live state) and 'Журнал' (terminal log) tabs."""
+    """Non-modal window with live state, terminal log and active child sessions tabs."""
 
     clear_context_requested = Signal()
     compact_context_requested = Signal()
 
-    def __init__(self, activity: ActivityLog, parent: QWidget | None = None):
+    def __init__(
+        self,
+        activity: ActivityLog,
+        parent: QWidget | None = None,
+        *,
+        child_manager: Any = None,
+    ):
         super().__init__(parent)
         self.activity = activity
+        self.child_manager = child_manager
         self._wake_phrase = "Алиса"
         self._state = "waiting_wake"
         self._detail = ""
@@ -328,6 +341,8 @@ class LogWindow(QDialog):
         log_layout.addLayout(buttons)
         self.tabs.addTab(log_tab, "Журнал")
 
+        self._build_sessions_tab()
+
         for line in activity.lines():
             self._log_view.appendPlainText(line)
         activity.line_added.connect(self._append_line)
@@ -337,11 +352,160 @@ class LogWindow(QDialog):
         self._clear_context_button.clicked.connect(self._guarded(self._clear_context))
         self._compact_context_button.clicked.connect(self._guarded(self._compact_context))
 
+    def _build_sessions_tab(self) -> None:
+        sessions_tab = QWidget(self)
+        layout = QVBoxLayout(sessions_tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        hint = QLabel(
+            "Фоновые дочерние сессии, которые основная сессия запускает для долгих или параллельных задач. "
+            "Свободные сессии переиспользуются для похожих задач (та же роль и набор инструментов). "
+            "Здесь их можно остановить, удалить или посмотреть результат.",
+            sessions_tab,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #555;")
+        layout.addWidget(hint)
+        self._sessions_table = QTableWidget(0, 7, sessions_tab)
+        self._sessions_table.setHorizontalHeaderLabels(
+            ["ID", "Имя", "Роль", "Статус", "Инструменты", "Задача", "Результат"]
+        )
+        self._sessions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._sessions_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._sessions_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self._sessions_table.horizontalHeader()
+        for column in range(5):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._sessions_table, 1)
+        buttons = QHBoxLayout()
+        self._sessions_refresh_button = QPushButton("Обновить", sessions_tab)
+        self._sessions_stop_button = QPushButton("Остановить", sessions_tab)
+        self._sessions_delete_button = QPushButton("Удалить", sessions_tab)
+        self._sessions_clear_button = QPushButton("Удалить свободные", sessions_tab)
+        self._sessions_refresh_button.clicked.connect(self._guarded(self._refresh_sessions))
+        self._sessions_stop_button.clicked.connect(self._guarded(self._stop_selected_session))
+        self._sessions_delete_button.clicked.connect(self._guarded(self._delete_selected_session))
+        self._sessions_clear_button.clicked.connect(self._guarded(self._clear_idle_sessions))
+        for button in (
+            self._sessions_refresh_button,
+            self._sessions_stop_button,
+            self._sessions_delete_button,
+            self._sessions_clear_button,
+        ):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self._sessions_status_label = QLabel(sessions_tab)
+        self._sessions_status_label.setWordWrap(True)
+        self._sessions_status_label.setStyleSheet("color: #555;")
+        layout.addWidget(self._sessions_status_label)
+        if self.child_manager is None:
+            self._sessions_status_label.setText(
+                "Управление дочерними сессиями доступно в запущенном приложении MyDive."
+            )
+        else:
+            self._sessions_timer = QTimer(self)
+            self._sessions_timer.setInterval(800)
+            self._sessions_timer.timeout.connect(self._guarded(self._refresh_sessions))
+            self._sessions_timer.start()
+            self._refresh_sessions()
+        self.tabs.addTab(sessions_tab, "Активные сессии")
+
+    def _selected_session_id(self) -> str:
+        table = getattr(self, "_sessions_table", None)
+        if table is None:
+            return ""
+        row = table.currentRow()
+        if row < 0:
+            return ""
+        item = table.item(row, 0)
+        return item.text().strip() if item is not None else ""
+
+    def _refresh_sessions(self) -> None:
+        table = getattr(self, "_sessions_table", None)
+        if table is None or self.child_manager is None:
+            return
+        try:
+            sessions = self.child_manager.list_sessions()
+        except Exception as exc:  # noqa: BLE001
+            self._sessions_status_label.setText(f"Не удалось получить список сессий: {exc}")
+            return
+        selected = self._selected_session_id()
+        table.setRowCount(len(sessions))
+        selected_row = -1
+        for row, info in enumerate(sessions):
+            values = [
+                str(info.get("id") or ""),
+                str(info.get("name") or ""),
+                str(info.get("role") or "общая"),
+                str(info.get("state") or ""),
+                ", ".join(info.get("allowed_tools") or []),
+                str(info.get("current_task") or info.get("last_task") or ""),
+                str(info.get("last_result") or info.get("last_error") or ""),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value.replace("\n", " ")[:300])
+                if col == 0 and value == selected:
+                    selected_row = row
+                table.setItem(row, col, item)
+        if selected_row >= 0:
+            table.selectRow(selected_row)
+        running = sum(1 for info in sessions if info.get("state") == "running")
+        self._sessions_status_label.setText(
+            f"Всего сессий: {len(sessions)}; выполняются сейчас: {running}."
+        )
+
+    def _session_action_error(self, exc: Exception) -> None:
+        label = getattr(self, "_sessions_status_label", None)
+        if label is not None:
+            label.setText(f"Ошибка: {exc}")
+
+    def _stop_selected_session(self) -> None:
+        if self.child_manager is None:
+            return
+        sid = self._selected_session_id()
+        if not sid:
+            self._sessions_status_label.setText("Выберите строку с дочерней сессией.")
+            return
+        try:
+            self.child_manager.cancel_session(sid)
+            self._sessions_status_label.setText(f"Запрошена остановка сессии {sid}.")
+        except Exception as exc:  # noqa: BLE001
+            self._session_action_error(exc)
+        self._refresh_sessions()
+
+    def _delete_selected_session(self) -> None:
+        if self.child_manager is None:
+            return
+        sid = self._selected_session_id()
+        if not sid:
+            self._sessions_status_label.setText("Выберите строку с дочерней сессией.")
+            return
+        try:
+            self.child_manager.delete_session(sid)
+            self._sessions_status_label.setText(f"Сессия {sid} удалена.")
+        except Exception as exc:  # noqa: BLE001
+            self._session_action_error(exc)
+        self._refresh_sessions()
+
+    def _clear_idle_sessions(self) -> None:
+        if self.child_manager is None:
+            return
+        try:
+            result = self.child_manager.clear_idle()
+            self._sessions_status_label.setText(
+                f"Удалено свободных сессий: {result.get('removed', 0)}."
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._session_action_error(exc)
+        self._refresh_sessions()
+
     @staticmethod
     def _guarded(fn):
-        def wrapper(*args, **kwargs):
+        def wrapper(*_args, **_kwargs):
             try:
-                return fn(*args, **kwargs)
+                return fn()
             except Exception:  # noqa: BLE001 - Qt slots must never raise
                 write_crash_log(f"[log window] {traceback.format_exc()}")
                 return None

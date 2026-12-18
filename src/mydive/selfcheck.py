@@ -78,6 +78,7 @@ def run_selfcheck() -> int:
         "mydive.tools.file_tools",
         "mydive.tools.logs",
         "mydive.speech",
+        "mydive.proc",
         "mydive.images.zimage",
         "mydive.images.zimage_models",
         "mydive.images.openrouter",

@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..proc import hidden_process_kwargs
 from .base import TTSClient
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class VoxCPM2TTS(TTSClient):
                     cmd,
                     capture_output=True,
                     timeout=self.timeout,
+                    **hidden_process_kwargs(),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(f"VoxCPM2 timed out after {self.timeout}s") from exc

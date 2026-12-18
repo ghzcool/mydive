@@ -71,7 +71,16 @@ def test_prompt_prefix_is_stable_and_context_updates_are_append_only(tmp_path: P
     fifth_call = llm.calls[4]
     assert fifth_call[0]["content"] == first_system
     assert fifth_call[: len(fourth_call)] == fourth_call
-    assert any("replaces the earlier Saved memory" in str(m.get("content") or "") for m in fifth_call[1:])
+    updates = [
+        str(m.get("content") or "")
+        for m in fifth_call[1:]
+        if "persistent memory/learned skills changed" in str(m.get("content") or "")
+    ]
+    assert updates
+    assert "Saved memory removed" in updates[-1] and "New memory fact" in updates[-1]
+    # The update is a compact delta: full unchanged memory/skills sections are not repeated.
+    assert "Initial memory" not in updates[-1]
+    assert "New learned skill" not in updates[-1]
 
 
 def test_session_id_and_system_prompt_survive_restart_and_adopt(tmp_path: Path):
@@ -99,10 +108,12 @@ def test_compaction_keeps_full_transcript_without_char_truncation(tmp_path: Path
         def __init__(self):
             self.calls: list[list[dict]] = []
             self.session_ids: list[str | None] = []
+            self.tools_calls: list[list[dict] | None] = []
 
         def complete(self, messages, tools=None, session_id=None):
             self.calls.append([dict(m) for m in messages])
             self.session_ids.append(session_id)
+            self.tools_calls.append(tools)
             if len(self.calls) == 1:
                 return LLMResponse(content="- concise summary")
             return LLMResponse(content="final answer")
@@ -119,15 +130,19 @@ def test_compaction_keeps_full_transcript_without_char_truncation(tmp_path: Path
         {"role": "assistant", "content": "older answer"},
         {"role": "user", "content": "recent question"},
     ]
+    initial_system = agent.messages[0]["content"]
     assert agent.run("recent follow-up") == "final answer"
     summary_prompt = llm.calls[0][1]["content"]
     for marker in (marker_start, marker_mid, marker_end):
         assert marker in summary_prompt
     assert "...[truncated]..." not in summary_prompt
-    # Utility compaction call uses its own cache-affinity key, not the main conversation key.
-    assert llm.session_ids[0] is not None
-    assert "compact" in str(llm.session_ids[0])
-    assert llm.session_ids[0] != agent.session_id
+    # Compaction reuses the main conversation session and the already cached prefix;
+    # the final instruction itself does not duplicate the transcript.
+    assert llm.session_ids[0] == agent.session_id
+    assert llm.calls[0][0]["content"] == initial_system
+    instruction = llm.calls[0][-1]["content"]
+    assert marker_start not in instruction and "bullet points" in instruction
+    assert llm.tools_calls[0] == []
 
 
 def test_render_message_for_summary_keeps_full_tool_arguments():
@@ -142,6 +157,23 @@ def test_render_message_for_summary_keeps_full_tool_arguments():
     rendered = render_message_for_summary(message)
     assert long_arg in rendered
     assert "...[truncated]..." not in rendered
+
+
+def test_child_report_placeholder_answer_is_stored_as_empty_string(tmp_path: Path):
+    from mydive.agent import is_silent_child_report_answer
+    from mydive.llm.base import LLMClient, LLMResponse
+    from mydive.tools.base import ToolRegistry
+
+    class PlaceholderLLM(LLMClient):
+        def complete(self, messages, tools=None, session_id=None):
+            return LLMResponse(content="пусто.")
+
+    agent = Agent(PlaceholderLLM(), ToolRegistry())
+    report = "[Child session report]\nTask: test\nStatus: completed\nResult: ok"
+    assert agent.run(report) == ""
+    assert agent.messages[-1] == {"role": "assistant", "content": ""}
+    assert is_silent_child_report_answer("пусто") and is_silent_child_report_answer("(empty)")
+    assert not is_silent_child_report_answer("Файл сохранён.")
 
 
 def test_child_report_keeps_long_result_without_cutting(tmp_path: Path):

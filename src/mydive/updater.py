@@ -157,7 +157,9 @@ def install_update(installer_path: str | Path, timeout: float = 900.0) -> int:
         "/LANG=russian",
         '/TASKS=""',
     ]
-    proc = subprocess.run(args, timeout=timeout, capture_output=True)
+    from .proc import hidden_process_kwargs
+
+    proc = subprocess.run(args, timeout=timeout, capture_output=True, **hidden_process_kwargs())
     return int(proc.returncode)
 
 
@@ -286,17 +288,16 @@ def launch_detached_installer(
     ]
     if exe:
         args += ["-Exe", exe]
-    flags = 0
-    if os.name == "nt":
-        # CREATE_NO_WINDOW keeps PowerShell hidden yet able to run; DETACHED_PROCESS makes
-        # powershell.exe exit immediately without executing the script.
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    from .proc import hidden_process_kwargs
+
+    # CREATE_NO_WINDOW keeps PowerShell hidden yet able to run; DETACHED_PROCESS makes
+    # powershell.exe exit immediately without executing the script.
     subprocess.Popen(
         args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
-        creationflags=flags,
+        **hidden_process_kwargs(new_process_group=True),
     )
     return helper

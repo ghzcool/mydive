@@ -204,7 +204,7 @@ def test_automation_edit_dialog_and_settings_session_ui(qapp, tmp_path: Path, mo
     dialog = SettingsDialog(cfg, config_path)
     try:
         # Every settings tab is inside a scroll area for low-resolution screens.
-        assert dialog.tabs.count() >= 11
+        assert dialog.tabs.count() >= 10
         for index in range(dialog.tabs.count()):
             assert isinstance(dialog.tabs.widget(index), QScrollArea)
         saved_signals: list[int] = []

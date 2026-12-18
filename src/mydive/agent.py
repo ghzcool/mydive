@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import threading
 import uuid
 from datetime import datetime
@@ -45,7 +46,7 @@ Operating rules:
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll actions; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
-- `child_sessions`: starts reuse idle children with same role+tools; tool replies compact (id/state/reused; no task history); actions list/list_active/status/wait/cancel/cancel_all/delete/clear. When `[Child session report]` arrives, voice only if it adds new user-facing info — if duplicate or nothing to add, finish with an empty final answer; never repeat or overlap speech.
+- `child_sessions`: starts reuse idle children with same role+tools; tool replies compact (id/state/reused; no task history); actions list/list_active/status/wait/cancel/cancel_all/delete/clear. When `[Child session report]` arrives, voice only if it adds new user-facing info — if duplicate or nothing to add, finish with an empty string (no text at all; never write words like "пусто" or "empty"); never repeat or overlap speech.
 - `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; globally serialized, duplicate text skipped; action='status' (speaking/current/queue), wait=false skips when busy; finish with empty final answer if nothing extra should be voiced.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.
 - `sync`: memory/skills sync status/now/push.
@@ -76,6 +77,29 @@ def default_system_prompt(images_enabled: bool = True) -> str:
     return DEFAULT_SYSTEM_PROMPT.format(
         image_rule=_IMAGE_TOOL_RULE if images_enabled else _IMAGE_DISABLED_RULE,
     )
+
+
+_SILENT_CHILD_REPORT_ANSWERS = {
+    "пусто",
+    "empty",
+    "empty answer",
+    "пустой ответ",
+    "none",
+    "n a",
+    "null",
+    "nil",
+    "без ответа",
+    "ничего не говорить",
+    "ничего не сказано",
+    "silent",
+    "silence",
+}
+
+
+def is_silent_child_report_answer(text: str) -> bool:
+    """Return True for empty or placeholder answers used when a child report needs no speech."""
+    normalized = re.sub(r"[\s\"'`«».,!?:;()\[\]{}<>—–-]+", " ", str(text or "").lower()).strip()
+    return not normalized or normalized in _SILENT_CHILD_REPORT_ANSWERS
 
 
 class TaskCancelled(Exception):
@@ -377,29 +401,38 @@ class Agent:
         if memory_items == old_memory and skill_items == old_skills:
             self.system_prompt = str(self.messages[0].get("content") or "")
             return
-        added_memory = [item for item in memory_items if item not in old_memory]
-        added_skills = [item for item in skill_items if item not in old_skills]
-        removed_memory = [item for item in old_memory if item not in memory_items]
-        removed_skills = [item for item in old_skills if item not in skill_items]
-        if not removed_memory and not removed_skills:
-            lines = [
-                "[MyDive context update — new persistent context additions; follow these together with the system prompt]"
-            ]
-            if added_memory:
-                lines.append("## Saved memory additions (persistent)")
-                lines.extend(f"- {item}" for item in added_memory)
-            if added_skills:
-                lines.append("## Learned general skills additions (reusable)")
-                lines.extend(f"- {item}" for item in added_skills)
-            if len(lines) > 1:
-                self.messages.append({"role": "user", "content": "\n".join(lines)})
-        else:
-            lines = [
-                "[MyDive context update — persistent memory/learned skills changed; this replaces the earlier Saved memory and Learned general skills sections in the system prompt]"
-            ]
-            lines.append(memory_block if memory_block else "## Saved memory (persistent)\n(empty)")
-            lines.append(skills_block if skills_block else "## Learned general skills (reusable)\n(empty)")
-            self.messages.append({"role": "user", "content": "\n\n".join(lines)})
+        old_memory_set = set(old_memory)
+        old_skills_set = set(old_skills)
+        new_memory_set = set(memory_items)
+        new_skills_set = set(skill_items)
+        added_memory = [item for item in memory_items if item not in old_memory_set]
+        added_skills = [item for item in skill_items if item not in old_skills_set]
+        removed_memory = [item for item in old_memory if item not in new_memory_set]
+        removed_skills = [item for item in old_skills if item not in new_skills_set]
+        if not added_memory and not added_skills and not removed_memory and not removed_skills:
+            self._context_memory_items = memory_items
+            self._context_skills_items = skill_items
+            self.system_prompt = str(self.messages[0].get("content") or "")
+            return
+        # Append only the delta instead of repeating the full memory/skills snapshot.
+        # The cached system prefix stays untouched, while removals/replacements still
+        # reach the model as a compact cache-safe update.
+        lines = [
+            "[MyDive context update — persistent memory/learned skills changed; apply these changes to the Saved memory and Learned general skills sections in the system prompt]"
+        ]
+        if removed_memory:
+            lines.append("## Saved memory removed")
+            lines.extend(f"- {item}" for item in removed_memory)
+        if removed_skills:
+            lines.append("## Learned general skills removed")
+            lines.extend(f"- {item}" for item in removed_skills)
+        if added_memory:
+            lines.append("## Saved memory added/updated")
+            lines.extend(f"- {item}" for item in added_memory)
+        if added_skills:
+            lines.append("## Learned general skills added/updated")
+            lines.extend(f"- {item}" for item in added_skills)
+        self.messages.append({"role": "user", "content": "\n".join(lines)})
         self._context_memory_items = memory_items
         self._context_skills_items = skill_items
         self.system_prompt = str(self.messages[0].get("content") or "")
@@ -489,28 +522,48 @@ class Agent:
                     return ""
                 older = self.messages[1:-2]
                 recent = self.messages[-2:]
+        cut = len(self.messages) - len(recent)
+        older = self.messages[1:cut]
+        recent = self.messages[cut:]
         prev_tokens = self.last_context_tokens
-        parts: list[str] = []
+        fallback_parts: list[str] = []
         if self._compacted_summary:
-            parts.append("Previous summary:\n" + self._compacted_summary)
-        parts.extend(render_message_for_summary(m) for m in older)
-        transcript = "\n".join(parts)
+            fallback_parts.append("Previous summary:\n" + self._compacted_summary)
+        fallback_parts.extend(render_message_for_summary(m) for m in older)
+        transcript = "\n".join(fallback_parts)
 
         summary = ""
         try:
             prompt = (
-                "You compress conversation history for a voice assistant's long-term working context. "
+                "Compress the conversation above into the assistant's long-term working context. "
                 "Preserve user identity (name), preferences, persona/role-play instructions and "
                 "grammar/gender requirements, decisions, current tasks and their state, important facts, "
-                "settings changed, and open questions. Be concise but complete. Output plain text bullet points."
+                "settings changed, and open questions. Be concise but complete. "
+                "Output plain text bullet points only, without calling tools."
             )
+            try:
+                tools = self.registry.schemas()
+            except Exception:  # noqa: BLE001
+                tools = []
+            # Reuse the cached main conversation prefix and session key instead of
+            # sending the full transcript as a fresh uncached request.
+            request_messages = list(self.messages[:cut])
+            if (
+                request_messages
+                and request_messages[-1].get("role") == "user"
+                and isinstance(request_messages[-1].get("content"), str)
+            ):
+                merged = dict(request_messages[-1])
+                merged["content"] = str(merged.get("content") or "") + "\n\n" + prompt
+                request_messages[-1] = merged
+            else:
+                request_messages.append({"role": "user", "content": prompt})
             response = self.llm.complete(
-                [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": "Summarize the earlier conversation:\n\n" + transcript},
-                ],
-                session_id=self._auxiliary_session_id("compact"),
+                request_messages,
+                tools=tools,
+                session_id=self.session_id,
             )
+            self._record_llm_usage(response)
             summary = (response.content or "").strip()
         except Exception as exc:  # noqa: BLE001 - compaction must never crash a session
             logger.warning("context compaction summarization failed: %s", exc)
@@ -685,6 +738,10 @@ class Agent:
                 if self._inbox_pending():
                     continue  # incorporate a late supplement/correction before answering
                 text = (response.content or "").strip()
+                if str(user_text or "").lstrip().startswith("[Child session report]") and is_silent_child_report_answer(text):
+                    if text:
+                        logger.info("child report answer treated as empty: %r", text)
+                    text = ""
                 self.messages.append({"role": "assistant", "content": text})
                 self._update_context_usage()
                 self.save_session()
