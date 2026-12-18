@@ -449,6 +449,85 @@ def test_overlay_web_block_navigation_and_js(qapp, tmp_path: Path):
 
 
 
+def test_overlay_web_block_true_per_pixel_transparency(qapp, tmp_path: Path):
+    import json
+
+    from PySide6.QtCore import Qt
+
+    from mydive.desktop.overlay import OverlayManager
+
+    page = tmp_path / "transparent.html"
+    page.write_text(
+        "<!doctype html><html><head><style>html,body{background:transparent;margin:0}"
+        ".card{width:120px;height:80px;background:#ff5500}</style></head>"
+        "<body><div class='card'></div></body></html>",
+        encoding="utf-8",
+    )
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        info = manager.show(
+            kind="web",
+            block_id="glass",
+            url=str(page),
+            width=420,
+            height=320,
+            x=40,
+            y=40,
+            background="transparent",
+            background_opacity=0,
+            opacity=1.0,
+            border=False,
+            header=False,
+            padding=0,
+        )
+        qapp.processEvents()
+        window = manager._blocks["glass"]
+        view = window._ensure_web_view()
+        # Transparent block background/chrome automatically enables the real
+        # QWebEngine per-pixel alpha background.
+        assert info["web_transparent"] is True
+        assert window.web_transparent() is True
+        assert view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+        assert view.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground) is True
+        assert view.page().backgroundColor().alpha() == 0
+        assert window._background.alpha() == 0
+
+        # Explicit web_transparent=false can force an opaque page again.
+        updated = manager.update(block_id="glass", web_transparent=False)
+        qapp.processEvents()
+        assert updated["web_transparent"] is False and window.web_transparent() is False
+        assert view.page().backgroundColor().alpha() == 255
+        assert view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
+
+        # Explicit true enables transparency even with a normal overlay background.
+        tool = OverlayTool({"_overlay": manager})
+        updated = json.loads(
+            tool.run(
+                action="update",
+                id="glass",
+                background="#11161f",
+                background_opacity=1.0,
+                web_transparent=True,
+            ).text
+        )
+        qapp.processEvents()
+        assert updated["web_transparent"] is True
+        assert view.page().backgroundColor().alpha() == 0
+        assert view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+    finally:
+        manager.close_all()
+
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        restored_win = restored._blocks["glass"]
+        assert restored_win.web_transparent() is True
+        restored_view = restored_win._ensure_web_view()
+        assert restored_view.page().backgroundColor().alpha() == 0
+        assert restored_view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+    finally:
+        restored.close_all()
+
+
 def test_overlay_text_auto_height_and_corner_anchor(qapp, tmp_path: Path):
     import json
 

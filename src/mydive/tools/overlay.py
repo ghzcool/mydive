@@ -48,8 +48,11 @@ class OverlayTool(Tool):
         "left) returns position, duration, remaining, remaining_text, progress, volume, playing, "
         "fullscreen. Actions briefly show a white fading icon at bottom center and a fading progress "
         "bar with the time remaining. "
-        "Website blocks: create with kind='web', url=<http(s) URL, domain, or local HTML file>. Control "
-        "with action='web', id=..., web_action='navigate' (url), 'back', 'forward', 'reload', 'stop', "
+        "Website blocks: create with kind='web', url=<http(s) URL, domain, or local HTML file>. Use "
+        "web_transparent=true (or background='transparent'/background_opacity=0) to enable true per-pixel "
+        "transparent QWebEngine background so CSS transparent areas reveal the desktop; use "
+        "web_transparent=false to force an opaque page. Control with action='web', id=..., "
+        "web_action='navigate' (url), 'back', 'forward', 'reload', 'stop', "
         "'zoom' (zoom), 'zoom_in', 'zoom_out', 'reset_zoom', 'run_js' (script — returns js_result), "
         "'click' (selector), 'fill' (selector + text/value), 'scroll' (direction/amount/position/"
         "percent) or 'status'. The ai can build interactive local pages via the webui tool and display "
@@ -250,6 +253,14 @@ class OverlayTool(Tool):
                 "type": "boolean",
                 "description": "Draw the bottom-right resize grip (default true; false hides it).",
             },
+            "web_transparent": {
+                "type": "boolean",
+                "description": "For web blocks: enable true per-pixel alpha transparency of QWebEngineView (QWebEnginePage background transparent, WA_TranslucentBackground) so transparent HTML/CSS areas show the desktop through the window. Auto-enabled when background is fully transparent or background_opacity=0; pass false to force an opaque page or true to keep transparency.",
+            },
+            "transparent": {
+                "type": "boolean",
+                "description": "Alias of web_transparent for kind='web' (per-pixel transparent page background).",
+            },
             "scroll": {
                 "type": "string",
                 "enum": ["auto", "always", "never"],
@@ -331,6 +342,11 @@ class OverlayTool(Tool):
                 "height",
                 "background",
                 "opacity",
+                "background_opacity",
+                "padding",
+                "grip",
+                "web_transparent",
+                "transparent",
                 "scroll",
                 "header",
                 "border",
@@ -412,6 +428,8 @@ class OverlayTool(Tool):
                 "background_opacity",
                 "padding",
                 "grip",
+                "web_transparent",
+                "transparent",
                 "scroll",
                 "auto_height",
                 "anchor",

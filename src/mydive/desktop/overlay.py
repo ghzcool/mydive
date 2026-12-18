@@ -577,6 +577,7 @@ class OverlayWindow(QWidget):
         self._web_view: Any = None
         self._web_zoom = 1.0
         self._web_error = ""
+        self._web_transparent = False
         # fullscreen state
         self._is_fullscreen = False
         self._saved_geometry: QRect | None = None
@@ -647,6 +648,64 @@ class OverlayWindow(QWidget):
 
     def show_grip(self) -> bool:
         return bool(self._show_grip)
+
+    def web_transparent(self) -> bool:
+        return bool(self._web_transparent)
+
+    def set_web_transparent(self, enabled: Any) -> None:
+        """Enable per-pixel alpha for a web block so a transparent page shows the desktop."""
+        value = _as_bool(enabled, False)
+        if value == self._web_transparent:
+            if self._web_view is not None:
+                self._apply_web_transparency()
+            return
+        self._web_transparent = value
+        self._apply_web_transparency()
+        self.update()
+
+    def _apply_web_transparency(self) -> None:
+        view = self._web_view
+        if view is None or self.kind != KIND_WEB:
+            return
+        transparent = bool(self._web_transparent)
+        try:
+            from PySide6.QtGui import QPalette as _QPalette
+
+            view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, transparent)
+            view.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, transparent)
+            if transparent:
+                view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            view.setAutoFillBackground(False)
+            view.setStyleSheet("background: transparent; border: none;" if transparent else "")
+            if transparent:
+                palette = view.palette()
+                palette.setColor(_QPalette.ColorRole.Window, QColor(0, 0, 0, 0))
+                palette.setColor(_QPalette.ColorRole.Base, QColor(0, 0, 0, 0))
+                view.setPalette(palette)
+            else:
+                try:
+                    view.setPalette(view.style().standardPalette())
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                page = view.page()
+                page.setBackgroundColor(QColor(0, 0, 0, 0) if transparent else QColor(Qt.GlobalColor.white))
+            except Exception:  # noqa: BLE001
+                pass
+            # Qt WebEngine creates internal render/focus child widgets; make them
+            # transparent too so the compositor keeps per-pixel alpha.
+            for child in view.findChildren(QWidget):
+                child.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, transparent)
+                child.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, transparent)
+                if transparent:
+                    child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+                child.setAutoFillBackground(False)
+        except Exception:  # noqa: BLE001 - transparency must never break web blocks
+            pass
+        try:
+            view.update()
+        except Exception:  # noqa: BLE001
+            pass
 
     def set_padding(self, value: Any) -> None:
         try:
@@ -1586,12 +1645,15 @@ class OverlayWindow(QWidget):
         self._web_view = view
         self._web_loading = False
         self._web_title = ""
+        self._apply_web_transparency()
         return view
 
     def _on_web_load_finished(self, ok: bool) -> None:
         self._web_loading = False
         if not ok:
             self._web_error = "page failed to load"
+        if self._web_transparent:
+            self._apply_web_transparency()
 
     def _on_web_url_changed(self, url: QUrl) -> None:
         value = url.toString()
@@ -1684,6 +1746,7 @@ class OverlayWindow(QWidget):
             "can_go_forward": can_forward,
             "zoom": round(zoom, 3),
             "web_error": self._web_error,
+            "web_transparent": bool(self._web_transparent),
         }
 
     def web_control(self, action: str, **kwargs: Any) -> dict[str, Any]:
@@ -2297,6 +2360,7 @@ class OverlayManager(QObject):
                 status = window.web_status()
                 entry["url"] = status.get("url", window.web_url())
                 entry["zoom"] = status.get("zoom", 1.0)
+                entry["web_transparent"] = bool(window.web_transparent())
             blocks.append(entry)
         payload = {
             "version": 1,
@@ -2407,6 +2471,12 @@ class OverlayManager(QObject):
                         position_s=raw.get("position"),
                     )
                 elif kind == KIND_WEB:
+                    if raw.get("web_transparent") is not None:
+                        window.set_web_transparent(raw.get("web_transparent"))
+                    else:
+                        window.set_web_transparent(
+                            window._background.alpha() == 0 or window.background_opacity() <= 0.001
+                        )
                     window.set_content(url=web_source, zoom=raw.get("zoom"))
                 elif image_file is not None:
                     window.set_content(image_path=image_file)
@@ -2798,6 +2868,8 @@ class OverlayManager(QObject):
         background_opacity: Any = None,
         padding: Any = None,
         grip: Any = None,
+        web_transparent: Any = None,
+        transparent: Any = None,
         scroll: Any = None,
         header: Any = None,
         border: Any = None,
@@ -2835,6 +2907,8 @@ class OverlayManager(QObject):
                 background_opacity=background_opacity,
                 padding=padding,
                 grip=grip,
+                web_transparent=web_transparent,
+                transparent=transparent,
                 scroll=scroll,
                 header=header,
                 border=border,
@@ -2911,6 +2985,16 @@ class OverlayManager(QObject):
             window.set_padding(padding)
         if grip is not None:
             window.set_grip(grip)
+        if resolved_kind == KIND_WEB:
+            requested_web_transparent = web_transparent if web_transparent is not None else transparent
+            if requested_web_transparent is not None:
+                window.set_web_transparent(requested_web_transparent)
+            elif created or background is not None or background_opacity is not None:
+                # A fully transparent block background / chrome also enables
+                # QWebEngine per-pixel transparency for web pages.
+                window.set_web_transparent(
+                    window._background.alpha() == 0 or window.background_opacity() <= 0.001
+                )
         has_content = (
             image_path is not None
             or html is not None
