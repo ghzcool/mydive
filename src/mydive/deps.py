@@ -97,4 +97,4 @@ def setup_resource_dependencies(deps_dir: str | Path | None = None, *, force: bo
 
 
 def dependency_pack_names() -> list[str]:
-    return ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts"]
+    return ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6"]

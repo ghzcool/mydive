@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..i18n import localize_widget_tree, tr
 from .state import display_text, state_info
 
 
@@ -251,6 +252,166 @@ def install_activity_capture(log: ActivityLog) -> None:
                 pass
 
 
+class ChildSessionDetailsDialog(QDialog):
+    """Live details dialog for one background child session."""
+
+    def __init__(self, child_manager: Any, session_id: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.child_manager = child_manager
+        self.session_id = str(session_id or "").strip()
+        self._last_summary = ""
+        self._last_prompt = ""
+        self._last_activity = ""
+        self.setWindowTitle(tr("MyDive — сессия {}").format(self.session_id))
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        self.resize(760, 620)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        self._summary_label = QLabel(self)
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self._summary_label)
+
+        layout.addWidget(QLabel("Промпт сессии:", self))
+        self._prompt_view = QPlainTextEdit(self)
+        self._prompt_view.setReadOnly(True)
+        self._prompt_view.setMinimumHeight(120)
+        layout.addWidget(self._prompt_view, 1)
+
+        layout.addWidget(QLabel("Что делает сейчас / последние сообщения:", self))
+        self._activity_view = QPlainTextEdit(self)
+        self._activity_view.setReadOnly(True)
+        self._activity_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        layout.addWidget(self._activity_view, 2)
+
+        buttons = QHBoxLayout()
+        refresh_button = QPushButton("Обновить", self)
+        close_button = QPushButton("Закрыть", self)
+        refresh_button.clicked.connect(lambda: self._guarded_refresh())
+        close_button.clicked.connect(self.close)
+        buttons.addWidget(refresh_button)
+        buttons.addStretch(1)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+
+        localize_widget_tree(self)
+        self._timer = QTimer(self)
+        self._timer.setInterval(700)
+        self._timer.timeout.connect(lambda: self._guarded_refresh())
+        self._timer.start()
+        self.refresh()
+
+    @staticmethod
+    def _guarded_refresh_bound(dialog: "ChildSessionDetailsDialog"):
+        def wrapper(*_args, **_kwargs):
+            try:
+                dialog.refresh()
+            except Exception:  # noqa: BLE001 - Qt slots must never raise
+                write_crash_log("[child details] " + traceback.format_exc())
+
+        return wrapper
+
+    def _guarded_refresh(self) -> None:
+        try:
+            self.refresh()
+        except Exception:  # noqa: BLE001 - Qt slots must never raise
+            write_crash_log("[child details] " + traceback.format_exc())
+
+    def refresh(self) -> None:
+        if self.child_manager is None:
+            self._summary_label.setText(tr("Менеджер дочерних сессий недоступен."))
+            return
+        details_method = getattr(self.child_manager, "get_session_details", None)
+        try:
+            info = (
+                details_method(self.session_id)
+                if callable(details_method)
+                else self.child_manager.get_session(self.session_id)
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._summary_label.setText(tr("Сессия {}: {}").format(self.session_id, exc))
+            return
+        name = str(info.get("name") or info.get("session_id") or self.session_id)
+        state = str(info.get("state") or "unknown")
+        role = tr(str(info.get("role") or "общая"))
+        tools = ", ".join(str(x) for x in (info.get("allowed_tools") or [])) or "—"
+        current_tool = str(info.get("current_tool") or "").strip() or "—"
+        messages = info.get("messages")
+        task_count = info.get("task_count")
+        summary_lines = [
+            tr("ID: {}   Имя: {}   Роль: {}").format(self.session_id, name, role),
+            tr("Состояние: {}   Сейчас: {}   Задач выполнено: {}   Сообщений: {}").format(
+                state, current_tool, task_count, messages
+            ),
+            tr("Инструменты: {}").format(tools),
+        ]
+        if info.get("last_error"):
+            summary_lines.append(tr("Ошибка: {}").format(info.get("last_error")))
+        if info.get("last_result") and state != "running":
+            result_text = " ".join(str(info.get("last_result") or "").split())
+            summary_lines.append(tr("Результат: {}").format(result_text[:1000]))
+        summary = "\n".join(summary_lines)
+        if summary != self._last_summary:
+            self._summary_label.setText(summary)
+            self._last_summary = summary
+
+        prompt = str(
+            info.get("prompt")
+            or info.get("current_prompt")
+            or info.get("current_task")
+            or info.get("last_prompt")
+            or info.get("last_task")
+            or ""
+        ).strip()
+        if not prompt:
+            prompt = tr("(промпт пока не сформирован)")
+        if prompt != self._last_prompt:
+            self._prompt_view.setPlainText(prompt)
+            self._last_prompt = prompt
+
+        current_task = str(info.get("current_task") or "").strip()
+        lines: list[str] = []
+        if state == "running":
+            lines.append(
+                tr("Выполняется задача: {}").format(current_task or tr("(подготовка)"))
+            )
+            if current_tool and current_tool != "—":
+                lines.append(tr("Текущий инструмент: {}").format(current_tool))
+        else:
+            lines.append(tr("Состояние: {}").format(state))
+        recent = info.get("recent_messages") or []
+        if recent:
+            lines.append("")
+            lines.append(tr("Последние сообщения:"))
+            for message in recent:
+                if not isinstance(message, dict):
+                    continue
+                role_label = str(message.get("role") or "?")
+                content = str(message.get("content") or "").strip()
+                if content:
+                    lines.append(f"[{role_label}] {content}")
+                for call in message.get("tool_calls") or []:
+                    lines.append(f"[{role_label} tool] {call}")
+        else:
+            lines.append("")
+            lines.append(tr("Сообщений пока нет."))
+        activity = "\n".join(lines)
+        if activity != self._last_activity:
+            self._activity_view.setPlainText(activity)
+            self._last_activity = activity
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        try:
+            self._timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        super().closeEvent(event)
+
+
 class LogWindow(QDialog):
     """Non-modal window with live state, terminal log and active child sessions tabs."""
 
@@ -267,10 +428,16 @@ class LogWindow(QDialog):
         super().__init__(parent)
         self.activity = activity
         self.child_manager = child_manager
+        self._details_dialog: ChildSessionDetailsDialog | None = None
         self._wake_phrase = "Алиса"
         self._state = "waiting_wake"
         self._detail = ""
         self.setWindowTitle("MyDive — активность и журнал")
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
         self.resize(820, 560)
 
         layout = QVBoxLayout(self)
@@ -325,7 +492,7 @@ class LogWindow(QDialog):
         self._log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         mono = QFont("Consolas", 9)
         self._log_view.setFont(mono)
-        self._path_label = QLabel(f"Файлы логов: {self.activity.log_dir()}", log_tab)
+        self._path_label = QLabel(tr("Файлы логов: {}").format(self.activity.log_dir()), log_tab)
         self._path_label.setStyleSheet("color: #666;")
         self._path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         log_layout.addWidget(self._path_label)
@@ -351,6 +518,7 @@ class LogWindow(QDialog):
         folder_button.clicked.connect(self._guarded(self._open_folder))
         self._clear_context_button.clicked.connect(self._guarded(self._clear_context))
         self._compact_context_button.clicked.connect(self._guarded(self._compact_context))
+        localize_widget_tree(self)
 
     def _build_sessions_tab(self) -> None:
         sessions_tab = QWidget(self)
@@ -359,6 +527,7 @@ class LogWindow(QDialog):
         hint = QLabel(
             "Фоновые дочерние сессии, которые основная сессия запускает для долгих или параллельных задач. "
             "Свободные сессии переиспользуются для похожих задач (та же роль и набор инструментов). "
+            "Двойной щелчок по строке или кнопка «Подробнее» открывает промпт, состояние и последние сообщения. "
             "Здесь их можно остановить, удалить или посмотреть результат.",
             sessions_tab,
         )
@@ -372,6 +541,9 @@ class LogWindow(QDialog):
         self._sessions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._sessions_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._sessions_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._sessions_table.cellDoubleClicked.connect(
+            lambda _row, _col: self._guarded(self._open_selected_session_details)()
+        )
         header = self._sessions_table.horizontalHeader()
         for column in range(5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -380,15 +552,18 @@ class LogWindow(QDialog):
         layout.addWidget(self._sessions_table, 1)
         buttons = QHBoxLayout()
         self._sessions_refresh_button = QPushButton("Обновить", sessions_tab)
+        self._sessions_details_button = QPushButton("Подробнее", sessions_tab)
         self._sessions_stop_button = QPushButton("Остановить", sessions_tab)
         self._sessions_delete_button = QPushButton("Удалить", sessions_tab)
         self._sessions_clear_button = QPushButton("Удалить свободные", sessions_tab)
         self._sessions_refresh_button.clicked.connect(self._guarded(self._refresh_sessions))
+        self._sessions_details_button.clicked.connect(self._guarded(self._open_selected_session_details))
         self._sessions_stop_button.clicked.connect(self._guarded(self._stop_selected_session))
         self._sessions_delete_button.clicked.connect(self._guarded(self._delete_selected_session))
         self._sessions_clear_button.clicked.connect(self._guarded(self._clear_idle_sessions))
         for button in (
             self._sessions_refresh_button,
+            self._sessions_details_button,
             self._sessions_stop_button,
             self._sessions_delete_button,
             self._sessions_clear_button,
@@ -429,7 +604,7 @@ class LogWindow(QDialog):
         try:
             sessions = self.child_manager.list_sessions()
         except Exception as exc:  # noqa: BLE001
-            self._sessions_status_label.setText(f"Не удалось получить список сессий: {exc}")
+            self._sessions_status_label.setText(tr("Не удалось получить список сессий: {}").format(exc))
             return
         selected = self._selected_session_id()
         table.setRowCount(len(sessions))
@@ -438,7 +613,7 @@ class LogWindow(QDialog):
             values = [
                 str(info.get("id") or ""),
                 str(info.get("name") or ""),
-                str(info.get("role") or "общая"),
+                tr(str(info.get("role") or "общая")),
                 str(info.get("state") or ""),
                 ", ".join(info.get("allowed_tools") or []),
                 str(info.get("current_task") or info.get("last_task") or ""),
@@ -453,24 +628,46 @@ class LogWindow(QDialog):
             table.selectRow(selected_row)
         running = sum(1 for info in sessions if info.get("state") == "running")
         self._sessions_status_label.setText(
-            f"Всего сессий: {len(sessions)}; выполняются сейчас: {running}."
+            tr("Всего сессий: {}; выполняются сейчас: {}").format(len(sessions), running)
         )
+
+    def _open_selected_session_details(self) -> None:
+        if self.child_manager is None:
+            return
+        sid = self._selected_session_id()
+        if not sid:
+            self._sessions_status_label.setText(tr("Выберите строку с дочерней сессией."))
+            return
+        try:
+            if self._details_dialog is not None:
+                try:
+                    self._details_dialog.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            dialog = ChildSessionDetailsDialog(self.child_manager, sid, self)
+            dialog.setWindowIcon(self.windowIcon())
+            self._details_dialog = dialog
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception as exc:  # noqa: BLE001
+            self._session_action_error(exc)
 
     def _session_action_error(self, exc: Exception) -> None:
         label = getattr(self, "_sessions_status_label", None)
         if label is not None:
-            label.setText(f"Ошибка: {exc}")
+            label.setText(tr("Ошибка: {}").format(exc))
 
     def _stop_selected_session(self) -> None:
         if self.child_manager is None:
             return
         sid = self._selected_session_id()
         if not sid:
-            self._sessions_status_label.setText("Выберите строку с дочерней сессией.")
+            self._sessions_status_label.setText(tr("Выберите строку с дочерней сессией."))
             return
         try:
             self.child_manager.cancel_session(sid)
-            self._sessions_status_label.setText(f"Запрошена остановка сессии {sid}.")
+            self._sessions_status_label.setText(tr("Запрошена остановка сессии {}.").format(sid))
         except Exception as exc:  # noqa: BLE001
             self._session_action_error(exc)
         self._refresh_sessions()
@@ -480,11 +677,11 @@ class LogWindow(QDialog):
             return
         sid = self._selected_session_id()
         if not sid:
-            self._sessions_status_label.setText("Выберите строку с дочерней сессией.")
+            self._sessions_status_label.setText(tr("Выберите строку с дочерней сессией."))
             return
         try:
             self.child_manager.delete_session(sid)
-            self._sessions_status_label.setText(f"Сессия {sid} удалена.")
+            self._sessions_status_label.setText(tr("Сессия {} удалена.").format(sid))
         except Exception as exc:  # noqa: BLE001
             self._session_action_error(exc)
         self._refresh_sessions()
@@ -495,7 +692,7 @@ class LogWindow(QDialog):
         try:
             result = self.child_manager.clear_idle()
             self._sessions_status_label.setText(
-                f"Удалено свободных сессий: {result.get('removed', 0)}."
+                tr("Удалено свободных сессий: {}").format(result.get("removed", 0))
             )
         except Exception as exc:  # noqa: BLE001
             self._session_action_error(exc)
@@ -558,5 +755,7 @@ class LogWindow(QDialog):
 
     def set_context(self, used_tokens: int, limit_tokens: int, ratio: float) -> None:
         percent = int(round(max(0.0, min(1.0, ratio)) * 100))
-        self._context_label.setText(f"{percent}% ({used_tokens} / {limit_tokens} токенов)")
+        self._context_label.setText(
+            tr("{}% ({} / {} токенов)").format(percent, used_tokens, limit_tokens)
+        )
         self._context_bar.setValue(percent)

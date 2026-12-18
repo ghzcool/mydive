@@ -19,15 +19,20 @@ class SkillsTool(Tool):
         "(use the memory tool for user facts/preferences). Use action='list' to review (stable [id] shown), "
         "action='search' with query, action='delete' by index/id/content (or batch ids/contents/indices), "
         "action='replace' by id/index/content with new_content, and action='clear' to erase all. "
-        "Learned skills are included in the system prompt; near-duplicate skills are ignored."
+        "Learned skills are included in the system prompt; duplicates and near-duplicates are merged into one entry on save."
     )
     parameters = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["save", "list", "delete", "clear", "replace", "search"],
-                "description": "Memory operation.",
+                "enum": ["save", "list", "delete", "clear", "replace", "search", "batch"],
+                "description": "Operation (use 'batch' with operations list for several save/delete/replace calls).",
+            },
+            "operations": {
+                "type": "array",
+                "description": "For action='batch': list of operations {action:'save'|'delete'|'replace'|'search'|'list', content?, new_content?, id?, index?, ids?, contents?, indices?, query?}.",
+                "items": {"type": "object"},
             },
             "content": {
                 "type": "string",
@@ -130,15 +135,55 @@ class SkillsTool(Tool):
         contents: list[str] | None = None,
         indices: list[int] | None = None,
         query: str | None = None,
+        operations: list[dict[str, Any]] | None = None,
     ) -> ToolResult:
         from ..memory import entry_id
 
         action = str(action).lower()
+        if action == "batch":
+            if not isinstance(operations, list) or not operations:
+                raise ValueError("operations must be a non-empty list for action='batch'")
+            if len(operations) > 100:
+                raise ValueError("too many batch operations (max 100)")
+            lines: list[str] = []
+            errors = 0
+            for index, op in enumerate(operations, start=1):
+                if not isinstance(op, dict):
+                    errors += 1
+                    lines.append(f"{index}. invalid operation (expected object)")
+                    continue
+                op_action = str(op.get("action") or "").strip().lower()
+                if op_action not in {"save", "delete", "replace", "search", "list"}:
+                    errors += 1
+                    lines.append(f"{index}. {op_action or '?'}: Error: unsupported batch action")
+                    continue
+                try:
+                    result = self.run(
+                        action=op_action,
+                        content=op.get("content"),
+                        new_content=op.get("new_content"),
+                        index=op.get("index"),
+                        id=op.get("id"),
+                        ids=op.get("ids"),
+                        contents=op.get("contents"),
+                        indices=op.get("indices"),
+                        query=op.get("query"),
+                    )
+                    if result.is_error:
+                        errors += 1
+                    lines.append(f"{index}. {op_action}: {result.text}")
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    lines.append(f"{index}. {op_action}: Error: {type(exc).__name__}: {exc}")
+            header = f"Batch skills operations: {len(operations)} executed, errors={errors}."
+            return ToolResult(text=header + "\n" + "\n".join(lines), is_error=bool(errors))
         if action == "save":
             if content is None or not str(content).strip():
                 raise ValueError("content is required for action='save'")
             idx = self.store.save(str(content))
-            return ToolResult(text=f"Saved general skill (#{idx}): {' '.join(str(content).split())}")
+            items = self.store.load()
+            stored = items[idx - 1] if 0 < idx <= len(items) else self._normalize(content)
+            return ToolResult(text=f"Saved general skill (#{idx}): {stored}")
         items = self.store.load()
         if action == "list":
             if not items:

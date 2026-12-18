@@ -232,6 +232,7 @@ system_prompt_extra = ""
 disabled = []
 
 [desktop]
+language = "ru"               # ui language code; empty = system language (English fallback)
 pause_hotkey = "ctrl+alt+m"   # global hotkey to pause/resume listening; empty disables it
 indicator_width = 240         # on-screen indicator width in px (180-460)
 indicator_opacity = 0.85      # indicator opacity level 0.25-1.0

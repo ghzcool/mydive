@@ -7,6 +7,7 @@ import locale
 import os
 import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,139 @@ def _atomic_write(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _looks_binary(raw: bytes) -> bool:
+    sample = raw[:4096]
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    control = sum(1 for byte in sample if byte < 9 or 13 < byte < 32)
+    return control / float(len(sample)) > 0.1
+
+
+def _detect_file_details(path: Path, encoding: str = "auto") -> tuple[str, int | None]:
+    raw = path.read_bytes()
+    requested = str(encoding or "auto").strip().lower()
+    if _looks_binary(raw) and requested in {"", "auto"}:
+        return "binary", None
+    try:
+        text, used = _decode_bytes(raw, encoding)
+    except ValueError:
+        return "binary", None
+    if _looks_binary(raw):
+        return "binary", None
+    return used, len(text.splitlines())
+
+
+class ListDirTool(Tool):
+    name = "list_dir"
+    description = (
+        "List the immediate contents of a directory (folders and files) without shell commands. "
+        "Shows entry type and file size; hidden dot-entries are skipped unless include_hidden=true."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Directory path (absolute or relative to the MyDive root; default current root).",
+            },
+            "include_hidden": {
+                "type": "boolean",
+                "description": "Include hidden dot-files and dot-folders (default false).",
+            },
+        },
+        "required": [],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self._root = Path(str(self.options.get("_root", "."))).expanduser()
+
+    def run(self, path: str = ".", include_hidden: bool = False, details: bool = False) -> ToolResult:
+        target = _resolve(self._root, path or ".")
+        if not target.exists():
+            raise FileNotFoundError(f"directory not found: {target}")
+        if not target.is_dir():
+            raise ValueError(f"path is not a directory: {target}")
+        entries: list[Path] = []
+        for child in target.iterdir():
+            if not include_hidden and child.name.startswith("."):
+                continue
+            entries.append(child)
+        entries.sort(key=lambda item: (not item.is_dir(), item.name.lower()))
+        lines = [f"Directory: {target}", f"Entries: {len(entries)}", "---"]
+        for child in entries:
+            if child.is_dir():
+                lines.append(f"[DIR]  {child.name}")
+            else:
+                try:
+                    size = child.stat().st_size
+                except OSError:
+                    size = 0
+                if details:
+                    try:
+                        enc, line_count = _detect_file_details(child)
+                    except OSError:
+                        enc, line_count = "?", None
+                    suffix = f" {enc or '?'}"
+                    if line_count is not None:
+                        suffix += f" lines={line_count}"
+                    lines.append(f"[FILE] {size:>10}{suffix} {child.name}")
+                else:
+                    lines.append(f"[FILE] {size:>10} {child.name}")
+        return ToolResult(text="\n".join(lines))
+
+
+class FileInfoTool(Tool):
+    name = "file_info"
+    description = (
+        "Report a file's size in bytes, detected text encoding, line count and modification time "
+        "(without reading/printing full content), or basic directory info."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File or directory path."},
+            "encoding": {
+                "type": "string",
+                "description": "Optional explicit encoding instead of automatic detection.",
+            },
+        },
+        "required": ["path"],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self._root = Path(str(self.options.get("_root", "."))).expanduser()
+
+    def run(self, path: str, encoding: str = "auto") -> ToolResult:
+        target = _resolve(self._root, path)
+        if not target.exists():
+            raise FileNotFoundError(f"path not found: {target}")
+        stat = target.stat()
+        modified = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
+        if target.is_dir():
+            try:
+                count = sum(1 for _ in target.iterdir())
+            except OSError:
+                count = 0
+            return ToolResult(
+                text=f"Path: {target}\nType: directory\nEntries: {count}\nSize: {stat.st_size} bytes\nModified: {modified}"
+            )
+        raw = target.read_bytes()
+        used_encoding, lines_count = _detect_file_details(target, encoding)
+        lines = [
+            f"Path: {target}",
+            "Type: file",
+            f"Size: {len(raw)} bytes",
+            f"Encoding: {used_encoding}",
+            f"Lines: {lines_count if lines_count is not None else 'n/a'}",
+            f"Modified: {modified}",
+        ]
+        return ToolResult(text="\n".join(lines))
 
 
 class ReadFileTool(Tool):
@@ -361,3 +495,212 @@ class SearchFilesTool(Tool):
             f"Results: {len(results)}" + (f" (limit {limit} reached)" if len(results) >= limit else ""),
         ]
         return ToolResult(text="\n".join(header + ["---"] + results))
+
+
+
+class BatchFilesTool(Tool):
+    name = "batch_files"
+    description = (
+        "Run several file operations in one call. Args: operations list of objects (or action + paths shortcut "
+        "for read/list_dir/file_info). Operation actions: read (ReadFileTool args), write (write_file), edit "
+        "(edit_file), search (search_files), list_dir (directory listing; includes file sizes and detected "
+        "encodings when details=true, default true), file_info (size/encoding/lines/modified). Returns a "
+        "captioned result block per operation and a summary. Prefer single read_file/write_file/edit_file/"
+        "search_files for one file; use batch_files for multiple files/directories."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "operations": {
+                "type": "array",
+                "description": "Ordered file operations; each object has action and path plus action-specific args.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["read", "write", "edit", "search", "list_dir", "file_info"],
+                        },
+                        "path": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "content": {"type": "string"},
+                        "old": {"type": "string"},
+                        "new": {"type": "string"},
+                        "old_string": {"type": "string"},
+                        "new_string": {"type": "string"},
+                        "replace_all": {"type": "boolean"},
+                        "encoding": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                        "line_numbers": {"type": "boolean"},
+                        "append": {"type": "boolean"},
+                        "query": {"type": "string"},
+                        "pattern": {"type": "string"},
+                        "regex": {"type": "boolean"},
+                        "case_sensitive": {"type": "boolean"},
+                        "max_results": {"type": "integer"},
+                        "include_hidden": {"type": "boolean"},
+                        "details": {"type": "boolean"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            "action": {
+                "type": "string",
+                "enum": ["read", "list_dir", "file_info"],
+                "description": "Shortcut action for use with top-level paths.",
+            },
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Shortcut list of paths for action read/list_dir/file_info.",
+            },
+            "stop_on_error": {
+                "type": "boolean",
+                "description": "Stop after the first failed operation (default false; all are attempted).",
+            },
+            "encoding": {"type": "string", "description": "Optional encoding shortcut for read/file_info."},
+            "include_hidden": {"type": "boolean", "description": "Shortcut for list_dir."},
+            "details": {"type": "boolean", "description": "Shortcut for list_dir details (default true in batch)."},
+        },
+        "required": [],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self._root = Path(str(self.options.get("_root", "."))).expanduser()
+
+    def _tool_options(self, name: str, path_value: str | None) -> dict[str, Any]:
+        options = {"_root": str(self._root)}
+        if path_value and not Path(path_value).expanduser().is_absolute():
+            # read/write/edit/search resolve relative paths under root already; list/info too.
+            pass
+        return options
+
+    def _dispatch(self, op: dict[str, Any]) -> ToolResult:
+        action = str(op.get("action") or "").strip().lower()
+        aliases = {
+            "read_file": "read",
+            "write_file": "write",
+            "edit_file": "edit",
+            "search_files": "search",
+            "list_dir": "list_dir",
+            "list_directory": "list_dir",
+            "ls": "list_dir",
+            "dir": "list_dir",
+            "file_info": "file_info",
+            "stat": "file_info",
+            "info": "file_info",
+        }
+        action = aliases.get(action, action)
+        path_value = str(op.get("path") or "").strip()
+        options = self._tool_options(action, path_value)
+        if action == "read":
+            return ReadFileTool(options).run(
+                path=str(op.get("path") or ""),
+                encoding=str(op.get("encoding") or "auto"),
+                start_line=op.get("start_line"),
+                end_line=op.get("end_line"),
+                line_numbers=bool(op.get("line_numbers", False)),
+            )
+        if action == "write":
+            return WriteFileTool(options).run(
+                path=str(op.get("path") or ""),
+                content=str(op.get("content") if op.get("content") is not None else ""),
+                encoding=str(op.get("encoding") or "utf-8"),
+                append=bool(op.get("append", False)),
+            )
+        if action == "edit":
+            old = op.get("old", op.get("old_string", op.get("find")))
+            new = op.get("new", op.get("new_string", op.get("replace")))
+            return EditFileTool(options).run(
+                path=str(op.get("path") or ""),
+                old=old,
+                new=new,
+                replace_all=bool(op.get("replace_all", False)),
+                encoding=str(op.get("encoding") or "auto"),
+            )
+        if action == "search":
+            return SearchFilesTool(options).run(
+                path=str(op.get("path") or "."),
+                pattern=str(op.get("pattern") or "*"),
+                query=op.get("query", op.get("content")),
+                regex=bool(op.get("regex", False)),
+                case_sensitive=bool(op.get("case_sensitive", False)),
+                max_results=int(op.get("max_results") or 200),
+                include_hidden=bool(op.get("include_hidden", False)),
+            )
+        if action == "list_dir":
+            result = ListDirTool(options).run(
+                path=str(op.get("path") or "."),
+                include_hidden=bool(op.get("include_hidden", False)),
+                details=bool(op.get("details", True)),
+            )
+            return result
+        if action == "file_info":
+            return FileInfoTool(options).run(
+                path=str(op.get("path") or ""),
+                encoding=str(op.get("encoding") or "auto"),
+            )
+        raise ValueError(f"Unsupported batch_files operation: {action}")
+
+    def run(
+        self,
+        operations: list[dict[str, Any]] | None = None,
+        action: str | None = None,
+        paths: list[str] | str | None = None,
+        stop_on_error: bool = False,
+        encoding: str | None = None,
+        include_hidden: bool | None = None,
+        details: bool | None = None,
+        **kwargs: Any,
+    ) -> ToolResult:
+        ops: list[dict[str, Any]] = []
+        if operations is None:
+            operations = kwargs.get("items")
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                raise ValueError("operations must be a non-empty list")
+            for item in operations:
+                if not isinstance(item, dict):
+                    raise ValueError("each operation must be an object")
+                ops.append(dict(item))
+        elif action and paths is not None:
+            tl_action = str(action).strip().lower()
+            if tl_action not in {"read", "read_file", "list_dir", "list_directory", "ls", "file_info", "stat"}:
+                raise ValueError("shortcut action+paths supports read, list_dir or file_info; use operations for write/edit")
+            path_list = [paths] if isinstance(paths, str) else list(paths)
+            if not path_list:
+                raise ValueError("paths must be non-empty")
+            for path_value in path_list:
+                op = {"action": tl_action, "path": str(path_value)}
+                if encoding:
+                    op["encoding"] = encoding
+                if include_hidden is not None:
+                    op["include_hidden"] = bool(include_hidden)
+                if details is not None:
+                    op["details"] = bool(details)
+                ops.append(op)
+        else:
+            raise ValueError("provide operations list or action + paths")
+        if len(ops) > 100:
+            raise ValueError("too many operations (max 100)")
+        blocks: list[str] = []
+        errors = 0
+        for index, op in enumerate(ops, start=1):
+            act = str(op.get("action") or "?")
+            path_hint = str(op.get("path") or op.get("paths") or "")
+            try:
+                result = self._dispatch(op)
+                if result.is_error:
+                    errors += 1
+                blocks.append(f"[{index}] {act} {path_hint}\n{result.text}")
+                if result.is_error and stop_on_error:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                blocks.append(f"[{index}] {act} {path_hint}\nError: {type(exc).__name__}: {exc}")
+                if stop_on_error:
+                    break
+        header = f"Batch files: {len(ops)} operation(s), errors={errors}."
+        return ToolResult(text=header + "\n---\n" + "\n\n---\n\n".join(blocks), is_error=bool(errors))

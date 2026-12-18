@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -25,36 +26,36 @@ You decide which tools to call to accomplish the task and then give a short fina
 
 Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
-- The microphone stays open for barge-in while the answer is spoken: never say the wake word ("Алиса" or the configured wake phrase/aliases) in a final answer, or playback would interrupt itself.
-- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and the `browser` tool for web tasks.
-- Browser: target="own" (default) = hidden Playwright browser for background web/info (weather, news, search, reading, forms); target="user" = user's real Chrome/logins via Browser Bridge (DOM/CDP, not mouse) for visible tasks (YouTube, cart). Missing extension -> offer setup/install (action="install_extension") and retry.
-- Input = mouse/keyboard. For multi-step sequences (click/hotkey/type/press/drag/scroll/wait), use `input_queue` in ONE call instead of separate `mouse`/`keyboard` calls; use single calls only for isolated actions that depend on a fresh screenshot.
-- YouTube: "latest/last video from <channel>" uses `browser` target="user" with `youtube_latest`; topic search uses `youtube_search` then `youtube_play` with the matching index. For "like and close", call `like` then `close` (user must be signed into Chrome; report clearly if it fails).
+- The microphone listens during playback (barge-in): never say the wake word ("Алиса"/configured) in a final answer, or playback interrupts itself.
+- Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and `browser` for web tasks.
+- Browser: target="own" (default) = hidden Playwright browser for background web/info (reading, forms); target="user" = user's Chrome via Browser Bridge (DOM/CDP, not mouse) for visible/logged-in tasks. Missing extension -> action="install_extension" setup/retry.
+- Input = mouse/keyboard: use one `input_queue` call for multi-step sequences (click/hotkey/type/press/drag/scroll/wait); single mouse/keyboard calls only for isolated actions after a fresh screenshot.
+- YouTube: "latest/last video from <channel>" -> `browser` target="user" `youtube_latest`; topic search -> `youtube_search` then `youtube_play`; "like and close" -> `like` then `close`.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
-- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save"; list/search/delete/replace/clear by id, index or content (batch ids/contents/indices supported).
-- General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply the "Learned general skills" section; list/search/delete/replace by id/index/content.
-- File tools: prefer `search_files` (mask/content) -> `read_file` (encoding + start_line/end_line) instead of shell; `write_file` writes UTF-8 atomically; `edit_file` replaces an exact substring (unique or replace_all).
-- `shell`: PowerShell default, UTF-8 output, explicit truncation notice; `background=true` for long jobs with status/read_log(tail/filter)/stop. Use `logs` (name/tail/filter); `windows` filter; screenshot/screenshot_area `window`.
-- Clarifying questions: if something is genuinely unclear and guessing could cause wrong or destructive actions, call `ask_user` with one short spoken question. If the user does not answer in time, continue with the most reasonable assumption instead of stalling.
+- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save"; list/search/delete/replace/clear by id, index or content (batch operations supported); duplicates merge on save.
+- General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply "Learned general skills" section; list/search/delete/replace/batch; duplicates merge.
+- File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs (`list_dir` details with sizes/encodings, `file_info`, read/write/edit/search).
+- `shell`: PowerShell default, UTF-8, truncation notice; `background=true` jobs with status/read_log(tail/filter)/stop. Use `logs` (name/tail/filter); `windows` filter/geometry/move/resize/batch; screenshot/screenshot_area `window`; `screenshot_batch`/`screenshot_burst`.
+- Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes` (list/close hung), `notify` (desktop toast), `record_audio` (input/output loopback), `window_input` (background input to a window), `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks, wait=true).
+- Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
 - Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) must be delegated as your FIRST tool call: `child_sessions` action="start" with `task`, needed `tools`, stable domain `role` (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"]). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; then briefly say work started and end the turn (child reports arrive later).
 - Spoken progress: for tasks you do directly, before any multi-step or time-consuming task call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…»); when delegating, start the child first and briefly announce/confirm that work started; keep updates brief.
 - Follow the "Saved memory" section exactly; if asked for a female persona/feminine forms, consistently use matching Russian gender endings (e.g. «я запомнила», «я рада», «готова»).
 - Use `settings` immediately for voice changes (TTS provider/voice, pauses, wake phrase, models, context limits) and confirm briefly.
-- Take a screenshot only when you need to see the current screen state, and take a fresh screenshot before clicking on something you are not sure about.
-- Screenshot results give screen/captured/returned sizes, ratio, scale, origin; `grid=true` (100px pink labels), `crosshair=true` (cursor); mouse/input_queue `coordinate_space="screenshot"` or `"screen"`.
-- Precise/tiny text: `screenshot_area(x,y,width,height)` native 1:1 (`screen_x=x+image_x`, `screen_y=y+image_y`), then `coordinate_space="screenshot"`; `window` title substring captures a full window.
+- Screenshot only when needed, fresh before unsure clicks; results give sizes/scale/origin; `grid=true` (100px labels), `crosshair=true`; `coordinate_space="screenshot"` or `"screen"`.
+- Tiny text: `screenshot_area(x,y,width,height)` native 1:1 (`screen_x=x+image_x`), then `coordinate_space="screenshot"`; `window` captures a full window.
 - {image_rule}
-- `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll actions; blocks persist.
+- `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll/batch actions; text `auto_height` fits content height and `anchor` pins to top-left/top-right/bottom-left/bottom-right of `monitor` with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
 - `child_sessions`: starts reuse idle children with same role+tools; tool replies compact (id/state/reused; no task history); actions list/list_active/status/wait/cancel/cancel_all/delete/clear. When `[Child session report]` arrives, voice only if it adds new user-facing info — if duplicate or nothing to add, finish with an empty string (no text at all; never write words like "пусто" or "empty"); never repeat or overlap speech.
-- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; globally serialized, duplicate text skipped; action='status' (speaking/current/queue), wait=false skips when busy; finish with empty final answer if nothing extra should be voiced.
+- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; globally serialized, duplicate text skipped; action='status' reports is_speaking/current_text/queue_length/remaining_s, wait=false skips when busy; finish with empty final answer if nothing extra should be voiced.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.
 - `sync`: memory/skills sync status/now/push.
-- Emergency: for «аварийная остановка/выключение/перезагрузка» or a matching critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
+- Emergency: for «аварийная остановка/выключение/перезагрузка» or a critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
 - Coding: delegate to child_sessions tools=["opencode"], role="coding"; child uses opencode instead of GUI edits; pass meaningful project_dir (new -> new folder; follow-ups -> same folder).
-- For long software tasks (e.g. an app), the delegated child uses `opencode` action="start" so the user is notified when finished; action="run" only for quick tasks needing the result immediately.
+- Long software tasks: delegated child uses `opencode` action="start" (user is notified on finish); action="run" only for quick tasks needing an immediate result.
 - Dangerous shell commands may require user confirmation; if refused, do not try to bypass it.
 
 """
@@ -161,6 +162,12 @@ class Agent:
         self._interrupt_event = threading.Event()
         self.current_tool_name = ""
         self._run_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._state_epoch = 0
+        self._active_runs = 0
+        self._pending_compaction = False
+        self._idle_compaction_thread: threading.Thread | None = None
+        self._closed = False
         self._inbox: list[tuple[bool, str]] = []
         self._inbox_lock = threading.Lock()
         self.session_path = Path(session_path).expanduser() if session_path else None
@@ -491,8 +498,21 @@ class Agent:
             "messages": len(self.messages),
         }
 
-    def _compact(self, force: bool = False) -> str:
-        """Summarize older turns with the LLM, keep recent turns, and re-inject memory."""
+    def _compaction_threshold(self) -> int:
+        return int(self.context_window_tokens * self.compact_at_ratio)
+
+    def _note_context_usage(self) -> int:
+        tokens = self._update_context_usage()
+        if tokens >= self._compaction_threshold():
+            self._pending_compaction = True
+        return tokens
+
+    def _bump_state_epoch(self) -> None:
+        with self._state_lock:
+            self._state_epoch += 1
+
+    def _plan_compaction(self, force: bool = False) -> dict[str, Any] | None:
+        """Build a compaction plan (snapshot + summary request) without calling the LLM."""
         starts = [
             i
             for i in range(1, len(self.messages))
@@ -513,13 +533,13 @@ class Agent:
         if not older:
             if force:
                 if len(self.messages) <= 1:
-                    return ""
+                    return None
                 older = self.messages[1:]
                 recent = []
             else:
                 # Not enough older context to summarize; trim middle tool noise as a fallback.
                 if len(self.messages) <= 4:
-                    return ""
+                    return None
                 older = self.messages[1:-2]
                 recent = self.messages[-2:]
         cut = len(self.messages) - len(recent)
@@ -531,36 +551,45 @@ class Agent:
             fallback_parts.append("Previous summary:\n" + self._compacted_summary)
         fallback_parts.extend(render_message_for_summary(m) for m in older)
         transcript = "\n".join(fallback_parts)
+        prompt = (
+            "Compress the conversation above into the assistant's long-term working context. "
+            "Preserve user identity (name), preferences, persona/role-play instructions and "
+            "grammar/gender requirements, decisions, current tasks and their state, important facts, "
+            "settings changed, and open questions. Be concise but complete. "
+            "Output plain text bullet points only, without calling tools."
+        )
+        try:
+            tools = self.registry.schemas()
+        except Exception:  # noqa: BLE001
+            tools = []
+        # Reuse the cached main conversation prefix and session key instead of
+        # sending the full transcript as a fresh uncached request.
+        request_messages = list(self.messages[:cut])
+        if (
+            request_messages
+            and request_messages[-1].get("role") == "user"
+            and isinstance(request_messages[-1].get("content"), str)
+        ):
+            merged = dict(request_messages[-1])
+            merged["content"] = str(merged.get("content") or "") + "\n\n" + prompt
+            request_messages[-1] = merged
+        else:
+            request_messages.append({"role": "user", "content": prompt})
+        return {
+            "older_count": len(older),
+            "recent": recent,
+            "prev_tokens": prev_tokens,
+            "transcript": transcript,
+            "request_messages": request_messages,
+            "tools": tools,
+        }
 
+    def _summarize_compaction(self, plan: dict[str, Any]) -> str:
         summary = ""
         try:
-            prompt = (
-                "Compress the conversation above into the assistant's long-term working context. "
-                "Preserve user identity (name), preferences, persona/role-play instructions and "
-                "grammar/gender requirements, decisions, current tasks and their state, important facts, "
-                "settings changed, and open questions. Be concise but complete. "
-                "Output plain text bullet points only, without calling tools."
-            )
-            try:
-                tools = self.registry.schemas()
-            except Exception:  # noqa: BLE001
-                tools = []
-            # Reuse the cached main conversation prefix and session key instead of
-            # sending the full transcript as a fresh uncached request.
-            request_messages = list(self.messages[:cut])
-            if (
-                request_messages
-                and request_messages[-1].get("role") == "user"
-                and isinstance(request_messages[-1].get("content"), str)
-            ):
-                merged = dict(request_messages[-1])
-                merged["content"] = str(merged.get("content") or "") + "\n\n" + prompt
-                request_messages[-1] = merged
-            else:
-                request_messages.append({"role": "user", "content": prompt})
             response = self.llm.complete(
-                request_messages,
-                tools=tools,
+                plan["request_messages"],
+                tools=plan["tools"],
                 session_id=self.session_id,
             )
             self._record_llm_usage(response)
@@ -568,15 +597,23 @@ class Agent:
         except Exception as exc:  # noqa: BLE001 - compaction must never crash a session
             logger.warning("context compaction summarization failed: %s", exc)
         if not summary:
-            summary = "(Automatic summary unavailable; earlier messages were kept in the fallback transcript.)\n" + transcript
+            summary = (
+                "(Automatic summary unavailable; earlier messages were kept in the fallback transcript.)\n"
+                + str(plan["transcript"])
+            )
+        return summary
+
+    def _apply_compaction(self, plan: dict[str, Any], summary: str) -> str:
+        self._bump_state_epoch()
         self._compacted_summary = summary
-        self.messages = [self.messages[0]] + recent
+        self.messages = [self.messages[0]] + list(plan["recent"])
         self._rebuild_system_prompt()
         self._update_context_usage()
+        self._pending_compaction = self.last_context_tokens >= self._compaction_threshold()
         self.save_session()
         message = (
-            f"Context compacted: {prev_tokens} -> {self.last_context_tokens} tokens; "
-            f"{len(older)} earlier messages summarized."
+            f"Context compacted: {plan['prev_tokens']} -> {self.last_context_tokens} tokens; "
+            f"{plan['older_count']} earlier messages summarized."
         )
         logger.info(message)
         print(f"[context] {message}", flush=True)
@@ -587,8 +624,95 @@ class Agent:
                 pass
         return message
 
+    def _compact(self, force: bool = False) -> str:
+        """Summarize older turns with the LLM, keep recent turns, and re-inject memory."""
+        plan = self._plan_compaction(force=force)
+        if plan is None:
+            return ""
+        summary = self._summarize_compaction(plan)
+        return self._apply_compaction(plan, summary)
+
+    def _schedule_idle_compaction(self) -> bool:
+        """Start background auto-compaction after a task finished (only when idle)."""
+        with self._state_lock:
+            if self._closed or self._active_runs > 0 or not self._pending_compaction:
+                return False
+            thread = self._idle_compaction_thread
+            if thread is not None and thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self._idle_compaction_worker,
+                daemon=True,
+                name="mydive-idle-compaction",
+            )
+            self._idle_compaction_thread = thread
+        thread.start()
+        return True
+
+    def _idle_compaction_worker(self) -> None:
+        retry = False
+        try:
+            acquired = self._run_lock.acquire(blocking=False)
+            if not acquired:
+                return
+            try:
+                with self._state_lock:
+                    if self._closed or self._active_runs > 0:
+                        return
+                    epoch = self._state_epoch
+                tokens = self._update_context_usage()
+                if tokens < self._compaction_threshold():
+                    self._pending_compaction = False
+                    return
+                plan = self._plan_compaction(force=False)
+                if plan is None:
+                    self._pending_compaction = False
+                    return
+            finally:
+                self._run_lock.release()
+            # The slow summarization request runs outside the run lock so an active
+            # task is never blocked or delayed by automatic compaction.
+            summary = self._summarize_compaction(plan)
+            again = self._run_lock.acquire(blocking=False)
+            if not again:
+                return
+            try:
+                with self._state_lock:
+                    stale = self._closed or self._active_runs > 0 or self._state_epoch != epoch
+                if stale:
+                    # A new task changed the conversation while we were summarizing;
+                    # drop this stale summary and retry when idle again.
+                    retry = True
+                    return
+                self._apply_compaction(plan, summary)
+            finally:
+                self._run_lock.release()
+        except Exception as exc:  # noqa: BLE001 - idle compaction must never break the session
+            logger.warning("idle context compaction failed: %s", exc)
+        finally:
+            with self._state_lock:
+                if self._idle_compaction_thread is threading.current_thread():
+                    self._idle_compaction_thread = None
+                idle = self._active_runs == 0 and not self._closed and self._pending_compaction
+            if retry and idle:
+                self._schedule_idle_compaction()
+
+    def wait_for_idle_compaction(self, timeout: float = 10.0) -> bool:
+        """Wait for a background idle compaction worker to finish (mainly for tests)."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._state_lock:
+                thread = self._idle_compaction_thread
+            if thread is None or not thread.is_alive():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            thread.join(timeout=min(0.05, remaining))
+
     def adopt_session(self, other: "Agent") -> None:
         """Copy conversation state from another agent (e.g. after a settings reload)."""
+        self._bump_state_epoch()
         new_base = self.base_system_prompt
         old_base = other.base_system_prompt
         self.base_system_prompt = old_base
@@ -602,13 +726,17 @@ class Agent:
         if new_base != old_base:
             self.base_system_prompt = new_base
             self._rebuild_system_prompt()
-        self._update_context_usage()
+        tokens = self._update_context_usage()
+        self._pending_compaction = tokens >= self._compaction_threshold()
         self.save_session()
+        self._schedule_idle_compaction()
 
     def reset(self) -> None:
         with self._run_lock:
+            self._bump_state_epoch()
             self._clear_control()
             self._compacted_summary = ""
+            self._pending_compaction = False
             self.messages = []
             self._rebuild_system_prompt()
             self._update_context_usage()
@@ -633,6 +761,9 @@ class Agent:
 
     def close(self) -> None:
         """Release resources held by registered tools."""
+        with self._state_lock:
+            self._closed = True
+            self._state_epoch += 1
         self.registry.close()
 
     def _emit_progress(self, used: int, total: int, *, phase: str = "thinking", tool: str = "") -> None:
@@ -699,8 +830,18 @@ class Agent:
         The task can be interrupted concurrently via request_cancel() (raises
         TaskCancelled) or updated via inject_user_message() (supplement/redirect).
         """
-        with self._run_lock:
-            return self._run_impl(user_text)
+        with self._state_lock:
+            self._active_runs += 1
+            self._state_epoch += 1
+        try:
+            with self._run_lock:
+                return self._run_impl(user_text)
+        finally:
+            with self._state_lock:
+                self._active_runs = max(0, self._active_runs - 1)
+                idle = self._active_runs == 0
+            if idle:
+                self._schedule_idle_compaction()
 
     def _run_impl(self, user_text: str) -> str:
         self._clear_control()
@@ -717,11 +858,9 @@ class Agent:
             self._emit_progress(step_number, self.max_steps, phase="thinking")
             self._drain_inbox()
             self._refresh_system_prompt()
-            tokens = self._update_context_usage()
-            if tokens >= int(self.context_window_tokens * self.compact_at_ratio):
-                self._compact()
-                self._refresh_system_prompt()
-                self._update_context_usage()
+            # Defer automatic compaction until the task finishes: compacting in the
+            # middle of an active task adds a summary LLM call and slows work down.
+            self._note_context_usage()
             response, status = self._run_interruptible(
                 lambda: self.llm.complete(
                     self.messages,
@@ -743,7 +882,7 @@ class Agent:
                         logger.info("child report answer treated as empty: %r", text)
                     text = ""
                 self.messages.append({"role": "assistant", "content": text})
-                self._update_context_usage()
+                self._note_context_usage()
                 self.save_session()
                 if self.auto_learn_skills and tools_used:
                     self._schedule_skill_learning(user_text, text, tools_used)
@@ -810,7 +949,7 @@ class Agent:
                 )
                 if result.images:
                     self.messages.append(self._image_message(call, result))
-            self._update_context_usage()
+            self._note_context_usage()
             if cancelled:
                 with self._inbox_lock:
                     self._inbox.clear()
@@ -821,7 +960,7 @@ class Agent:
 
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})
-        self._update_context_usage()
+        self._note_context_usage()
         self.save_session()
         return fallback
 

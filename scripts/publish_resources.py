@@ -30,7 +30,7 @@ def main() -> int:
     version = sys.argv[1] if len(sys.argv) > 1 else "1.0.0"
     root = Path(__file__).resolve().parents[1]
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "mydive-publish-resources", "Accept": "application/vnd.github+json"}
-    client = httpx.Client(headers=headers, timeout=300.0, follow_redirects=True)
+    client = httpx.Client(headers=headers, timeout=1800.0, follow_redirects=True)
 
     rel_resp = client.get(f"{API}/repos/{REPO}/releases/tags/{RESOURCES_TAG}")
     if rel_resp.status_code == 404:

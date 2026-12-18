@@ -7,6 +7,7 @@ import threading
 from typing import Any, Callable
 
 from ..config import Config
+from ..i18n import tr
 from ..runtime.voice import build_voice_assistant
 
 
@@ -312,14 +313,14 @@ class AssistantService:
         assistant = self._current_assistant()
         agent = getattr(assistant, "agent", None) if assistant is not None else None
         if agent is None:
-            self._emit_context_action(f"Контекст недоступен: ассистент не запущен.")
+            self._emit_context_action(tr("Контекст недоступен: ассистент не запущен."))
             return False
 
         def worker() -> None:
             try:
                 message = str(action(agent) or "")
             except Exception as exc:  # noqa: BLE001
-                message = f"Ошибка {label}: {type(exc).__name__}: {exc}"
+                message = tr("Ошибка {}: {}: {}").format(label, type(exc).__name__, exc)
                 print(f"[desktop] {message}", file=sys.stderr, flush=True)
             if message:
                 self._emit_context_action(message)
@@ -329,12 +330,14 @@ class AssistantService:
 
     def clear_context(self) -> bool:
         return self._run_context_action(
-            "очистки контекста", lambda agent: str(agent.clear_context() or "Контекст сессии очищен.")
+            tr("очистки контекста"),
+            lambda agent: str(agent.clear_context() or tr("Контекст сессии очищен.")),
         )
 
     def compact_context(self) -> bool:
         return self._run_context_action(
-            "сжатия контекста", lambda agent: str(agent.compact_context() or "Контекст сжат.")
+            tr("сжатия контекста"),
+            lambda agent: str(agent.compact_context() or tr("Контекст сжат.")),
         )
 
     def pause(self) -> None:

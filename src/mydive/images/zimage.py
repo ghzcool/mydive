@@ -175,7 +175,7 @@ class ZImageClient(ImageClient):
                     "stable-diffusion.dll and the CUDA/cuBLAS DLLs, or clear it to use the bundled runtime."
                 )
             else:
-                hint = "Reinstall MyDive (the runtime is bundled) or set images.zimage.runtime_dir explicitly."
+                hint = "Download/update resources (the runtime is in the resources release) or set images.zimage.runtime_dir explicitly."
             raise RuntimeError(
                 f"stable-diffusion.cpp runtime not found in '{self.runtime_dir}' "
                 f"(missing: {', '.join(missing)}). {hint}"

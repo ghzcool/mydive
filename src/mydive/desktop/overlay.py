@@ -12,6 +12,7 @@ import base64
 import html as html_lib
 import io
 import json
+import math
 import re
 import threading
 import time
@@ -107,6 +108,44 @@ def normalize_group(value: Any) -> str:
     return text[:80]
 
 
+ANCHOR_VALUES = ("top-left", "top-right", "bottom-left", "bottom-right")
+_ANCHOR_ALIASES = {
+    "top-left": "top-left",
+    "top_left": "top-left",
+    "topleft": "top-left",
+    "tl": "top-left",
+    "верх-лево": "top-left",
+    "top-right": "top-right",
+    "top_right": "top-right",
+    "topright": "top-right",
+    "tr": "top-right",
+    "верх-право": "top-right",
+    "bottom-left": "bottom-left",
+    "bottom_left": "bottom-left",
+    "bottomleft": "bottom-left",
+    "bl": "bottom-left",
+    "низ-лево": "bottom-left",
+    "bottom-right": "bottom-right",
+    "bottom_right": "bottom-right",
+    "bottomright": "bottom-right",
+    "br": "bottom-right",
+    "низ-право": "bottom-right",
+}
+
+
+def normalize_anchor(value: Any, default: str = "") -> str:
+    """Normalize an overlay screen-corner anchor (or empty string when unset)."""
+    if value is None:
+        return default
+    text = str(value).strip().lower().replace(" ", "-")
+    if not text:
+        return default
+    resolved = _ANCHOR_ALIASES.get(text)
+    if resolved is None:
+        raise ValueError("anchor must be one of: top-left, top-right, bottom-left, bottom-right")
+    return resolved
+
+
 def normalize_scroll(value: Any, default: str = "auto") -> str:
     if value is None:
         return default
@@ -135,6 +174,23 @@ def _as_bool(value: Any, default: bool = True) -> bool:
     if text in {"0", "false", "no", "off", "нет", "выкл"}:
         return False
     return bool(value)
+
+
+def _parse_overlay_color(value: Any) -> QColor:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"transparent", "none"}:
+        return QColor(0, 0, 0, 0)
+    rgba = re.fullmatch(r"rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)", text, re.IGNORECASE)
+    if rgba:
+        r, g, b = (max(0, min(255, int(round(float(rgba.group(i)))))) for i in (1, 2, 3))
+        alpha = 255 if rgba.group(4) is None else max(0, min(255, int(round(float(rgba.group(4)) * 255))))
+        return QColor(r, g, b, alpha)
+    if re.fullmatch(r"#[0-9a-fA-F]{8}", text):
+        return QColor(int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16), int(text[7:9], 16))
+    color = QColor(text)
+    if not color.isValid():
+        raise ValueError(f"invalid background color: {value!r}")
+    return color
 
 
 def _qimage_from_bytes(data: bytes) -> QImage | None:
@@ -429,7 +485,7 @@ class _HtmlContentView(QTextBrowser):
         palette.setColor(QPalette.ColorRole.Text, QColor("#F3F6FA"))
         palette.setColor(QPalette.ColorRole.Window, Qt.GlobalColor.transparent)
         self.setPalette(palette)
-        self.document().setDocumentMargin(8)
+        self.document().setDocumentMargin(0)
         self.document().setDefaultFont(QFont("Segoe UI", 10))
         self.document().setDefaultStyleSheet(
             "body { color: #F3F6FA; font-family: 'Segoe UI'; font-size: 11pt; }"
@@ -486,13 +542,19 @@ class OverlayWindow(QWidget):
         self._show_border = bool(show_border)
         self._group = normalize_group(group)
         self._title_suffix = ""
+        self._auto_height = False
+        self._anchor = ""
+        self._monitor: int | None = None
+        self._margin = 16
         self._html = ""
         self._plain_text = ""
         self._image_path: Path | None = None
         self._source_image: QImage | None = None
         self._background = QColor(DEFAULT_BACKGROUND)
         self._background_css = DEFAULT_BACKGROUND
-        self._background.setAlpha(238)
+        self._background_opacity = 1.0
+        self._padding = 8 if self.kind in {KIND_TEXT, KIND_IMAGE} else 0
+        self._show_grip = True
         self._opacity = DEFAULT_OPACITY
         self._drag_offset: QPoint | None = None
         self._resize_edges = 0
@@ -538,6 +600,7 @@ class OverlayWindow(QWidget):
         self.setWindowOpacity(self._opacity)
 
         self._view = _HtmlContentView(self)
+        self._view.document().setDocumentMargin(float(self._padding))
         self._view.setGeometry(FRAME_MARGIN, HEADER_HEIGHT, 100, 100)
         self._view.viewport().setCursor(Qt.CursorShape.SizeAllCursor)
         self._view.viewport().installEventFilter(self)
@@ -574,6 +637,114 @@ class OverlayWindow(QWidget):
 
     def set_group(self, group: Any) -> None:
         self._group = normalize_group(group)
+
+    def background_opacity(self) -> float:
+        return float(self._background_opacity)
+
+    def padding(self) -> int:
+        return int(self._padding)
+
+    def show_grip(self) -> bool:
+        return bool(self._show_grip)
+
+    def set_padding(self, value: Any) -> None:
+        try:
+            padding = max(0, int(value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid padding: {value!r}") from exc
+        if padding == self._padding:
+            return
+        self._padding = padding
+        self._view.document().setDocumentMargin(float(padding))
+        self._apply_content_layout()
+        if self._image_path is not None:
+            self._render_content()
+        self.update()
+
+    def set_grip(self, visible: Any) -> None:
+        self._show_grip = _as_bool(visible, True)
+        self.update()
+
+    def auto_height(self) -> bool:
+        return bool(self._auto_height)
+
+    def anchor(self) -> str:
+        return self._anchor
+
+    def monitor(self) -> int | None:
+        return self._monitor
+
+    def margin(self) -> int:
+        return int(self._margin)
+
+    def configure_layout(
+        self,
+        *,
+        auto_height: Any = None,
+        anchor: Any = None,
+        monitor: Any = None,
+        margin: Any = None,
+    ) -> None:
+        if auto_height is not None:
+            self._auto_height = _as_bool(auto_height, False)
+        if anchor is not None:
+            self._anchor = normalize_anchor(anchor)
+        if monitor is not None and str(monitor).strip() != "":
+            try:
+                value = int(monitor)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid monitor: {monitor!r}") from exc
+            if value < 1:
+                raise ValueError("monitor must be a 1-based monitor index (>= 1)")
+            self._monitor = value
+        if margin is not None and str(margin).strip() != "":
+            try:
+                value = max(0, int(margin))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid margin: {margin!r}") from exc
+            self._margin = value
+
+    def content_height_for_width(self, logical_width: int | None = None) -> int:
+        """Return the window height needed to fit the current text/HTML content."""
+        if self.kind != KIND_TEXT:
+            return max(MIN_HEIGHT, int(self.height()))
+        width = max(MIN_WIDTH, int(logical_width if logical_width is not None else self.width()))
+        margin = FRAME_MARGIN if self._show_border else 0
+        base_top = HEADER_HEIGHT if self._show_header else margin
+        content_w = max(10, width - 2 * margin)
+        document = self._view.document()
+        document.setTextWidth(max(10, content_w))
+        doc_height = float(document.documentLayout().documentSize().height())
+        total = base_top + int(math.ceil(doc_height)) + 2 + margin
+        return max(MIN_HEIGHT, total)
+
+    def fit_height_to_content(
+        self,
+        *,
+        width: int | None = None,
+        max_height: int | None = None,
+    ) -> int:
+        """Resize the text block to its rendered content height and return actual height."""
+        width_value = max(MIN_WIDTH, int(width if width is not None else self.width()))
+        desired = self.content_height_for_width(width_value)
+        if max_height is not None:
+            desired = max(MIN_HEIGHT, min(int(max_height), desired))
+        if width_value != self.width() or desired != self.height():
+            self._dpi_guard = True
+            try:
+                self.resize(width_value, desired)
+            finally:
+                self._dpi_guard = False
+            self._layout_view()
+            screen = self._current_screen()
+            dpr = self._current_dpr()
+            self._last_screen = screen
+            self._last_dpr = dpr
+            self._physical_size = (
+                int(round(self.width() * dpr)),
+                int(round(self.height() * dpr)),
+            )
+        return int(self.height())
 
     def title_suffix(self) -> str:
         return self._title_suffix
@@ -685,6 +856,12 @@ class OverlayWindow(QWidget):
             # Always enforce screen bounds even when the DPI itself did not change.
             if target_w != self.width() or target_h != self.height():
                 self.resize(target_w, target_h)
+            # Re-snapshot actual physical size after clamping/rounding so repeated
+            # monitor moves never compound shrinking via floating-point drift.
+            self._physical_size = (
+                int(round(self.width() * new_dpr)),
+                int(round(self.height() * new_dpr)),
+            )
         finally:
             self._dpi_guard = False
 
@@ -868,23 +1045,30 @@ class OverlayWindow(QWidget):
     def title_text(self) -> str:
         return self._kind_title()
 
-    def set_style(self, background: str | None = None, opacity: float | None = None) -> None:
+    def set_style(
+        self,
+        background: str | None = None,
+        opacity: float | None = None,
+        background_opacity: float | None = None,
+    ) -> None:
         if background is not None:
             text = str(background).strip()
-            color = QColor(text)
-            if not color.isValid():
-                raise ValueError(f"invalid background color: {background!r}")
+            color = _parse_overlay_color(text)
             self._background = color
             self._background_css = text
-            if color.alpha() == 255:
-                self._background.setAlpha(238)
         if opacity is not None:
             try:
                 value = float(opacity)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid opacity: {opacity!r}") from exc
-            self._opacity = max(0.2, min(1.0, value))
+            self._opacity = max(0.0, min(1.0, value))
             self.setWindowOpacity(self._opacity)
+        if background_opacity is not None:
+            try:
+                value = float(background_opacity)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid background_opacity: {background_opacity!r}") from exc
+            self._background_opacity = max(0.0, min(1.0, value))
         self.update()
 
     def set_content(
@@ -1577,9 +1761,10 @@ class OverlayWindow(QWidget):
             view.reset_resources()
             if self._image_path is not None and self._source_image is not None:
                 image = self._source_image
-                _margin, _top, content_w, content_h = self._content_margins()
-                avail_w = max(10, content_w - 16)
-                avail_h = max(10, content_h - 16)
+                _left, _top, content_w, content_h = self._content_margins()
+                pad = max(0, int(self._padding))
+                avail_w = max(10, content_w - 2 * pad)
+                avail_h = max(10, content_h - 2 * pad)
                 scale = min(avail_w / max(1, image.width()), avail_h / max(1, image.height()))
                 display_w = max(1, int(round(image.width() * scale)))
                 display_h = max(1, int(round(image.height() * scale)))
@@ -1656,9 +1841,13 @@ class OverlayWindow(QWidget):
     def _layout_view(self) -> None:
         left, top, content_w, content_h = self._content_margins()
         self._view.setGeometry(left, top, content_w, content_h)
-        self._video_view.setGeometry(left, top, content_w, content_h)
+        pad = max(0, int(self._padding)) if self.kind in {KIND_VIDEO, KIND_WEB} else 0
+        v_left, v_top = left + pad, top + pad
+        v_w = max(10, content_w - 2 * pad)
+        v_h = max(10, content_h - 2 * pad)
+        self._video_view.setGeometry(v_left, v_top, v_w, v_h)
         if self._web_view is not None:
-            self._web_view.setGeometry(left, top, content_w, content_h)
+            self._web_view.setGeometry(v_left, v_top, v_w, v_h)
 
     def moveEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().moveEvent(event)
@@ -1672,7 +1861,7 @@ class OverlayWindow(QWidget):
         self._layout_view()
         if self._image_path is not None:
             self._render_content()
-        if not self._dpi_guard and not self._is_fullscreen:
+        if not self._dpi_guard and not self._is_fullscreen and self._drag_offset is None:
             dpr = self._current_dpr()
             if self._last_dpr > 0 and abs(dpr - self._last_dpr) < 0.001:
                 self._physical_size = (
@@ -1712,49 +1901,56 @@ class OverlayWindow(QWidget):
     def _paint_overlay(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        chrome = max(0.0, min(1.0, float(self._background_opacity)))
         inset = 1.2 if self._show_border else 0.0
         rect = QRectF(inset, inset, max(1.0, self.width() - 2 * inset), max(1.0, self.height() - 2 * inset))
         accent = KIND_ACCENTS.get(self.kind, QColor("#5aa9ff"))
-        if self._show_border:
-            border = QColor(accent)
-            border.setAlpha(175)
-            painter.setPen(QPen(border, 1.4))
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._background)
-        painter.drawRoundedRect(rect, 10.0 if self._show_border else 0.0, 10.0 if self._show_border else 0.0)
-        if self._show_header:
-            # Title strip separator
-            sep = QColor(255, 255, 255, 30)
-            painter.setPen(QPen(sep, 1.0))
-            y = float(HEADER_HEIGHT)
-            painter.drawLine(10, y, self.width() - 10, y)
-            # Title label
-            title_font = QFont("Segoe UI", 8)
-            title_font.setWeight(QFont.Weight.DemiBold)
-            painter.setFont(title_font)
-            title_color = QColor(accent)
-            title_color.setAlpha(235)
-            painter.setPen(title_color)
-            metrics = QFontMetrics(title_font)
-            title = metrics.elidedText(self._kind_title(), Qt.TextElideMode.ElideRight, max(20, self.width() - 30))
-            painter.drawText(
-                QRectF(12.0, 1.0, max(20.0, self.width() - 24.0), HEADER_HEIGHT - 2.0),
-                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                title,
-            )
-        # Resize grip (bottom-right corner)
-        grip_color = QColor(255, 255, 255, 90)
-        painter.setPen(QPen(grip_color, 1.2))
-        right = self.width() - 5.0
-        bottom = self.height() - 5.0
-        for offset in (4.0, 8.0, 12.0):
-            painter.drawLine(
-                int(right - offset),
-                int(bottom),
-                int(right),
-                int(bottom - offset),
-            )
+        background = QColor(self._background)
+        bg_alpha = max(0.0, min(1.0, background.alphaF() * chrome))
+        if chrome > 0.001:
+            if self._show_border:
+                border = QColor(accent)
+                border.setAlphaF(max(0.0, min(1.0, (175.0 / 255.0) * chrome)))
+                painter.setPen(QPen(border, 1.4))
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+            if bg_alpha > 0.001:
+                background.setAlphaF(bg_alpha)
+                painter.setBrush(background)
+                painter.drawRoundedRect(rect, 10.0 if self._show_border else 0.0, 10.0 if self._show_border else 0.0)
+            if self._show_header:
+                # Title strip separator
+                sep = QColor(255, 255, 255, int(round(30 * chrome)))
+                painter.setPen(QPen(sep, 1.0))
+                y = float(HEADER_HEIGHT)
+                painter.drawLine(10, y, self.width() - 10, y)
+                # Title label
+                title_font = QFont("Segoe UI", 8)
+                title_font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(title_font)
+                title_color = QColor(accent)
+                title_color.setAlpha(int(round(235 * chrome)))
+                painter.setPen(title_color)
+                metrics = QFontMetrics(title_font)
+                title = metrics.elidedText(self._kind_title(), Qt.TextElideMode.ElideRight, max(20, self.width() - 30))
+                painter.drawText(
+                    QRectF(12.0, 1.0, max(20.0, self.width() - 24.0), HEADER_HEIGHT - 2.0),
+                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    title,
+                )
+            # Resize grip (bottom-right corner)
+            if self._show_grip:
+                grip_color = QColor(255, 255, 255, int(round(90 * chrome)))
+                painter.setPen(QPen(grip_color, 1.2))
+                right = self.width() - 5.0
+                bottom = self.height() - 5.0
+                for offset in (4.0, 8.0, 12.0):
+                    painter.drawLine(
+                        int(right - offset),
+                        int(bottom),
+                        int(right),
+                        int(bottom - offset),
+                    )
         painter.end()
 
     # --- mouse interaction --------------------------------------------
@@ -2012,10 +2208,17 @@ class OverlayManager(QObject):
                 "width": width,
                 "height": height,
                 "background": window.background_css(),
+                "background_opacity": window.background_opacity(),
                 "opacity": window.opacity(),
+                "padding": window.padding(),
+                "grip": window.show_grip(),
                 "scroll": window.scroll_mode(),
                 "header": window.state_header(),
                 "border": window.state_border(),
+                "auto_height": window.auto_height(),
+                "anchor": window.anchor(),
+                "monitor": window.monitor(),
+                "margin": window.margin(),
                 "visible": bool(window.isVisible()),
             }
             if window.kind == KIND_IMAGE and window.has_image():
@@ -2103,12 +2306,33 @@ class OverlayManager(QObject):
                 window.geometry_changed.connect(
                     lambda bid=block_id: self._on_window_geometry_changed(bid)
                 )
+                window.configure_layout(
+                    auto_height=raw.get("auto_height"),
+                    anchor=raw.get("anchor"),
+                    monitor=raw.get("monitor"),
+                    margin=raw.get("margin"),
+                )
+                window.set_padding(
+                    raw.get("padding", 8 if kind in {KIND_TEXT, KIND_IMAGE} else 0)
+                )
+                window.set_grip(raw.get("grip", True))
+                if window.auto_height() and kind != KIND_TEXT:
+                    window.configure_layout(auto_height=False)
                 if raw.get("title"):
                     window.set_title(str(raw.get("title")))
-                if raw.get("background") is not None or raw.get("opacity") is not None:
+                if (
+                    raw.get("background") is not None
+                    or raw.get("opacity") is not None
+                    or raw.get("background_opacity") is not None
+                ):
                     window.set_style(
                         background=raw.get("background") if raw.get("background") is not None else None,
                         opacity=raw.get("opacity") if raw.get("opacity") is not None else None,
+                        background_opacity=(
+                            raw.get("background_opacity")
+                            if raw.get("background_opacity") is not None
+                            else None
+                        ),
                     )
                 if kind == KIND_VIDEO:
                     window.set_content(
@@ -2125,13 +2349,29 @@ class OverlayManager(QObject):
                     window.set_content(image_path=image_file)
                 else:
                     window.set_content(html=str(raw.get("html") or ""))
-                self._set_physical_geometry(
-                    window,
-                    raw.get("x"),
-                    raw.get("y"),
-                    raw.get("width"),
-                    raw.get("height"),
-                )
+                if window.anchor():
+                    self._apply_anchor(
+                        window,
+                        window.anchor(),
+                        window.monitor() or 1,
+                        window.margin(),
+                        width=raw.get("width"),
+                        height=raw.get("height"),
+                        auto_height=window.auto_height(),
+                    )
+                else:
+                    self._set_physical_geometry(
+                        window,
+                        raw.get("x"),
+                        raw.get("y"),
+                        raw.get("width"),
+                        raw.get("height"),
+                    )
+                    if window.auto_height():
+                        window.fit_height_to_content(
+                            width=window.width(),
+                            max_height=window._max_logical_size()[1],
+                        )
                 if _as_bool(raw.get("visible"), True):
                     window.show()
                     window.raise_()
@@ -2164,6 +2404,93 @@ class OverlayManager(QObject):
         except Exception:  # noqa: BLE001
             return 1.0
 
+    @staticmethod
+    def _screen_for_monitor(monitor: Any = None) -> tuple[Any, int]:
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            raise RuntimeError("no screens available")
+        if monitor is None or str(monitor).strip() == "":
+            index = 0
+        else:
+            try:
+                index = int(monitor) - 1
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid monitor: {monitor!r}") from exc
+        if index < 0 or index >= len(screens):
+            raise ValueError(
+                f"monitor {monitor} out of range; available: 1..{len(screens)}"
+            )
+        return screens[index], index + 1
+
+    def _apply_anchor(
+        self,
+        window: OverlayWindow,
+        anchor: str,
+        monitor: int,
+        margin: int,
+        *,
+        width: Any = None,
+        height: Any = None,
+        auto_height: bool = False,
+    ) -> None:
+        screen, _monitor_index = self._screen_for_monitor(monitor)
+        try:
+            dpr = max(0.5, float(screen.devicePixelRatio()))
+        except Exception:  # noqa: BLE001
+            dpr = 1.0
+        try:
+            geo = screen.availableGeometry()
+        except Exception:  # noqa: BLE001
+            geo = screen.geometry()
+        margin_logical = max(0, int(round(float(margin) / dpr)))
+        max_w = max(MIN_WIDTH, int(geo.width()))
+        max_h = max(MIN_HEIGHT, int(geo.height()))
+        if width is not None and str(width).strip() != "":
+            try:
+                w_logical = max(MIN_WIDTH, int(round(float(width) / dpr)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid width: {width!r}") from exc
+        else:
+            w_logical = max(MIN_WIDTH, int(window.width()))
+        w_logical = min(w_logical, max_w)
+        if auto_height:
+            available_h = max(MIN_HEIGHT, max_h - 2 * margin_logical)
+            window.fit_height_to_content(width=w_logical, max_height=available_h)
+            h_logical = window.height()
+        elif height is not None and str(height).strip() != "":
+            try:
+                h_logical = max(MIN_HEIGHT, int(round(float(height) / dpr)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid height: {height!r}") from exc
+            h_logical = min(h_logical, max_h)
+        else:
+            h_logical = min(max(MIN_HEIGHT, int(window.height())), max_h)
+        if anchor in {"top-left", "bottom-left"}:
+            ideal_x = geo.x() + margin_logical
+        else:
+            ideal_x = geo.x() + geo.width() - w_logical - margin_logical
+        if anchor in {"top-left", "top-right"}:
+            ideal_y = geo.y() + margin_logical
+        else:
+            ideal_y = geo.y() + geo.height() - h_logical - margin_logical
+        x_logical = max(geo.x(), min(ideal_x, geo.x() + geo.width() - w_logical))
+        y_logical = max(geo.y(), min(ideal_y, geo.y() + geo.height() - h_logical))
+        old_guard = window._dpi_guard
+        window._dpi_guard = True
+        try:
+            if w_logical != window.width() or h_logical != window.height():
+                window.resize(w_logical, h_logical)
+            window.move(int(x_logical), int(y_logical))
+            window._layout_view()
+            window._last_screen = screen
+            window._last_dpr = dpr
+            window._physical_size = (
+                int(round(window.width() * dpr)),
+                int(round(window.height() * dpr)),
+            )
+        finally:
+            window._dpi_guard = old_guard
+
     def _physical_geometry(self, window: OverlayWindow) -> tuple[int, int, int, int]:
         dpr = self._dpr(window)
         geo = window.geometry()
@@ -2193,28 +2520,40 @@ class OverlayManager(QObject):
                 return None
 
         px, py, pw, ph = _coord(x), _coord(y), _coord(width), _coord(height)
-        dpr = self._dpr(window)
-        new_x = geo.x() if px is None else int(round(px / dpr))
-        new_y = geo.y() if py is None else int(round(py / dpr))
-        if new_x != geo.x() or new_y != geo.y():
-            window.move(new_x, new_y)
-            # Moving to another monitor may change its DPI; convert size with the new screen DPI.
+        old_guard = window._dpi_guard
+        window._dpi_guard = True
+        try:
             dpr = self._dpr(window)
-        new_w = geo.width() if pw is None else max(MIN_WIDTH, int(round(pw / dpr)))
-        new_h = geo.height() if ph is None else max(MIN_HEIGHT, int(round(ph / dpr)))
-        max_w, max_h = window._max_logical_size()
-        new_w = min(new_w, max_w)
-        new_h = min(new_h, max_h)
-        if new_w != window.width() or new_h != window.height():
-            window.resize(new_w, new_h)
-        if window._physical_size is None:
-            window._snapshot_physical_size()
-        elif pw is not None or ph is not None:
-            window._physical_size = (
-                int(round(window.width() * dpr)),
-                int(round(window.height() * dpr)),
-            )
-            window._last_dpr = dpr
+            new_x = geo.x() if px is None else int(round(px / dpr))
+            new_y = geo.y() if py is None else int(round(py / dpr))
+            if new_x != geo.x() or new_y != geo.y():
+                window.move(new_x, new_y)
+                # Moving to another monitor may change its DPI; convert size with the new screen DPI.
+                dpr = self._dpr(window)
+            new_w = geo.width() if pw is None else max(MIN_WIDTH, int(round(pw / dpr)))
+            new_h = geo.height() if ph is None else max(MIN_HEIGHT, int(round(ph / dpr)))
+            max_w, max_h = window._max_logical_size()
+            new_w = min(new_w, max_w)
+            new_h = min(new_h, max_h)
+            if new_w != window.width() or new_h != window.height():
+                window.resize(new_w, new_h)
+            window._layout_view()
+            if window._physical_size is None:
+                window._last_screen = window._current_screen()
+                window._last_dpr = dpr
+                window._physical_size = (
+                    int(round(window.width() * dpr)),
+                    int(round(window.height() * dpr)),
+                )
+            elif pw is not None or ph is not None:
+                window._physical_size = (
+                    int(round(window.width() * dpr)),
+                    int(round(window.height() * dpr)),
+                )
+                window._last_dpr = dpr
+                window._last_screen = window._current_screen()
+        finally:
+            window._dpi_guard = old_guard
 
     def _default_geometry(self, kind: str, count: int) -> tuple[int, int, int, int]:
         """Return logical default x, y, width, height for a new block."""
@@ -2322,6 +2661,16 @@ class OverlayManager(QObject):
             "y": y,
             "width": width,
             "height": height,
+            "actual_height": height,
+            "background": window.background_css(),
+            "background_opacity": window.background_opacity(),
+            "opacity": window.opacity(),
+            "padding": window.padding(),
+            "grip": window.show_grip(),
+            "auto_height": window.auto_height(),
+            "anchor": window.anchor(),
+            "monitor": window.monitor(),
+            "margin": window.margin(),
             "has_image": window.has_image(),
             "header": bool(window.show_header()),
             "border": bool(window.show_border()),
@@ -2383,6 +2732,9 @@ class OverlayManager(QObject):
         height: Any = None,
         background: Any = None,
         opacity: Any = None,
+        background_opacity: Any = None,
+        padding: Any = None,
+        grip: Any = None,
         scroll: Any = None,
         header: Any = None,
         border: Any = None,
@@ -2393,6 +2745,10 @@ class OverlayManager(QObject):
         muted: Any = None,
         position: Any = None,
         zoom: Any = None,
+        auto_height: Any = None,
+        anchor: Any = None,
+        monitor: Any = None,
+        margin: Any = None,
         require_existing: bool = False,
     ) -> dict[str, Any]:
         """Create or update and show an overlay block (runs on the UI thread)."""
@@ -2413,6 +2769,9 @@ class OverlayManager(QObject):
                 height=height,
                 background=background,
                 opacity=opacity,
+                background_opacity=background_opacity,
+                padding=padding,
+                grip=grip,
                 scroll=scroll,
                 header=header,
                 border=border,
@@ -2423,6 +2782,10 @@ class OverlayManager(QObject):
                 muted=muted,
                 position=position,
                 zoom=zoom,
+                auto_height=auto_height,
+                anchor=anchor,
+                monitor=monitor,
+                margin=margin,
                 require_existing=require_existing,
             )
         if self._closed:
@@ -2475,8 +2838,16 @@ class OverlayManager(QObject):
                 window.set_group(group)
         if title is not None:
             window.set_title(str(title))
-        if background is not None or opacity is not None:
-            window.set_style(background=background, opacity=opacity)
+        if background is not None or opacity is not None or background_opacity is not None:
+            window.set_style(
+                background=background,
+                opacity=opacity,
+                background_opacity=background_opacity,
+            )
+        if padding is not None:
+            window.set_padding(padding)
+        if grip is not None:
+            window.set_grip(grip)
         has_content = (
             image_path is not None
             or html is not None
@@ -2533,8 +2904,35 @@ class OverlayManager(QObject):
                     window.set_content(html=str(html))
                 elif text is not None:
                     window.set_content(text=str(text))
-        # Geometry: use given physical screen pixels or keep the current/user-moved geometry.
-        if x is not None or y is not None or width is not None or height is not None:
+        window.configure_layout(
+            auto_height=auto_height,
+            anchor=anchor,
+            monitor=monitor,
+            margin=margin,
+        )
+        if window.auto_height() and resolved_kind != KIND_TEXT:
+            window.configure_layout(auto_height=False)
+            raise ValueError("auto_height is only supported for kind='text' blocks")
+        # Geometry: use given physical screen pixels, screen-corner anchor or content-fit height.
+        if window.anchor():
+            self._apply_anchor(
+                window,
+                window.anchor(),
+                window.monitor() or 1,
+                window.margin(),
+                width=width,
+                height=height,
+                auto_height=window.auto_height(),
+            )
+        elif window.auto_height():
+            if width is not None:
+                self._set_physical_geometry(window, None, None, width, None)
+            if x is not None or y is not None:
+                self._set_physical_geometry(window, x, y, None, None)
+            max_w, max_h = window._max_logical_size()
+            window.fit_height_to_content(width=window.width(), max_height=max_h)
+            window._snapshot_physical_size()
+        elif x is not None or y is not None or width is not None or height is not None:
             self._set_physical_geometry(window, x, y, width, height)
         window.show()
         window.raise_()

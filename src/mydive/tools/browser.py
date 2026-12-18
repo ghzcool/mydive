@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
+from ..temp_paths import make_temp_file
 from .base import ImageAttachment, Tool, ToolResult
 from .browser_bridge import (
     DEFAULT_BRIDGE_PORT,
@@ -107,6 +108,9 @@ class BrowserTool(Tool):
         "youtube_search(query) -> numbered results, youtube_play(index=1), youtube_latest(query), "
         "like() checks/toggles the YouTube like on the current page (never unlikes), text(), "
         "click(selector or text), fill(selector, value, press_enter), press(key), page_screenshot(), "
+        "tabs(tab_action='list'|'new'|'switch'|'close', url?, tab_id?, index?, title?) manages browser tabs, "
+        "print_pdf(output_path?) prints the current page to PDF (default temp path), "
+        "batch_text(urls=[...], close_tabs?) opens multiple URLs/tabs and collects title+url+text for each, "
         "close() closes the current tab, close_browser() closes MyDive's browser or detaches from the user's, "
         "install_extension() opens extension install helper."
     )
@@ -127,6 +131,9 @@ class BrowserTool(Tool):
                     "fill",
                     "press",
                     "page_screenshot",
+                    "tabs",
+                    "print_pdf",
+                    "batch_text",
                     "close",
                     "close_browser",
                     "install_extension",
@@ -150,6 +157,21 @@ class BrowserTool(Tool):
             "value": {"type": "string", "description": "Text value for action='fill'."},
             "key": {"type": "string", "description": "Key name for action='press' (e.g. Enter, PageDown)."},
             "press_enter": {"type": "boolean", "description": "Press Enter after fill (action='fill')."},
+            "tab_action": {
+                "type": "string",
+                "enum": ["list", "new", "switch", "close"],
+                "description": "Tab operation for action='tabs'.",
+            },
+            "tab_id": {"type": "string", "description": "Tab id for tabs switch/close."},
+            "title": {"type": "string", "description": "Tab title substring for tabs switch/close."},
+            "urls": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of URLs for batch_text.",
+            },
+            "output_path": {"type": "string", "description": "PDF path for print_pdf (default temporary file)."},
+            "close_tabs": {"type": "boolean", "description": "For batch_text: close tabs opened by this call (default false)."},
+            "max_chars": {"type": "integer", "description": "Max characters of page text per URL for batch_text (default 4000)."},
         },
         "required": ["action"],
     }
@@ -172,6 +194,7 @@ class BrowserTool(Tool):
         self._user_used = False
         self._pw: Any = None
         self._context: Any = None
+        self._active_page: Any = None
         self._last_results: list[dict[str, str]] = []
         self._user_last_results: list[dict[str, str]] = []
 
@@ -196,9 +219,14 @@ class BrowserTool(Tool):
         if self._context is not None:
             try:
                 pages = [p for p in self._context.pages if not p.is_closed()]
+                if self._active_page is not None and any(p is self._active_page for p in pages):
+                    return self._active_page
                 if pages:
+                    self._active_page = pages[-1]
                     return pages[-1]
-                return self._context.new_page()
+                page = self._context.new_page()
+                self._active_page = page
+                return page
             except Exception:  # noqa: BLE001 - context died; restart below
                 self._reset()
 
@@ -226,12 +254,15 @@ class BrowserTool(Tool):
             self._reset()
             raise
         pages = [p for p in self._context.pages if not p.is_closed()]
-        return pages[-1] if pages else self._context.new_page()
+        page = pages[-1] if pages else self._context.new_page()
+        self._active_page = page
+        return page
 
     def _reset(self) -> None:
         context, pw = self._context, self._pw
         self._context = None
         self._pw = None
+        self._active_page = None
         if context is not None:
             try:
                 context.close()
@@ -520,6 +551,12 @@ class BrowserTool(Tool):
                 text=f"Page screenshot: {page.title()} ({page.url})",
                 images=[ImageAttachment(data=data, mime="image/jpeg", label="page")],
             )
+        if action == "tabs":
+            return self._own_tabs(kwargs)
+        if action == "print_pdf":
+            return self._own_print_pdf(kwargs)
+        if action == "batch_text":
+            return self._own_batch_text(kwargs)
         if action == "close":
             page = self._ensure_page()
             try:
@@ -532,6 +569,141 @@ class BrowserTool(Tool):
             self._reset()
             return ToolResult(text="Browser closed.")
         raise ValueError(f"Unsupported browser action: {action}")
+
+    def _own_tabs(self, kwargs: dict[str, Any]) -> ToolResult:
+        self._ensure_page()
+        tab_action = str(kwargs.get("tab_action") or "list").strip().lower()
+        pages = [p for p in self._context.pages if not p.is_closed()]
+        active = self._ensure_page() if not pages else (self._active_page if self._active_page in pages else pages[-1])
+        if tab_action in {"list", "status"}:
+            lines = [f"Open tabs ({len(pages)}):"]
+            for i, page in enumerate(pages, start=1):
+                try:
+                    title = page.title()
+                except Exception:  # noqa: BLE001
+                    title = ""
+                mark = "*" if page is active else " "
+                lines.append(f"{mark} {i}. {title or '(untitled)'} — {page.url}")
+            return ToolResult(text="\n".join(lines))
+        if tab_action in {"new", "open"}:
+            url = str(kwargs.get("url") or "").strip()
+            page = self._context.new_page()
+            self._active_page = page
+            if url:
+                page.goto(self._norm_url(url), wait_until="domcontentloaded", timeout=self.timeout_ms)
+            return ToolResult(text=f"Opened new tab: {page.title()} ({page.url})")
+        if tab_action in {"switch", "select", "activate"}:
+            target = self._select_own_page(pages, kwargs)
+            self._active_page = target
+            try:
+                target.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+            return ToolResult(text=f"Switched to tab: {target.title()} ({target.url})")
+        if tab_action in {"close", "close_tab"}:
+            target = self._select_own_page(pages, kwargs) if (
+                kwargs.get("tab_id") is not None or kwargs.get("index") is not None or kwargs.get("title") or kwargs.get("url")
+            ) else active
+            try:
+                title = target.title()
+            except Exception:  # noqa: BLE001
+                title = ""
+            target.close()
+            remaining = [p for p in self._context.pages if not p.is_closed()]
+            self._active_page = remaining[-1] if remaining else None
+            return ToolResult(text=f"Closed tab: {title or 'page'}.")
+        raise ValueError(f"Unsupported tab_action: {tab_action}")
+
+    def _select_own_page(self, pages: list[Any], kwargs: dict[str, Any]):
+        if not pages:
+            raise ValueError("no open tabs")
+        if kwargs.get("index") is not None:
+            idx = int(kwargs.get("index"))
+            if idx < 1 or idx > len(pages):
+                raise ValueError(f"tab index {idx} out of range (1..{len(pages)})")
+            return pages[idx - 1]
+        tab_id = str(kwargs.get("tab_id") or "").strip()
+        if tab_id:
+            if tab_id.isdigit():
+                idx = int(tab_id)
+                if 1 <= idx <= len(pages):
+                    return pages[idx - 1]
+            raise ValueError(f"tab id {tab_id} not found")
+        title_needle = str(kwargs.get("title") or "").strip().lower()
+        url_needle = str(kwargs.get("url") or "").strip().lower()
+        for page in pages:
+            try:
+                title = str(page.title() or "").lower()
+                url = str(page.url or "").lower()
+            except Exception:  # noqa: BLE001
+                continue
+            if title_needle and title_needle in title:
+                return page
+            if url_needle and url_needle in url:
+                return page
+        raise ValueError("no tab matches the given title/url/index")
+
+    def _pdf_target(self, output_path: Any) -> Path:
+        raw = str(output_path or "").strip().strip('"')
+        if raw:
+            target = Path(raw).expanduser()
+            if not target.is_absolute():
+                target = self.root / target
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return target
+        return make_temp_file(prefix="page-", suffix=".pdf")
+
+    def _own_print_pdf(self, kwargs: dict[str, Any]) -> ToolResult:
+        page = self._ensure_page()
+        target = self._pdf_target(kwargs.get("output_path"))
+        page.pdf(path=str(target), print_background=True)
+        return ToolResult(
+            text=f"Printed page to PDF: {target}\nTitle: {page.title()}\nURL: {page.url}",
+        )
+
+    def _own_batch_text(self, kwargs: dict[str, Any]) -> ToolResult:
+        urls = kwargs.get("urls")
+        if not isinstance(urls, list) or not urls:
+            raise ValueError("urls (non-empty list) is required for batch_text")
+        if len(urls) > 20:
+            raise ValueError("too many URLs (max 20)")
+        max_chars = max(200, int(kwargs.get("max_chars") or 4000))
+        close_tabs = bool(kwargs.get("close_tabs", False))
+        self._ensure_page()
+        blocks: list[str] = []
+        errors = 0
+        successes = 0
+        for i, raw_url in enumerate(urls, start=1):
+            url = self._norm_url(raw_url)
+            page = self._context.new_page()
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:  # noqa: BLE001
+                    pass
+                title = page.title()
+                current_url = page.url
+                try:
+                    body = " ".join(str(page.inner_text("body") or "").split())[:max_chars]
+                except Exception:  # noqa: BLE001
+                    body = ""
+                blocks.append(f"[{i}] {url}\nTitle: {title}\nURL: {current_url}\nText:\n{body}")
+                successes += 1
+                self._active_page = page
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
+            finally:
+                if close_tabs:
+                    try:
+                        page.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        return ToolResult(
+            text=f"Browser batch_text: {len(urls)} URL(s), errors={errors}.\n---\n" + "\n\n---\n\n".join(blocks),
+            is_error=bool(errors and successes == 0),
+        )
 
     # --- user's Chrome via extension bridge ----------------------------
     @staticmethod
@@ -931,6 +1103,148 @@ class BrowserTool(Tool):
         bridge.run_command("tabs_close", {"tab_id": tab["id"]})
         return ToolResult(text=f"Closed current tab in the user's browser ({title or 'page'}).")
 
+    def _user_tabs(self, bridge: Any, kwargs: dict[str, Any]) -> ToolResult:
+        tab_action = str(kwargs.get("tab_action") or "list").strip().lower()
+        listing = bridge.run_command("tabs_list", {})
+        tabs = listing.get("tabs") if isinstance(listing, dict) else None
+        if not isinstance(tabs, list):
+            tabs = []
+        if tab_action in {"list", "status"}:
+            if not tabs:
+                return ToolResult(text="No open tabs in the user's browser.")
+            lines = [f"Open tabs ({len(tabs)}):"]
+            for i, tab in enumerate(tabs, start=1):
+                mark = "*" if tab.get("active") else " "
+                lines.append(f"{mark} {i}. {tab.get('title') or '(untitled)'} — {tab.get('url')} (id {tab.get('id')})")
+            return ToolResult(text="\n".join(lines))
+        if tab_action in {"new", "open"}:
+            raw_url = str(kwargs.get("url") or "about:blank").strip() or "about:blank"
+            url = raw_url if raw_url == "about:blank" else self._norm_url(raw_url)
+            res = bridge.run_command("tabs_create", {"url": url, "active": bool(kwargs.get("active", True))})
+            tab = res.get("tab") if isinstance(res, dict) else None
+            if not isinstance(tab, dict):
+                raise RuntimeError("browser extension did not return tab info")
+            return ToolResult(text=f"Opened new tab: {tab.get('title') or ''} ({tab.get('url') or url})")
+        target = self._select_user_tab(tabs, kwargs)
+        if tab_action in {"switch", "select", "activate"}:
+            bridge.run_command("tabs_activate", {"tab_id": target.get("id")})
+            return ToolResult(text=f"Switched to tab: {target.get('title') or ''} ({target.get('url') or ''})")
+        if tab_action in {"close", "close_tab"}:
+            bridge.run_command("tabs_close", {"tab_id": target.get("id")})
+            return ToolResult(text=f"Closed tab: {target.get('title') or 'page'}.")
+        raise ValueError(f"Unsupported tab_action: {tab_action}")
+
+    @staticmethod
+    def _select_user_tab(tabs: list[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        if not tabs:
+            raise ValueError("no open tabs in the user's browser")
+        tab_id = kwargs.get("tab_id")
+        if tab_id is not None and str(tab_id).strip() != "":
+            for tab in tabs:
+                if str(tab.get("id")) == str(tab_id).strip():
+                    return tab
+            raise ValueError(f"tab id {tab_id} not found")
+        if kwargs.get("index") is not None:
+            idx = int(kwargs.get("index"))
+            if idx < 1 or idx > len(tabs):
+                raise ValueError(f"tab index {idx} out of range (1..{len(tabs)})")
+            return tabs[idx - 1]
+        title = str(kwargs.get("title") or "").strip().lower()
+        url = str(kwargs.get("url") or "").strip().lower()
+        for tab in tabs:
+            if title and title in str(tab.get("title") or "").lower():
+                return tab
+            if url and url in str(tab.get("url") or "").lower():
+                return tab
+        for tab in tabs:
+            if tab.get("active"):
+                return tab
+        return tabs[0]
+
+    def _user_print_pdf(self, bridge: Any, kwargs: dict[str, Any]) -> ToolResult:
+        info = bridge.run_command("tabs_info", {})
+        tab = info.get("tab") if isinstance(info, dict) else None
+        tab_extra = {"tab_id": tab["id"]} if isinstance(tab, dict) and tab.get("id") is not None else {}
+
+        def print_call() -> Any:
+            return bridge.run_command(
+                "cdp",
+                {"method": "Page.printToPDF", "params": {"printBackground": True}, **tab_extra},
+            )
+
+        try:
+            result = print_call()
+        except Exception:
+            try:
+                bridge.run_command("cdp", {"method": "Page.enable", "params": {}, **tab_extra})
+            except Exception:  # noqa: BLE001
+                pass
+            result = print_call()
+        encoded = result.get("data") if isinstance(result, dict) else None
+        if not encoded:
+            raise RuntimeError("Chrome did not return PDF data")
+        target = self._pdf_target(kwargs.get("output_path"))
+        target.write_bytes(base64.b64decode(str(encoded)))
+        title = str(tab.get("title") or "") if isinstance(tab, dict) else ""
+        url = str(tab.get("url") or "") if isinstance(tab, dict) else ""
+        return ToolResult(text=f"Printed page to PDF: {target}\nTitle: {title}\nURL: {url}")
+
+    def _user_batch_text(self, bridge: Any, kwargs: dict[str, Any]) -> ToolResult:
+        urls = kwargs.get("urls")
+        if not isinstance(urls, list) or not urls:
+            raise ValueError("urls (non-empty list) is required for batch_text")
+        if len(urls) > 20:
+            raise ValueError("too many URLs (max 20)")
+        max_chars = max(200, int(kwargs.get("max_chars") or 4000))
+        close_tabs = bool(kwargs.get("close_tabs", False))
+        blocks: list[str] = []
+        errors = 0
+        successes = 0
+        for i, raw_url in enumerate(urls, start=1):
+            url = self._norm_url(raw_url)
+            created_id = None
+            try:
+                res = bridge.run_command("tabs_create", {"url": url, "active": False, "timeout_ms": self.timeout_ms})
+                tab = res.get("tab") if isinstance(res, dict) else None
+                if not isinstance(tab, dict):
+                    raise RuntimeError("browser extension did not return tab info")
+                created_id = tab.get("id")
+                eval_res = bridge.run_command(
+                    "cdp",
+                    {
+                        "method": "Runtime.evaluate",
+                        "tab_id": created_id,
+                        "params": {
+                            "expression": "({title: document.title || '', url: location.href || '', text: document.body ? document.body.innerText : ''})",
+                            "returnByValue": True,
+                            "awaitPromise": True,
+                        },
+                    },
+                )
+                remote = eval_res.get("result") if isinstance(eval_res, dict) else None
+                value = remote.get("value") if isinstance(remote, dict) else None
+                if not isinstance(value, dict):
+                    value = {}
+                text = " ".join(str(value.get("text") or "").split())[:max_chars]
+                blocks.append(
+                    f"[{i}] {url}\nTitle: {value.get('title') or tab.get('title') or ''}\n"
+                    f"URL: {value.get('url') or tab.get('url') or url}\nText:\n{text}"
+                )
+                successes += 1
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
+            finally:
+                if close_tabs and created_id is not None:
+                    try:
+                        bridge.run_command("tabs_close", {"tab_id": created_id})
+                    except Exception:  # noqa: BLE001
+                        pass
+        return ToolResult(
+            text=f"Browser batch_text: {len(urls)} URL(s), errors={errors}.\n---\n" + "\n\n---\n\n".join(blocks),
+            is_error=bool(errors and successes == 0),
+        )
+
     def _run_user(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
         bridge = self._get_bridge()
         if not self._bridge_is_connected(bridge):
@@ -970,6 +1284,12 @@ class BrowserTool(Tool):
                 return ToolResult(text=f"Pressed {key} in the user's browser.")
             if action == "page_screenshot":
                 return self._user_page_screenshot(bridge)
+            if action == "tabs":
+                return self._user_tabs(bridge, kwargs)
+            if action == "print_pdf":
+                return self._user_print_pdf(bridge, kwargs)
+            if action == "batch_text":
+                return self._user_batch_text(bridge, kwargs)
             if action == "close":
                 return self._user_close(bridge)
             if action == "close_browser":

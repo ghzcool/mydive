@@ -35,8 +35,18 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -69,6 +79,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 ; keep CRT files under PySide6/ and in vcruntime140*.dll; a leftover old msvcp140.dll
 ; in _internal mixes CRT versions and crashes bundled native tools (sd-cli/sd-server).
 Type: files; Name: "{app}\msvcp140.dll"
+Type: filesandordirs; Name: "{app}\_internal\sdcpp"
 Type: files; Name: "{app}\_internal\msvcp140.dll"
 Type: files; Name: "{app}\_internal\msvcp140_1.dll"
 Type: files; Name: "{app}\_internal\msvcp140_2.dll"
@@ -81,15 +92,88 @@ Type: files; Name: "{app}\_internal\concrt140.dll"
 Type: filesandordirs; Name: "{localappdata}\MyDive\models"
 Type: filesandordirs; Name: "{localappdata}\MyDive\imagemagick"
 Type: filesandordirs; Name: "{localappdata}\MyDive\ffmpeg"
+Type: filesandordirs; Name: "{localappdata}\MyDive\sdcpp"
 
 [Code]
 var
-  LlmPage, VoicePage: TWizardPage;
-  LlmProviderCombo, TtsCombo: TNewComboBox;
+  LanguagePage, LlmPage, VoicePage: TWizardPage;
+  LanguageCombo, LlmProviderCombo, TtsCombo: TNewComboBox;
   ApiKeyEdit, ModelEdit, BaseUrlEdit: TNewEdit;
   WakePhraseEdit, StartTimeoutEdit, SilenceMsEdit: TNewEdit;
   LastProviderIndex: Integer;
   ConfigExistedBefore: Boolean;
+
+function LanguageCodeAt(Index: Integer): String;
+begin
+  case Index of
+    1: Result := 'ru';
+    2: Result := 'es';
+    3: Result := 'de';
+    4: Result := 'fr';
+    5: Result := 'it';
+    6: Result := 'pt';
+    7: Result := 'uk';
+    8: Result := 'tr';
+    9: Result := 'zh';
+    10: Result := 'ja';
+    11: Result := 'ko';
+  else
+    Result := 'en';
+  end;
+end;
+
+function LanguageIndexForCode(const Code: String): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to 11 do
+  begin
+    if LanguageCodeAt(I) = Code then
+    begin
+      Result := I;
+      Exit;
+    end;
+  end;
+end;
+
+function DetectSystemLanguageCode: String;
+var
+  LocaleName, Primary: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, 'Control Panel\International', 'LocaleName', LocaleName) then
+  begin
+    LocaleName := Lowercase(LocaleName);
+    Primary := Copy(LocaleName, 1, 2);
+    if Primary = 'ru' then Result := 'ru'
+    else if Primary = 'es' then Result := 'es'
+    else if Primary = 'de' then Result := 'de'
+    else if Primary = 'fr' then Result := 'fr'
+    else if Primary = 'it' then Result := 'it'
+    else if Primary = 'pt' then Result := 'pt'
+    else if Primary = 'uk' then Result := 'uk'
+    else if Primary = 'tr' then Result := 'tr'
+    else if Primary = 'zh' then Result := 'zh'
+    else if Primary = 'ja' then Result := 'ja'
+    else if Primary = 'ko' then Result := 'ko'
+    else if Primary = 'en' then Result := 'en';
+  end;
+  if Result = '' then
+  begin
+    case ActiveLanguage of
+      'russian': Result := 'ru';
+      'spanish': Result := 'es';
+      'german': Result := 'de';
+      'french': Result := 'fr';
+      'italian': Result := 'it';
+      'portuguese', 'brazilianportuguese': Result := 'pt';
+      'ukrainian': Result := 'uk';
+      'turkish': Result := 'tr';
+      else Result := 'en';
+    end;
+  end;
+end;
 
 function TomlQuote(const Value: String): String;
 var
@@ -155,7 +239,26 @@ procedure InitializeWizard;
 begin
   ConfigExistedBefore := FileExists(ExpandConstant('{localappdata}\MyDive\config.toml'));
 
-  LlmPage := CreateCustomPage(wpSelectTasks, 'Языковая модель (LLM)',
+  LanguagePage := CreateCustomPage(wpSelectTasks, 'Язык / Language',
+    'Выберите язык интерфейса и распознавания речи. / Choose the interface and speech recognition language.');
+  PlaceLabel(LanguagePage, 0, 'Язык интерфейса и распознавания речи / Interface and speech language:');
+  LanguageCombo := TNewComboBox.Create(LanguagePage);
+  PlaceCombo(LanguagePage, LanguageCombo, 18);
+  LanguageCombo.Items.Add('English');
+  LanguageCombo.Items.Add('Русский');
+  LanguageCombo.Items.Add('Español');
+  LanguageCombo.Items.Add('Deutsch');
+  LanguageCombo.Items.Add('Français');
+  LanguageCombo.Items.Add('Italiano');
+  LanguageCombo.Items.Add('Português');
+  LanguageCombo.Items.Add('Українська');
+  LanguageCombo.Items.Add('Türkçe');
+  LanguageCombo.Items.Add('中文');
+  LanguageCombo.Items.Add('日本語');
+  LanguageCombo.Items.Add('한국어');
+  LanguageCombo.ItemIndex := LanguageIndexForCode(DetectSystemLanguageCode);
+
+  LlmPage := CreateCustomPage(LanguagePage.ID, 'Языковая модель (LLM)',
     'Выберите провайдера и укажите ключ. Ключ сохраняется только локально в .env и не попадает в git.');
   PlaceLabel(LlmPage, 0, 'Провайдер LLM:');
   LlmProviderCombo := TNewComboBox.Create(LlmPage);
@@ -328,7 +431,7 @@ end;
 
 procedure ApplyInstallerSettings;
 var
-  DataDir, ConfigPath, EnvPath, Model, BaseUrl, Key, Phrase: String;
+  DataDir, ConfigPath, EnvPath, Model, BaseUrl, Key, Phrase, LangCode: String;
   Lines: TArrayOfString;
   Idx, StartSec, SilenceMs: Integer;
 begin
@@ -394,6 +497,13 @@ begin
   SilenceMs := StrToIntDef(Trim(SilenceMsEdit.Text), 1200);
   ReplaceTomlValue(Lines, 'audio', 'start_timeout_s', IntToStr(StartSec));
   ReplaceTomlValue(Lines, 'audio', 'silence_ms', IntToStr(SilenceMs));
+
+  // The language chosen during installation applies to both the interface
+  // and speech recognition (local faster-whisper and OpenAI STT).
+  LangCode := LanguageCodeAt(LanguageCombo.ItemIndex);
+  ReplaceTomlValue(Lines, 'desktop', 'language', TomlQuote(LangCode));
+  ReplaceTomlValue(Lines, 'stt.local_whisper', 'language', TomlQuote(LangCode));
+  ReplaceTomlValue(Lines, 'stt.openai', 'language', TomlQuote(LangCode));
 
   SaveStringsToUTF8File(ConfigPath, Lines, False);
 end;

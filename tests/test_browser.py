@@ -1,3 +1,4 @@
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -460,3 +461,105 @@ def test_browser_bridge_server_poll_result_and_status():
     finally:
         client.close()
         server.stop()
+
+
+
+def test_browser_tabs_print_pdf_and_batch_text_own(tmp_path: Path):
+    tool, page, ctx = make_tool_with_page(tmp_path)
+    page.url = "https://example.com/"
+    saved_pdfs: list[str] = []
+    page.pdf = lambda **kwargs: (Path(kwargs["path"]).write_bytes(b"%PDF-1.4"), saved_pdfs.append(kwargs["path"]))  # type: ignore[attr-defined]
+
+    pdf = tool.run(action="print_pdf")
+    assert not pdf.is_error and "Printed page to PDF" in pdf.text
+    assert saved_pdfs and Path(saved_pdfs[0]).is_file()
+    assert str(saved_pdfs[0]).startswith(tempfile.gettempdir())
+    explicit = tmp_path / "out.pdf"
+    pdf2 = tool.run(action="print_pdf", output_path=str(explicit))
+    assert not pdf2.is_error and explicit.read_bytes().startswith(b"%PDF")
+
+    created = tool.run(action="tabs", tab_action="new", url="example.org")
+    assert not created.is_error and ctx.new_pages == 1
+    listed = tool.run(action="tabs", tab_action="list")
+    assert "Open tabs (2)" in listed.text
+    switched = tool.run(action="tabs", tab_action="switch", index=1)
+    assert not switched.is_error
+    closed = tool.run(action="tabs", tab_action="close", index=2)
+    assert not closed.is_error and len([p for p in ctx.pages if not p.is_closed()]) == 1
+
+    batch = tool.run(action="batch_text", urls=["example.com/a", "example.com/b"], max_chars=50)
+    assert not batch.is_error and "errors=0" in batch.text
+    assert "[1] https://example.com/a" in batch.text and "Hello page text" in batch.text
+    assert "[2] https://example.com/b" in batch.text
+
+
+class _TabsBridge:
+    connected = True
+
+    def __init__(self):
+        self.commands: list[tuple[str, dict[str, Any]]] = []
+        self.tabs = [
+            {"id": 11, "url": "https://a.test", "title": "Alpha", "active": True},
+            {"id": 12, "url": "https://b.test", "title": "Beta", "active": False},
+        ]
+        self.next_id = 20
+
+    def is_connected(self):
+        return self.connected
+
+    def wait_connected(self, timeout=1.5):
+        return self.connected
+
+    def run_command(self, action: str, params: dict[str, Any] | None = None, timeout: float = 30.0):
+        params = dict(params or {})
+        self.commands.append((action, params))
+        if action == "tabs_list":
+            return {"tabs": [dict(t) for t in self.tabs]}
+        if action == "tabs_info":
+            active = next((t for t in self.tabs if t.get("active")), self.tabs[0] if self.tabs else None)
+            return {"tab": dict(active) if active else None}
+        if action == "tabs_create":
+            tab = {"id": self.next_id, "url": params.get("url", ""), "title": "Created", "active": bool(params.get("active", True))}
+            self.next_id += 1
+            if tab["active"]:
+                for item in self.tabs:
+                    item["active"] = False
+            self.tabs.append(tab)
+            return {"tab": dict(tab)}
+        if action == "tabs_activate":
+            for item in self.tabs:
+                item["active"] = str(item["id"]) == str(params.get("tab_id"))
+            active = next((t for t in self.tabs if t["active"]), None)
+            return {"tab": dict(active) if active else None}
+        if action == "tabs_close":
+            self.tabs = [t for t in self.tabs if str(t["id"]) != str(params.get("tab_id"))]
+            return {"closed": params.get("tab_id")}
+        if action == "cdp":
+            method = params.get("method")
+            if method == "Page.printToPDF":
+                return {"data": "JVBERi0xLjQ="}  # %PDF-1.4
+            if method == "Page.enable":
+                return {}
+            if method == "Runtime.evaluate":
+                tab_id = params.get("tab_id")
+                tab = next((t for t in self.tabs if str(t["id"]) == str(tab_id)), None)
+                return {"result": {"value": {"title": tab["title"] if tab else "", "url": tab["url"] if tab else "", "text": f"Body {tab_id}"}}}
+        raise RuntimeError(f"fake tabs bridge cannot handle {action} {params}")
+
+
+def test_browser_user_tabs_management_pdf_and_batch(tmp_path: Path):
+    bridge = _TabsBridge()
+    tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "profile", "_bridge": bridge})
+    listed = tool.run(action="tabs", target="user", tab_action="list")
+    assert "Alpha" in listed.text and "Beta" in listed.text and "* 1." in listed.text
+    switched = tool.run(action="tabs", target="user", tab_action="switch", title="Beta")
+    assert not switched.is_error and any(a == "tabs_activate" and p.get("tab_id") == 12 for a, p in bridge.commands)
+    created = tool.run(action="tabs", target="user", tab_action="new", url="example.com")
+    assert not created.is_error and any(a == "tabs_create" for a, _ in bridge.commands)
+    pdf_path = tmp_path / "user.pdf"
+    pdf = tool.run(action="print_pdf", target="user", output_path=str(pdf_path))
+    assert not pdf.is_error and pdf_path.is_file() and pdf_path.read_bytes().startswith(b"%PDF")
+    batch = tool.run(action="batch_text", target="user", urls=["example.com/x", "example.com/y"], close_tabs=True)
+    assert not batch.is_error and "Body" in batch.text and "errors=0" in batch.text
+    closed = tool.run(action="tabs", target="user", tab_action="close", tab_id=12)
+    assert not closed.is_error and any(a == "tabs_close" and p.get("tab_id") == 12 for a, p in bridge.commands)

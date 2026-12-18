@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..proc import hidden_process_kwargs
+from ..temp_paths import tool_temp_root
 from .base import Tool, ToolResult
 
 DANGEROUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -32,6 +34,106 @@ DANGEROUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("invoke-expression", re.compile(r"\b(invoke-expression|iex)\b", re.IGNORECASE)),
     ("clear-disk", re.compile(r"\b(clear-disk|format-volume)\b", re.IGNORECASE)),
 ]
+
+
+def _tokenize_delete_args(text: str) -> list[str]:
+    return re.findall(r'"[^"]*"|\'[^\']*\'|\S+', text)
+
+
+def _expand_temp_target(token: str) -> str:
+    temp = tempfile.gettempdir()
+    value = token.strip().strip('"').strip("'")
+    value = re.sub(r"(?i)\$env:(TEMP|TMP)", lambda _m: temp, value)
+    value = re.sub(r"(?i)\$\{(?:env:)?(TEMP|TMP)\}", lambda _m: temp, value)
+    value = re.sub(r"(?i)%(TEMP|TMP)%", lambda _m: temp, value)
+    value = value.replace("$env:TEMP", temp).replace("$env:TMP", temp)
+    value = os.path.expandvars(os.path.expanduser(value))
+    if not value or any(mark in value for mark in ("%", "$")):
+        return ""
+    if not os.path.isabs(value):
+        # Relative deletions are not obviously confined to temp; require confirmation.
+        return ""
+    return os.path.normcase(os.path.abspath(value))
+
+
+def _delete_targets_only_temp(command: str) -> bool:
+    """Return True when all delete commands target paths inside the system temp folder."""
+    text = str(command or "")
+    segments = re.split(r"(?:;|&&|\|\||\r?\n)", text)
+    temp_roots = [
+        os.path.normcase(os.path.abspath(tempfile.gettempdir())),
+        os.path.normcase(os.path.abspath(tool_temp_root())),
+    ]
+    targets: list[str] = []
+    found_delete = False
+    for raw_segment in segments:
+        segment = raw_segment.strip().strip("&").strip()
+        if not segment:
+            continue
+        tokens = _tokenize_delete_args(segment)
+        if not tokens:
+            continue
+        command_name = os.path.basename(tokens[0].strip('"').strip("'")).lower()
+        if command_name in {"powershell", "pwsh", "cmd", "cmd.exe"}:
+            continue
+        is_ps_remove = command_name == "remove-item" or (
+            command_name == "ri"
+            and any(t.lower() in {"-recurse", "-path", "-literalpath"} for t in tokens[1:])
+        )
+        is_unix_rm = command_name == "rm"
+        is_cmd_delete = command_name in {"del", "erase", "rd", "rmdir"}
+        if not (is_ps_remove or is_unix_rm or is_cmd_delete):
+            continue
+        found_delete = True
+        args = tokens[1:]
+        if is_ps_remove:
+            take_next_as_target = False
+            take_next_as_value = False
+            ps_path_flags = {"-path", "-literalpath"}
+            ps_value_flags = {
+                "-filter", "-include", "-exclude", "-erroraction", "-credential", "-stream", "-encoding",
+            }
+            for token in args:
+                low = token.lower()
+                if take_next_as_target:
+                    targets.append(token)
+                    take_next_as_target = False
+                    continue
+                if take_next_as_value:
+                    take_next_as_value = False
+                    continue
+                if low in ps_path_flags:
+                    take_next_as_target = True
+                    continue
+                if low in ps_value_flags:
+                    take_next_as_value = True
+                    continue
+                if token.startswith("-"):
+                    continue
+                targets.append(token)
+        else:
+            end_flags = False
+            for token in args:
+                if token == "--" and is_unix_rm:
+                    end_flags = True
+                    continue
+                if not end_flags and (token.startswith("-") or (is_cmd_delete and token.startswith("/"))):
+                    continue
+                if token.startswith("/") and is_cmd_delete:
+                    continue
+                targets.append(token)
+    if not found_delete or not targets:
+        return False
+    for target in targets:
+        normalized = _expand_temp_target(target)
+        if not normalized:
+            return False
+        if not any(normalized == root or normalized.startswith(root + os.sep) for root in temp_roots):
+            return False
+        # Do not treat deleting the temp root itself as safe.
+        if any(normalized == root for root in temp_roots):
+            return False
+    return True
 
 
 def _decode(data: bytes, preferred: str = "utf-8") -> str:
@@ -126,10 +228,18 @@ class ShellTool(Tool):
         if str(args.get("action") or "run").lower() != "run":
             return None
         command = str(args.get("command", ""))
-        for label, pattern in DANGEROUS_PATTERNS:
-            if pattern.search(command):
-                return f"{label}: {command[:160]}"
-        return None
+        matched = [label for label, pattern in DANGEROUS_PATTERNS if pattern.search(command)]
+        if not matched:
+            return None
+        deletion_labels = {
+            "recursive/forced delete",
+            "PowerShell recursive delete",
+            "cmd forced delete",
+            "cmd recursive delete",
+        }
+        if set(matched) <= deletion_labels and _delete_targets_only_temp(command):
+            return None
+        return f"{matched[0]}: {command[:160]}"
 
     def _build_argv(self, command: str, shell: str | None) -> tuple[list[str], str]:
         selected = str(shell or self.default_shell or "powershell").strip().lower()

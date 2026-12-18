@@ -96,6 +96,9 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
         monkeypatch.setenv(key, "")
     cfg = Config.load(config_path)
     dialog = SettingsDialog(cfg, config_path)
+    from PySide6.QtCore import Qt
+
+    assert dialog.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint
 
     # Switch providers via the combo boxes.
     dialog._llm_combo.setCurrentIndex(dialog._llm_combo.findData("local"))

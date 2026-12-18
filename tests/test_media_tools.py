@@ -365,3 +365,66 @@ def test_ffmpeg_errors_and_missing(tmp_path: Path, monkeypatch):
     missing = FFmpegTool({"_root": str(tmp_path / "empty"), "_ffmpeg_path": str(tmp_path / "nope.exe")})
     with pytest.raises(RuntimeError, match="FFmpeg"):
         missing.run(action="version")
+
+
+
+class _FrameFFmpegRunner:
+    def __init__(self):
+        self.cmds: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], timeout: float):
+        self.cmds.append(list(cmd))
+        out = Path(cmd[-1])
+        if "%" in out.name:
+            for index in (1, 2):
+                candidate = out.with_name(out.name.replace("%04d", f"{index:04d}"))
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_bytes(b"frame")
+        elif out.suffix and cmd[-1] != "-":
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"media")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def test_ffmpeg_extract_frames_and_batch(tmp_path: Path):
+    root = _fake_ffmpeg_root(tmp_path)
+    for name in ("in.mp4", "in2.mp4"):
+        (root / name).write_bytes(b"media")
+    runner = _FrameFFmpegRunner()
+    tool = FFmpegTool({"_root": str(root), "_runner": runner})
+    frames = tool.run(
+        action="extract_frames",
+        input_path="in.mp4",
+        output_dir="frames",
+        interval_s=2,
+        start_s=1,
+        duration_s=4,
+        width=320,
+    )
+    assert not frames.is_error
+    assert (root / "frames" / "frame-0001.jpg").is_file()
+    assert (root / "frames" / "frame-0002.jpg").is_file()
+    cmd = runner.cmds[-1]
+    assert cmd[cmd.index("-ss") + 1] == "1.0"
+    assert cmd[cmd.index("-t") + 1] == "4.0"
+    vf = cmd[cmd.index("-vf") + 1]
+    assert "fps=0.5" in vf and "scale=320:-2" in vf
+    assert "Frames: 2" in frames.text
+
+    batch = tool.run(
+        action="batch",
+        output_dir="batch-out",
+        jobs=[
+            {"action": "extract_frames", "input_path": "in.mp4", "interval_s": 1},
+            {"action": "extract_frames", "input_path": "in2.mp4", "interval_s": 0.5},
+            {"action": "trim", "input_path": "in.mp4", "start_s": 0, "duration_s": 1},
+            {"action": "trim", "input_path": "in2.mp4", "start_s": 0, "duration_s": 2},
+        ],
+    )
+    assert not batch.is_error and "errors=0" in batch.text
+    out_dir = root / "batch-out"
+    assert (out_dir / "frames-01" / "frame-0001.jpg").is_file()
+    assert (out_dir / "frames-02" / "frame-0001.jpg").is_file()
+    clips = sorted(p.name for p in out_dir.glob("*.mp4"))
+    assert len(clips) == 2
+    assert "Output dir:" in batch.text

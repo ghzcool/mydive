@@ -175,7 +175,25 @@ def test_child_session_metadata_and_log_window_sessions_tab(qapp, tmp_path: Path
             assert window.tabs.tabText(2) == "Активные сессии"
             assert window._sessions_table.rowCount() == 1
             assert window._sessions_table.item(0, 0).text() == sid
+            details = manager2.get_session_details(sid)
+            assert details["prompt"] == "Сделай что-то"
+            assert any("Готово" in str(m.get("content")) for m in details["recent_messages"])
             window._sessions_table.selectRow(0)
+            window._open_selected_session_details()
+            qapp.processEvents()
+            dialog = window._details_dialog
+            assert dialog is not None and dialog.isVisible()
+            assert "Сделай что-то" in dialog._prompt_view.toPlainText()
+            assert sid in dialog._summary_label.text()
+            assert "helper" in dialog._summary_label.text()
+            assert "Готово" in dialog._activity_view.toPlainText()
+            dialog.close()
+            # Double-click on a session row also opens the details dialog.
+            window._details_dialog = None
+            window._sessions_table.cellDoubleClicked.emit(0, 0)
+            qapp.processEvents()
+            assert window._details_dialog is not None and window._details_dialog.isVisible()
+            window._details_dialog.close()
             window._delete_selected_session()
             assert manager2.list_sessions() == []
         finally:
@@ -371,4 +389,75 @@ def test_child_sessions_tool_responses_are_compact(tmp_path: Path, monkeypatch):
         serialized = json.dumps(listed)
         assert "last_task" not in serialized and "last_result" not in serialized and "step 1:" not in serialized
     finally:
+        manager.close()
+
+
+
+def test_child_sessions_batch_start_and_collect_reports(tmp_path: Path, monkeypatch):
+    llm = EchoLLM()
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    reports: list[str] = []
+    manager = ChildSessionManager(_cfg(tmp_path), on_report=lambda text, info: reports.append(text))
+    tool = ChildSessionsTool({"_child_manager": manager})
+    try:
+        result = tool.run(
+            action="batch",
+            tasks=[
+                {"task": "Первая задача", "role": "worker-a"},
+                {"task": "Вторая задача", "role": "worker-b"},
+                {"task": "Третья задача", "role": "worker-c"},
+            ],
+            wait=True,
+            timeout_s=5,
+        )
+        assert not result.is_error
+        data = json.loads(result.text)
+        assert data["count"] == 3 and data["errors"] == 0 and data["all_completed"] is True
+        assert len(data["reports"]) == 3
+        assert all("Готово" in report["result"] for report in data["reports"])
+        assert all(report["state"] == "idle" for report in data["reports"])
+        # Batch waits and returns reports itself; no duplicate parent reports are queued.
+        assert reports == []
+        started = json.loads(tool.run(action="batch", tasks=[{"task": "Без ожидания"}], wait=False).text)
+        assert started["count"] == 1 and "session_id" in started["started"][0]
+        _wait_idle(manager, started["started"][0]["session_id"])
+    finally:
+        manager.close()
+
+
+
+def test_child_sessions_list_filter_is_optional(tmp_path: Path, monkeypatch):
+    gate = threading.Event()
+    started = threading.Event()
+
+    class BlockingLLM(LLMClient):
+        def complete(self, messages, tools=None, session_id=None):
+            started.set()
+            gate.wait(5)
+            return LLMResponse(content="Готово")
+
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: BlockingLLM())
+    manager = ChildSessionManager(_cfg(tmp_path))
+    tool = ChildSessionsTool({"_child_manager": manager})
+    try:
+        first = manager.start_task(task="active task", tools=[], role="active-worker")
+        assert started.wait(2)
+        gate.set()
+        _wait_idle(manager, first["session_id"])
+        gate.clear()
+        started.clear()
+        second = manager.start_task(task="long task", tools=[], role="long-worker", reuse=False)
+        assert started.wait(2)
+        all_default = json.loads(tool.run(action="list").text)
+        assert {item["session_id"] for item in all_default} == {first["session_id"], second["session_id"]}
+        active = json.loads(tool.run(action="list", filter="active").text)
+        assert [item["session_id"] for item in active] == [second["session_id"]]
+        active2 = json.loads(tool.run(action="list", active_only=True).text)
+        assert [item["session_id"] for item in active2] == [second["session_id"]]
+        idle = json.loads(tool.run(action="list", filter="idle").text)
+        assert [item["session_id"] for item in idle] == [first["session_id"]]
+        gate.set()
+        _wait_idle(manager, second["session_id"])
+    finally:
+        gate.set()
         manager.close()

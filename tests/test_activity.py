@@ -7,6 +7,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mydive.desktop.activity import ActivityLog, LogWindow, TeeStream  # noqa: E402
@@ -63,6 +64,7 @@ def test_log_window_now_and_log_tabs(qapp, tmp_path: Path):
     window.show()
     qapp.processEvents()
     assert "Журнал" in window.tabs.tabText(1)
+    assert window.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint
     assert "old terminal line" in window._log_view.toPlainText()
     assert "fresh line" in window._log_view.toPlainText()
     assert "сделай звук потише" in window._transcript_label.text()

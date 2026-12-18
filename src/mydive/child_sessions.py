@@ -72,6 +72,7 @@ class ChildSession:
     current_task: str = ""
     current_tool: str = ""
     last_task: str = ""
+    last_prompt: str = ""
     last_result: str = ""
     last_error: str = ""
     task_count: int = 0
@@ -93,6 +94,7 @@ class ChildSession:
             "created_at": self.created_at,
             "last_used_at": self.last_used_at,
             "last_task": self.last_task,
+            "last_prompt": self.last_prompt,
             "last_result": self.last_result,
             "last_error": self.last_error,
             "task_count": int(self.task_count),
@@ -174,6 +176,7 @@ class ChildSessionManager:
                 created_at=str(raw.get("created_at") or _now_iso()),
                 last_used_at=str(raw.get("last_used_at") or _now_iso()),
                 last_task=str(raw.get("last_task") or ""),
+                last_prompt=str(raw.get("last_prompt") or raw.get("last_task") or ""),
                 last_result=str(raw.get("last_result") or ""),
                 last_error=str(raw.get("last_error") or ""),
                 task_count=int(raw.get("task_count") or 0),
@@ -403,6 +406,7 @@ class ChildSessionManager:
             prompt = task_text
             if context_text:
                 prompt = f"{task_text}\n\nAdditional context from the parent session:\n{context_text}"
+            chosen.last_prompt = prompt
             session = chosen
 
         def worker() -> None:
@@ -498,6 +502,75 @@ class ChildSessionManager:
         if session is None:
             raise ValueError(f"child session '{sid}' not found")
         return session.info()
+
+    def _load_saved_messages(self, session_id: str) -> list[dict[str, Any]]:
+        """Load persisted conversation messages for a restored idle session without an Agent."""
+        path = self._sessions_dir / f"{session_id}.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - corrupted session details must not break the UI
+            return []
+        if not isinstance(data, dict):
+            return []
+        raw_messages = data.get("messages")
+        if not isinstance(raw_messages, list):
+            return []
+        return [
+            m
+            for m in raw_messages
+            if isinstance(m, dict) and m.get("role") in {"user", "assistant", "tool"}
+        ]
+
+    def get_session_details(self, session_id: str) -> dict[str, Any]:
+        """Return session info plus prompt and recent activity for the UI details dialog."""
+        sid = str(session_id or "").strip()
+        info = self.get_session(sid)
+        with self._lock:
+            session = self._sessions.get(sid)
+            agent = session.agent if session is not None else None
+            prompt = (
+                (session.last_prompt or session.current_task or session.last_task)
+                if session is not None
+                else ""
+            )
+        info = dict(info)
+        info["prompt"] = prompt
+        recent: list[dict[str, Any]] = []
+        if agent is not None:
+            messages = list(getattr(agent, "messages", []) or [])
+        else:
+            messages = self._load_saved_messages(sid)
+        for message in messages[-16:]:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "")
+            if role == "system":
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("type") == "text":
+                            parts.append(str(part.get("text") or ""))
+                        elif part.get("type") in {"image_url", "image", "input_image"}:
+                            parts.append("[image]")
+                    elif isinstance(part, str):
+                        parts.append(part)
+                text = " ".join(parts)
+            else:
+                text = str(content or "")
+            calls: list[str] = []
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if isinstance(fn, dict):
+                    calls.append(f"{fn.get('name', 'tool')}({str(fn.get('arguments', ''))[:500]})")
+            if text or calls:
+                recent.append({"role": role, "content": text, "tool_calls": calls})
+        info["recent_messages"] = recent
+        return info
 
     def cancel_session(self, session_id: str) -> dict[str, Any]:
         sid = str(session_id or "").strip()

@@ -55,6 +55,17 @@ from ..automation import (
 )
 from ..audio.capture import list_input_devices, system_default_input_key
 from ..config import Config
+from ..i18n import (
+    SUPPORTED_LANGUAGES,
+    get_language,
+    language_name,
+    localize_widget_tree,
+    normalize_language_code,
+    resolve_ui_language,
+    set_language,
+    tr,
+    translate_text,
+)
 from ..images.zimage import find_runtime_dir as find_zimage_runtime_dir
 from ..images.zimage_models import (
     ZIMAGE_PROFILE_CHOICES,
@@ -353,6 +364,7 @@ class AutomationEditDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        localize_widget_tree(self)
         if task is not None:
             self._title.setText(task.title)
             self._prompt.setPlainText(task.prompt)
@@ -415,11 +427,24 @@ class SettingsDialog(QDialog):
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
+        stored_language = self.cfg.get("desktop.language", None)
+        if stored_language is not None:
+            set_language(stored_language)
+        else:
+            # Keep the current runtime language when a minimal config omits the key.
+            set_language(get_language())
+        self._language_before = get_language()
         self._sync_result: dict[str, Any] | None = None
         self._sync_busy = False
         self._sync_secret_fields: list[tuple[QLineEdit, QLineEdit]] = []
+        self.language_changed = False
         self.automation_store = AutomationStore(cfg.resolve_path(cfg.get("automation.path", ".mydive/automations.json")))
         self.setWindowTitle("Настройки MyDive")
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -489,6 +514,7 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root_layout.addWidget(buttons)
+        localize_widget_tree(self)
 
     # --- helpers --------------------------------------------------------
     def _val(self, category: str, provider: str, key: str) -> Any:
@@ -568,9 +594,11 @@ class SettingsDialog(QDialog):
         edit = QLineEdit(self)
         edit.setEchoMode(QLineEdit.EchoMode.Password)
         if env_name and os.environ.get(env_name):
-            edit.setPlaceholderText(f"сохранён в {env_name} (пусто — не менять)")
+            edit.setPlaceholderText(
+                tr("сохранён в {} (пусто — не менять)").format(env_name)
+            )
         else:
-            edit.setPlaceholderText(env_name or "не требуется")
+            edit.setPlaceholderText(env_name or tr("не требуется"))
         self._key_fields.append((category, provider, env_name, edit))
         return edit
 
@@ -810,7 +838,11 @@ class SettingsDialog(QDialog):
         status = str(state.get("state", "missing"))
         if status == "ready":
             size = int(state.get("downloaded") or state.get("total") or 0)
-            label.setText(f"Модель «{model}» готова ✓" + (f" ({format_bytes(size)})" if size else ""))
+            label.setText(
+                tr("Модель «{}» готова ✓{}").format(
+                    model, f" ({format_bytes(size)})" if size else ""
+                )
+            )
             label.setStyleSheet("color: #2e7d32;")
             progress.setVisible(False)
         elif status == "downloading":
@@ -821,20 +853,29 @@ class SettingsDialog(QDialog):
                 progress.setRange(0, 100)
                 progress.setValue(percent)
                 label.setText(
-                    f"Скачивается модель «{model}»: {percent}% "
-                    f"({format_bytes(downloaded)} из {format_bytes(total)})"
+                    tr("Скачивается модель «{}»: {}% ({} из {})").format(
+                        model, percent, format_bytes(downloaded), format_bytes(total)
+                    )
                 )
             else:
                 progress.setRange(0, 0)
-                label.setText(f"Скачивается модель «{model}»: {format_bytes(downloaded)}")
+                label.setText(
+                    tr("Скачивается модель «{}»: {}").format(model, format_bytes(downloaded))
+                )
             label.setStyleSheet("color: #1565c0;")
             progress.setVisible(True)
         elif status == "error":
-            label.setText(f"Ошибка загрузки модели «{model}»: {state.get('error') or 'неизвестная ошибка'}")
+            label.setText(
+                tr("Ошибка загрузки модели «{}»: {}").format(
+                    model, state.get("error") or tr("неизвестная ошибка")
+                )
+            )
             label.setStyleSheet("color: #c62828;")
             progress.setVisible(False)
         else:
-            label.setText(f"Модель «{model}» не загружена — начнётся загрузка после выбора модели.")
+            label.setText(
+                tr("Модель «{}» не загружена — начнётся загрузка после выбора модели.").format(model)
+            )
             label.setStyleSheet("color: #666;")
             progress.setVisible(False)
 
@@ -1051,7 +1092,9 @@ class SettingsDialog(QDialog):
                     extra = [vid for vid in installed_list if vid not in presets[:10]]
                     parts.extend(f"{vid}: ✓" for vid in extra)
                     installed_note.setText(
-                        "Piper — быстрый локальный синтез речи (CPU). Голоса: " + ", ".join(parts)
+                        tr("Piper — быстрый локальный синтез речи (CPU). Голоса: {}").format(
+                            ", ".join(parts)
+                        )
                     )
 
                 page_data["update_installed_note"] = update_installed_note
@@ -1060,19 +1103,19 @@ class SettingsDialog(QDialog):
                 def on_download() -> None:
                     chosen = self._text_of(download_voice)
                     if not chosen:
-                        download_status.setText("Укажите ID голоса, например ru_RU-denis-medium.")
+                        download_status.setText(tr("Укажите ID голоса, например ru_RU-denis-medium."))
                         download_status.setStyleSheet("color: #c62828;")
                         return
                     target_dir = self.cfg.resolve_path(self._text_of(model_dir) or "models/piper")
                     try:
                         piper_voice_store.start_voice_download(target_dir, chosen)
                     except Exception as exc:  # noqa: BLE001
-                        download_status.setText(f"Ошибка: {exc}")
+                        download_status.setText(tr("Ошибка: {}").format(exc))
                         download_status.setStyleSheet("color: #c62828;")
                         return
                     page_data["_last_download_dir"] = target_dir
                     page_data["_last_download_voice"] = chosen
-                    download_status.setText(f"Скачивание голоса «{chosen}»...")
+                    download_status.setText(tr("Скачивание голоса «{}»...").format(chosen))
                     download_status.setStyleSheet("color: #1565c0;")
                     download_progress.setVisible(True)
                     download_progress.setRange(0, 0)
@@ -1234,7 +1277,7 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001 - show download error in the status label
             try:
                 label = self._zimage_status_label
-                label.setText(f"Не удалось начать загрузку модели «{profile}»: {exc}")
+                label.setText(tr("Не удалось начать загрузку модели «{}»: {}").format(profile, exc))
                 label.setStyleSheet("color: #c62828;")
             except Exception:  # noqa: BLE001
                 pass
@@ -1256,20 +1299,22 @@ class SettingsDialog(QDialog):
             runtime_path = find_zimage_runtime_dir(self.cfg.root, raw_runtime)
             state = zimage_download_state(models_path, profile)
         except Exception as exc:  # noqa: BLE001 - status label must never crash the dialog
-            label.setText(f"Не удалось проверить модель «{profile}»: {exc}")
+            label.setText(tr("Не удалось проверить модель «{}»: {}").format(profile, exc))
             label.setStyleSheet("color: #c62828;")
             progress.setVisible(False)
             return
         status = str(state.get("state", "missing"))
         runtime_ok = runtime_path is not None
         if runtime_ok:
-            runtime_note = "runtime ✓" if raw_runtime else "встроенный runtime ✓"
+            runtime_note = tr("runtime ✓") if raw_runtime else tr("встроенный runtime ✓")
         else:
-            runtime_note = "runtime не найден"
+            runtime_note = tr("runtime не найден")
         if status == "ready":
             size = int(state.get("total") or 0)
             label.setText(
-                f"Модель «{profile}» готова ✓ ({format_image_bytes(size)}) · {runtime_note}"
+                tr("Модель «{}» готова ✓ ({}) · {}").format(
+                    profile, format_image_bytes(size), runtime_note
+                )
             )
             label.setStyleSheet("color: #2e7d32;" if runtime_ok else "color: #ef6c00;")
             progress.setVisible(False)
@@ -1281,26 +1326,37 @@ class SettingsDialog(QDialog):
                 progress.setRange(0, 100)
                 progress.setValue(percent)
                 label.setText(
-                    f"Скачивается модель «{profile}»: {percent}% "
-                    f"({format_image_bytes(downloaded)} из {format_image_bytes(total)}) · {runtime_note}"
+                    tr("Скачивается модель «{}»: {}% ({} из {}) · {}").format(
+                        profile,
+                        percent,
+                        format_image_bytes(downloaded),
+                        format_image_bytes(total),
+                        runtime_note,
+                    )
                 )
             else:
                 progress.setRange(0, 0)
                 label.setText(
-                    f"Скачивается модель «{profile}»: {format_image_bytes(downloaded)} · {runtime_note}"
+                    tr("Скачивается модель «{}»: {} · {}").format(
+                        profile, format_image_bytes(downloaded), runtime_note
+                    )
                 )
             label.setStyleSheet("color: #1565c0;")
             progress.setVisible(True)
         elif status == "error":
             label.setText(
-                f"Ошибка загрузки модели «{profile}»: {state.get('error') or 'неизвестная ошибка'} · {runtime_note}"
+                tr("Ошибка загрузки модели «{}»: {} · {}").format(
+                    profile, state.get("error") or tr("неизвестная ошибка"), runtime_note
+                )
             )
             label.setStyleSheet("color: #c62828;")
             progress.setVisible(False)
         else:
             total = int(state.get("total") or 0)
             label.setText(
-                f"Модель «{profile}» не загружена (нужно {format_image_bytes(total)}) · {runtime_note}"
+                tr("Модель «{}» не загружена (нужно {}) · {}").format(
+                    profile, format_image_bytes(total), runtime_note
+                )
             )
             label.setStyleSheet("color: #666;" if runtime_ok else "color: #ef6c00;")
             progress.setVisible(False)
@@ -1401,13 +1457,15 @@ class SettingsDialog(QDialog):
         status = str(state.get("state") or "missing")
         resolved = str(state.get("resolved_voice") or voice)
         if status == "downloading":
-            status_label.setText(f"Скачивание голоса «{voice}»...")
+            status_label.setText(tr("Скачивание голоса «{}»...").format(voice))
             status_label.setStyleSheet("color: #1565c0;")
             if progress is not None:
                 progress.setVisible(True)
                 progress.setRange(0, 0)
         elif status == "ready":
-            status_label.setText(f"Голос «{resolved}» установлен: {state.get('path') or target_dir}")
+            status_label.setText(
+                tr("Голос «{}» установлен: {}").format(resolved, state.get("path") or target_dir)
+            )
             status_label.setStyleSheet("color: #2e7d32;")
             if progress is not None:
                 progress.setVisible(False)
@@ -1420,7 +1478,11 @@ class SettingsDialog(QDialog):
                     voice_combo.addItem(resolved, resolved)
             page["_last_download_voice"] = ""
         elif status == "error":
-            status_label.setText(f"Не удалось скачать голос «{voice}»: {state.get('error') or 'ошибка'}")
+            status_label.setText(
+                tr("Не удалось скачать голос «{}»: {}").format(
+                    voice, state.get("error") or tr("ошибка")
+                )
+            )
             status_label.setStyleSheet("color: #c62828;")
             if progress is not None:
                 progress.setVisible(False)
@@ -1443,9 +1505,8 @@ class SettingsDialog(QDialog):
         self._memory_paths_label.setStyleSheet("color: #666;")
         self._memory_paths_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self._memory_paths_label)
-        paths_text = (
-            f"Память: {self._initial_store_paths['memory']}\n"
-            f"Навыки: {self._initial_store_paths['skills']}"
+        paths_text = tr("Память: {}\nНавыки: {}").format(
+            self._initial_store_paths["memory"], self._initial_store_paths["skills"]
         )
         self._memory_paths_label.setText(paths_text)
         memory_label = QLabel("Долговременная память (факты, имя, предпочтения):", tab)
@@ -1468,7 +1529,9 @@ class SettingsDialog(QDialog):
         edit.setEchoMode(QLineEdit.EchoMode.Password)
         edit.setPlaceholderText(placeholder)
         if env_value and os.environ.get(env_value):
-            edit.setPlaceholderText(f"задано в {env_value} (пусто — не менять)")
+            edit.setPlaceholderText(
+                tr("задано в {} (пусто — не менять)").format(env_value)
+            )
         return edit
 
     def _build_sync_tab(self) -> None:
@@ -1720,30 +1783,38 @@ class SettingsDialog(QDialog):
         active = str(info.get("active") or "local")
         label = str(info.get("label") or active)
         paths = info.get("local_paths") or {}
-        lines = [f"Сейчас: {label}"]
+        lines = [tr("Сейчас: {}").format(label)]
         if "error" in info:
-            lines.append(f"Ошибка конфигурации: {info['error']}")
+            lines.append(tr("Ошибка конфигурации: {}").format(info["error"]))
         if paths:
-            lines.append(f"Память: {paths.get('memory', '')}")
-            lines.append(f"Навыки: {paths.get('skills', '')}")
+            lines.append(tr("Память: {}").format(paths.get("memory", "")))
+            lines.append(tr("Навыки: {}").format(paths.get("skills", "")))
         provider = info.get("provider_status")
         if isinstance(provider, dict):
             if provider.get("folder_path"):
-                lines.append(f"Папка: {provider.get('folder_path')}")
+                lines.append(tr("Папка: {}").format(provider.get("folder_path")))
             elif provider.get("base_url"):
                 lines.append(f"WebDAV: {provider.get('base_url')} /{provider.get('remote_dir', '')}")
             elif provider.get("endpoint"):
                 lines.append(f"S3: {provider.get('endpoint')} / {provider.get('bucket')}/{provider.get('prefix', '')}")
             elif provider.get("repo_url"):
                 lines.append(f"Git: {provider.get('repo_url')} ({provider.get('branch', '')})")
-        lines.append(f"При запуске: {'да' if info.get('on_startup') else 'нет'}; при изменении: {'да' if info.get('on_change') else 'нет'}; период: {info.get('interval_minutes', 0)} мин")
+        yes = tr("да")
+        no = tr("нет")
+        lines.append(
+            tr("При запуске: {}; при изменении: {}; период: {} мин").format(
+                yes if info.get("on_startup") else no,
+                yes if info.get("on_change") else no,
+                info.get("interval_minutes", 0),
+            )
+        )
         return "\n".join(lines)
 
     def _refresh_sync_status_label(self) -> None:
         try:
             info = sync_status(self.cfg)
         except Exception as exc:  # noqa: BLE001
-            self._sync_status_label.setText(f"Статус синхронизации: {exc}")
+            self._sync_status_label.setText(tr("Статус синхронизации: {}").format(exc))
             return
         self._sync_status_label.setText(self._format_sync_status(info))
 
@@ -1752,7 +1823,7 @@ class SettingsDialog(QDialog):
             return
         self._sync_busy = True
         self._sync_now_button.setEnabled(False)
-        self._sync_status_label.setText("Синхронизация выполняется (используются сохранённые настройки)...")
+        self._sync_status_label.setText(tr("Синхронизация выполняется (используются сохранённые настройки)..."))
         try:
             cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
         except Exception:
@@ -1787,15 +1858,27 @@ class SettingsDialog(QDialog):
                     action = entry.get("action")
                     name = entry.get("name")
                     err = entry.get("error")
-                    parts.append(f"{name}: {'ошибка — ' + str(err) if err else action}")
-                lines.append("Синхронизация завершена: " + "; ".join(parts))
+                    parts.append(
+                        f"{name}: {tr('ошибка — {}').format(err) if err else action}"
+                    )
+                lines.append(tr("Синхронизация завершена: {}").format("; ".join(parts)))
             else:
-                lines.append(str(report.get("message") or "Синхронизация завершена: изменений нет."))
+                lines.append(
+                    str(report.get("message") or tr("Синхронизация завершена: изменений нет."))
+                )
         else:
-            lines.append(f"Синхронизация не выполнена: {report.get('message') or 'ошибка'}")
+            lines.append(
+                tr("Синхронизация не выполнена: {}").format(
+                    report.get("message") or tr("ошибка")
+                )
+            )
         for entry in report.get("files") or []:
             if entry.get("conflict_path"):
-                lines.append(f"Конфликт по {entry.get('name')}: сохранена копия {entry.get('conflict_path')}")
+                lines.append(
+                    tr("Конфликт по {}: сохранена копия {}").format(
+                        entry.get("name"), entry.get("conflict_path")
+                    )
+                )
         self._sync_status_label.setText("\n".join(lines))
 
     def _build_voice_tab(self) -> None:
@@ -1830,10 +1913,12 @@ class SettingsDialog(QDialog):
         model_status = QLabel(tab)
         resolved = self.cfg.resolve_path(str(self._text_of(self._wake_model_path)))
         if resolved.exists():
-            model_status.setText(f"Модель найдена: {resolved}")
+            model_status.setText(tr("Модель найдена: {}").format(resolved))
             model_status.setStyleSheet("color: #2e7d32;")
         else:
-            model_status.setText("Модель не найдена. Скачайте: uv run python -m mydive download-models wake")
+            model_status.setText(
+                tr("Модель не найдена. Скачайте: uv run python -m mydive download-models wake")
+            )
             model_status.setStyleSheet("color: #c62828;")
         model_status.setWordWrap(True)
         form.addRow("Кодовое слово:", self._wake_phrase)
@@ -1904,6 +1989,28 @@ class SettingsDialog(QDialog):
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(16, 16, 16, 16)
+        language_form = QFormLayout()
+        stored_language = str(self.cfg.get("desktop.language", "") or "").strip().lower()
+        if stored_language in {"system", "auto", "default"}:
+            stored_language = ""
+        if stored_language and stored_language not in {code for code, _name in SUPPORTED_LANGUAGES}:
+            stored_language = normalize_language_code(stored_language)
+        resolved_language = resolve_ui_language(stored_language)
+        language_choices = [
+            ("", tr("Системный язык") + f" ({language_name(resolved_language)})"),
+            *[(code, name) for code, name in SUPPORTED_LANGUAGES],
+        ]
+        self._ui_language = self._combo(language_choices, stored_language)
+        language_form.addRow("Язык интерфейса:", self._ui_language)
+        layout.addLayout(language_form)
+        language_note = QLabel(
+            "Язык интерфейса и подсказок. При установке выбранный язык также задаёт язык распознавания речи; "
+            "здесь язык распознавания можно изменить отдельно на вкладке «Распознавание речи».",
+            tab,
+        )
+        language_note.setWordWrap(True)
+        language_note.setStyleSheet("color: #666;")
+        layout.addWidget(language_note)
         self._autostart = QCheckBox("Запускать MyDive при входе в Windows", tab)
         try:
             self._autostart.setChecked(is_autostart_enabled())
@@ -1918,7 +2025,7 @@ class SettingsDialog(QDialog):
         note.setWordWrap(True)
         note.setStyleSheet("color: #666;")
         layout.addWidget(note)
-        cmd_label = QLabel(f"Команда запуска:\n{autostart_command(self.config_path)}", tab)
+        cmd_label = QLabel(tr("Команда запуска:\n{}").format(autostart_command(self.config_path)), tab)
         cmd_label.setWordWrap(True)
         cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         cmd_label.setStyleSheet("color: #666;")
@@ -2069,7 +2176,7 @@ class SettingsDialog(QDialog):
         active_ids = {item.get("task_id") for item in list_active_automation_runs(self.cfg.root)}
         for row, task in enumerate(tasks):
             if not bool(getattr(task, "persist_session", True)):
-                session_text = "не сохраняется"
+                session_text = tr("не сохраняется")
             else:
                 info = automation_session_info(
                     self.cfg.root,
@@ -2078,21 +2185,23 @@ class SettingsDialog(QDialog):
                     compact_at_ratio=ratio,
                 )
                 if not info.get("exists"):
-                    session_text = "нет"
+                    session_text = tr("нет")
                 elif info.get("error"):
-                    session_text = "ошибка"
+                    session_text = tr("ошибка")
                 else:
-                    session_text = f"{info.get('messages', 0)} сообщ., {info.get('percent', 0)}%"
+                    session_text = tr("{} сообщ., {}%").format(
+                        info.get("messages", 0), info.get("percent", 0)
+                    )
                     if info.get("has_summary"):
-                        session_text += " (сжата)"
+                        session_text += tr(" (сжата)")
             if task.id in active_ids:
-                session_text = "ВЫПОЛНЯЕТСЯ; " + session_text
+                session_text = tr("ВЫПОЛНЯЕТСЯ; ") + session_text
             values = [
                 task.title,
                 describe_schedule(task),
                 describe_next(task),
-                "да" if task.speak else "нет",
-                "да" if task.enabled else "нет",
+                tr("да") if task.speak else tr("нет"),
+                tr("да") if task.enabled else tr("нет"),
                 session_text,
             ]
             for col, value in enumerate(values):
@@ -2113,48 +2222,58 @@ class SettingsDialog(QDialog):
 
     def _add_automation(self) -> None:
         try:
-            dialog = AutomationEditDialog(self, None, title="Новая автоматизация")
+            dialog = AutomationEditDialog(self, None, title=tr("Новая автоматизация"))
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 data = dialog.collect()
                 task = AutomationTask(id="", **{**data, "enabled": True})
                 self.automation_store.add(task)
                 self._refresh_automations()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Автоматизация", f"Не удалось добавить задачу:\n{exc}")
+            QMessageBox.warning(
+                self, tr("Автоматизация"), tr("Не удалось добавить задачу:\n{}").format(exc)
+            )
 
     def _edit_automation(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         try:
             task = next((t for t in self.automation_store.load() if t.id == task_id), None)
             if task is None:
                 return
-            dialog = AutomationEditDialog(self, task, title="Изменение автоматизации")
+            dialog = AutomationEditDialog(self, task, title=tr("Изменение автоматизации"))
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.automation_store.update(task_id, dialog.collect())
                 self._refresh_automations()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Автоматизация", f"Не удалось изменить задачу:\n{exc}")
+            QMessageBox.warning(
+                self, tr("Автоматизация"), tr("Не удалось изменить задачу:\n{}").format(exc)
+            )
 
     def _delete_automation(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         try:
-            if QMessageBox.question(self, "Автоматизация", "Удалить выбранную задачу?") != QMessageBox.StandardButton.Yes:
+            if QMessageBox.question(
+                self,
+                tr("Автоматизация"),
+                tr("Удалить выбранную задачу?"),
+            ) != QMessageBox.StandardButton.Yes:
                 return
             self.automation_store.delete(task_id)
             self._refresh_automations()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Автоматизация", f"Не удалось удалить задачу:\n{exc}")
+            QMessageBox.warning(
+                self, tr("Автоматизация"), tr("Не удалось удалить задачу:\n{}").format(exc)
+            )
 
     def _toggle_automation(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         try:
             task = next((t for t in self.automation_store.load() if t.id == task_id), None)
@@ -2163,41 +2282,49 @@ class SettingsDialog(QDialog):
             self.automation_store.set_enabled(task_id, not task.enabled)
             self._refresh_automations()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Автоматизация", f"Не удалось переключить задачу:\n{exc}")
+            QMessageBox.warning(
+                self, tr("Автоматизация"), tr("Не удалось переключить задачу:\n{}").format(exc)
+            )
 
     def _stop_active_automation(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         from ..automation import cancel_automation_run
 
         if cancel_automation_run(self.cfg.root, task_id):
-            self._automation_status_label.setText(f"Запрошена остановка активного выполнения задачи {task_id}.")
+            self._automation_status_label.setText(
+                tr("Запрошена остановка активного выполнения задачи {}.").format(task_id)
+            )
         else:
-            self._automation_status_label.setText(f"Задача {task_id} сейчас не выполняется.")
+            self._automation_status_label.setText(
+                tr("Задача {} сейчас не выполняется.").format(task_id)
+            )
         self._refresh_automations()
 
     def _reset_automation_session(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         try:
             from ..automation import reset_automation_session
 
             removed = reset_automation_session(self.cfg.root, task_id)
             self._automation_status_label.setText(
-                f"Сессия автоматизации {task_id} сброшена." if removed else f"У задачи {task_id} нет сохранённой сессии."
+                tr("Сессия автоматизации {} сброшена.").format(task_id)
+                if removed
+                else tr("У задачи {} нет сохранённой сессии.").format(task_id)
             )
             self._refresh_automations()
         except Exception as exc:  # noqa: BLE001
-            self._automation_status_label.setText(f"Ошибка сброса сессии: {exc}")
+            self._automation_status_label.setText(tr("Ошибка сброса сессии: {}").format(exc))
 
     def _compact_automation_session(self) -> None:
         task_id = self._selected_automation_id()
         if not task_id:
-            QMessageBox.information(self, "Автоматизация", "Выберите задачу в таблице.")
+            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
             return
         if self._automation_compact_busy:
             return
@@ -2205,12 +2332,16 @@ class SettingsDialog(QDialog):
 
         session_path = automation_session_path(self.cfg.root, task_id)
         if not session_path.is_file():
-            self._automation_status_label.setText("У выбранной автоматизации нет сохранённой сессии для сжатия.")
+            self._automation_status_label.setText(
+                tr("У выбранной автоматизации нет сохранённой сессии для сжатия.")
+            )
             return
         self._automation_compact_busy = True
         if hasattr(self, "_automation_compact_btn"):
             self._automation_compact_btn.setEnabled(False)
-        self._automation_status_label.setText(f"Сжимаю сессию автоматизации {task_id}…")
+        self._automation_status_label.setText(
+            tr("Сжимаю сессию автоматизации {}…").format(task_id)
+        )
 
         def worker() -> None:
             try:
@@ -2239,9 +2370,11 @@ class SettingsDialog(QDialog):
         label = getattr(self, "_automation_status_label", None)
         if label is not None:
             if payload.get("error"):
-                label.setText(f"Не удалось сжать сессию: {payload['error']}")
+                label.setText(
+                    tr("Не удалось сжать сессию: {}").format(payload["error"])
+                )
             else:
-                label.setText(str(payload.get("message") or "Сессия сжата."))
+                label.setText(str(payload.get("message") or tr("Сессия сжата.")))
         self._refresh_automations()
 
     def _build_about_tab(self) -> None:
@@ -2250,13 +2383,24 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         text = QLabel(
             f"<b>MyDive {__version__}</b><br><br>"
-            "Голосовой ассистент для Windows: слушает кодовое слово, распознаёт команду, выполняет действия через "
-            "LLM-агента и инструменты (экран, мышь, клавиатура, браузер, память, настройки, терминал, OpenCode) и отвечает голосом.<br><br>"
-            "Во время выполнения задачи можно сказать: «кодовое слово, стоп» — остановить задачу; "
-            "«кодовое слово, ещё нужно …» — дополнить задачу; «кодовое слово, не надо … вместо этого …» — изменить её.<br><br>"
-            "Настройки сохраняются в <code>config.toml</code>. API-ключи сохраняются только в локальном <code>.env</code>.<br><br>"
-            "Индикатор можно перетаскивать; двойной клик открывает настройки, правый клик — меню; "
-            "кнопки на индикаторе открывают журнал и останавливают текущую задачу. В журнале есть кнопки очистки и сжатия контекста."
+            + tr(
+                "Голосовой ассистент для Windows: слушает кодовое слово, распознаёт команду, выполняет действия через "
+                "LLM-агента и инструменты (экран, мышь, клавиатура, браузер, память, настройки, терминал, OpenCode) и отвечает голосом."
+            )
+            + "<br><br>"
+            + tr(
+                "Во время выполнения задачи можно сказать: «кодовое слово, стоп» — остановить задачу; "
+                "«кодовое слово, ещё нужно …» — дополнить задачу; «кодовое слово, не надо … вместо этого …» — изменить её."
+            )
+            + "<br><br>"
+            + tr(
+                "Настройки сохраняются в <code>config.toml</code>. API-ключи сохраняются только в локальном <code>.env</code>."
+            )
+            + "<br><br>"
+            + tr(
+                "Индикатор можно перетаскивать; двойной клик открывает настройки, правый клик — меню; "
+                "кнопки на индикаторе открывают журнал и останавливают текущую задачу. В журнале есть кнопки очистки и сжатия контекста."
+            )
         )
         text.setWordWrap(True)
         text.setTextFormat(Qt.TextFormat.RichText)
@@ -2443,6 +2587,7 @@ class SettingsDialog(QDialog):
         }
         hotkey_spec = self._pause_hotkey.text().strip().lower()
         updates["desktop"] = {
+            "language": str(self._ui_language.currentData() or ""),
             "pause_hotkey": hotkey_spec,
             "indicator_width": int(self._indicator_width.value()),
             "indicator_opacity": round(float(self._indicator_opacity.value()) / 100.0, 2),
@@ -2518,12 +2663,15 @@ class SettingsDialog(QDialog):
             elif sync_active == "git":
                 if not str(sync.get("git", {}).get("repo_url", "") or "").strip():
                     return "Укажите URL Git-репозитория для синхронизации."
+        language_code = str(updates.get("desktop", {}).get("language", "") or "").strip().lower()
+        if language_code and language_code not in {code for code, _name in SUPPORTED_LANGUAGES}:
+            return "Неподдерживаемый язык интерфейса."
         hotkey_spec = str(updates.get("desktop", {}).get("pause_hotkey", "") or "").strip()
         if hotkey_spec:
             try:
                 parse_hotkey(hotkey_spec)
             except ValueError as exc:
-                return f"Некорректная горячая клавиша: {exc}"
+                return tr("Некорректная горячая клавиша: {}").format(exc)
         phrase_norm = str(updates["wake"]["vosk"].get("phrase", "")).strip().lower()
         aliases = [str(a).strip().lower() for a in updates["wake"]["vosk"].get("aliases", []) if str(a).strip()]
         if aliases and phrase_norm not in aliases:
@@ -2570,7 +2718,7 @@ class SettingsDialog(QDialog):
             self._initial_skills = SkillStore(new_paths["skills"]).load()
             if hasattr(self, "_memory_paths_label"):
                 self._memory_paths_label.setText(
-                    f"Память: {new_paths['memory']}\nНавыки: {new_paths['skills']}"
+                    tr("Память: {}\nНавыки: {}").format(new_paths["memory"], new_paths["skills"])
                 )
             if changed and bool(new_cfg.get("sync.on_change", True)):
                 from ..sync import schedule_document_push
@@ -2580,20 +2728,28 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(
                 self,
-                "Настройки MyDive",
-                f"Не удалось сохранить память/навыки:\n{exc}",
+                tr("Настройки MyDive"),
+                tr("Не удалось сохранить память/навыки:\n{}").format(exc),
             )
 
     def accept(self) -> None:  # noqa: D401 - Qt override
         updates, env_updates = self._collect()
         error = self._validate(updates)
         if error:
-            QMessageBox.warning(self, "Настройки MyDive", error)
+            QMessageBox.warning(
+                self,
+                tr("Настройки MyDive"),
+                translate_text(error),
+            )
             return
         try:
             save_settings(self.config_path, updates, self.env_path, env_updates)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Настройки MyDive", f"Не удалось сохранить настройки:\n{exc}")
+            QMessageBox.critical(
+                self,
+                tr("Настройки MyDive"),
+                tr("Не удалось сохранить настройки:\n{}").format(exc),
+            )
             return
         for key, value in env_updates.items():
             if str(value).strip():
@@ -2603,8 +2759,8 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(
                 self,
-                "Настройки MyDive",
-                f"Настройки сохранены, но не удалось обновить автозапуск:\n{exc}",
+                tr("Настройки MyDive"),
+                tr("Настройки сохранены, но не удалось обновить автозапуск:\n{}").format(exc),
             )
         if str(updates.get("stt", {}).get("active", "")) == "local_whisper":
             model = str(updates["stt"]["local_whisper"].get("model") or "")
@@ -2614,7 +2770,11 @@ class SettingsDialog(QDialog):
                 if state.get("state") in {"missing", "error"}:
                     start_whisper_download(root, model)
         self._apply_memory_edits()
-        self._save_status_label.setText("Настройки сохранены. Окно можно закрыть или продолжить редактирование.")
+        new_language = resolve_ui_language(str(updates.get("desktop", {}).get("language", "") or ""))
+        if new_language != self._language_before:
+            set_language(new_language)
+            self.language_changed = True
+        self._save_status_label.setText(tr("Настройки сохранены. Окно можно закрыть или продолжить редактирование."))
         self.settings_saved.emit()
 
     def _stop_timers(self) -> None:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import difflib
+import io
 import re
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +33,18 @@ def speech_texts_similar(first: str, second: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
 
 
+def wav_duration_s(wav: bytes) -> float:
+    """Return WAV audio duration in seconds (0.0 when unavailable)."""
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as handle:
+            rate = handle.getframerate() or 0
+            if rate <= 0:
+                return 0.0
+            return float(handle.getnframes()) / float(rate)
+    except Exception:  # noqa: BLE001 - duration is optional metadata
+        return 0.0
+
+
 @dataclass
 class SpeechLease:
     token: int
@@ -46,10 +60,13 @@ class SpeechCoordinator:
         self._cond = threading.Condition()
         self._next_token = 1
         self._busy = False
+        self._playing = False
         self._current_text = ""
         self._current_norm = ""
         self._current_owner = ""
         self._current_token = 0
+        self._current_started_at: float | None = None
+        self._current_duration_s: float | None = None
         self._waiting = 0
         self._recent: list[tuple[float, str, str, str]] = []
         self.recent_window_s = float(recent_window_s)
@@ -78,11 +95,15 @@ class SpeechCoordinator:
         check_recent: bool = True,
         recent_window_s: float | None = None,
         wait: bool = True,
+        playing: bool = False,
+        duration_s: float | None = None,
     ) -> tuple[SpeechLease | None, str]:
         """Acquire the single playback slot.
 
         Returns ``(lease, "acquired")`` or ``(None, reason)`` where reason is
         ``duplicate_current``, ``duplicate_recent``, ``busy``, ``cancelled`` or ``empty``.
+        ``playing`` marks actual audio playback immediately; otherwise call
+        :meth:`mark_playing` when playback actually starts.
         """
         norm = normalize_speech_text(text)
         if not norm:
@@ -111,10 +132,14 @@ class SpeechCoordinator:
                     token = self._next_token
                     self._next_token += 1
                     self._busy = True
+                    self._playing = bool(playing)
                     self._current_text = str(text)
                     self._current_norm = norm
                     self._current_owner = str(owner or "unknown")
                     self._current_token = token
+                    self._current_started_at = now if self._playing else None
+                    duration = float(duration_s) if duration_s is not None else 0.0
+                    self._current_duration_s = duration if duration > 0 else None
                     self._waiting = max(0, self._waiting - 1)
                     got = True
                     self._cond.notify_all()
@@ -123,6 +148,20 @@ class SpeechCoordinator:
                 if not got:
                     self._waiting = max(0, self._waiting - 1)
                     self._cond.notify_all()
+
+    def mark_playing(self, lease: SpeechLease | None, *, duration_s: float | None = None) -> bool:
+        """Mark the leased utterance as actually playing (with optional audio duration)."""
+        if lease is None:
+            return False
+        with self._cond:
+            if not self._busy or lease.token != self._current_token:
+                return False
+            self._playing = True
+            self._current_started_at = time.monotonic()
+            if duration_s is not None:
+                value = float(duration_s)
+                self._current_duration_s = value if value > 0 else None
+            return True
 
     def release(self, lease: SpeechLease | None, *, completed: bool = True) -> bool:
         if lease is None:
@@ -134,10 +173,13 @@ class SpeechCoordinator:
             norm = self._current_norm
             owner = self._current_owner
             self._busy = False
+            self._playing = False
             self._current_text = ""
             self._current_norm = ""
             self._current_owner = ""
             self._current_token = 0
+            self._current_started_at = None
+            self._current_duration_s = None
             if completed and norm:
                 now = time.monotonic()
                 self._recent.append((now, norm, text, owner))
@@ -147,7 +189,7 @@ class SpeechCoordinator:
 
     def is_speaking(self) -> bool:
         with self._cond:
-            return self._busy
+            return bool(self._busy and self._playing)
 
     def current_text(self) -> str:
         with self._cond:
@@ -157,26 +199,45 @@ class SpeechCoordinator:
         with self._cond:
             now = time.monotonic()
             self._prune_recent(now)
+            playing = bool(self._busy and self._playing)
+            elapsed: float | None = None
+            remaining: float | None = None
+            duration = self._current_duration_s
+            if playing and self._current_started_at is not None:
+                elapsed = max(0.0, now - self._current_started_at)
+                if duration is not None:
+                    remaining = max(0.0, duration - elapsed)
             recent = [
                 {"text": text, "owner": owner, "age_s": round(now - ts, 2)}
                 for ts, _norm, text, owner in reversed(self._recent[-5:])
             ]
             return {
-                "speaking": self._busy,
-                "busy": self._busy,
+                "is_speaking": playing,
+                "speaking": playing,
+                "playing": playing,
+                "busy": bool(self._busy),
+                "phase": "playing" if playing else ("synthesizing" if self._busy else "idle"),
                 "current_text": self._current_text,
                 "owner": self._current_owner,
                 "queue": self._waiting,
+                "queue_length": self._waiting,
+                "elapsed_s": round(elapsed, 3) if elapsed is not None else None,
+                "duration_s": round(duration, 3) if playing and duration is not None else None,
+                "remaining_s": round(remaining, 3) if remaining is not None else None,
+                "remaining_ms": int(round(remaining * 1000)) if remaining is not None else None,
                 "recently_spoken": recent,
             }
 
     def reset_for_tests(self) -> None:
         with self._cond:
             self._busy = False
+            self._playing = False
             self._current_text = ""
             self._current_norm = ""
             self._current_owner = ""
             self._current_token = 0
+            self._current_started_at = None
+            self._current_duration_s = None
             self._waiting = 0
             self._recent.clear()
             self._cond.notify_all()

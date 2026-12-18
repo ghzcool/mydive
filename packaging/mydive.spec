@@ -20,11 +20,6 @@ hiddenimports = collect_submodules("mydive") + [
     "greenlet",
     "pyee",
     "psutil",
-    # Qt modules for video/web overlay blocks (PySide6-Addons / PySide6-WebEngine):
-    "PySide6.QtMultimedia",
-    "PySide6.QtWebEngineCore",
-    "PySide6.QtWebEngineWidgets",
-    "PySide6.QtNetwork",
 ]
 
 # Packages imported lazily by MyDive modules or loaded dynamically at runtime.
@@ -36,6 +31,7 @@ collect_packages = [
     "comtypes",
     "sounddevice",
     "_sounddevice_data",
+    "soundcard",
     "pyautogui",
     "pyscreeze",
     "pytweening",
@@ -78,6 +74,9 @@ a = Analysis(
         # hf_xet is an optional Hugging Face download accelerator.
         "av",
         "hf_xet",
+        # Qt/PySide6 is delivered as a dependency pack in resources-v1 (keeps the installer small).
+        "shiboken6",
+        *collect_submodules("PySide6"),
     ],
     noarchive=False,
 )

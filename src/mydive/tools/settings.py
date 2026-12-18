@@ -95,6 +95,18 @@ def _zimage_profile(value: Any) -> str:
         raise ValueError(str(exc)) from exc
 
 
+def _ui_language(value: Any) -> str:
+    from ..i18n import SUPPORTED_CODES, normalize_language_code
+
+    text = str(value or "").strip().lower()
+    if text in {"", "system", "auto", "default"}:
+        return ""
+    code = normalize_language_code(text)
+    if code in SUPPORTED_CODES:
+        return code
+    raise ValueError("language must be one of: " + ", ".join(sorted(SUPPORTED_CODES)) + " (or empty for system)")
+
+
 def _hotkey(value: Any) -> str:
     text = str(value).strip().lower()
     if not text:
@@ -240,6 +252,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "sync.git.remote_dir": _string,
     "sync.git.timeout_s": _float_range(5.0, 600.0),
     # Desktop
+    "desktop.language": _ui_language,
     "desktop.pause_hotkey": _hotkey,
     "desktop.indicator_width": _int_range(180, 460),
     "desktop.indicator_opacity": _float_range(0.25, 1.0),
@@ -257,6 +270,8 @@ ALIASES = {
     "context.window": "llm.context_window_tokens",
     "context.window_tokens": "llm.context_window_tokens",
     "context.compact_at": "llm.compact_at_ratio",
+    "ui.language": "desktop.language",
+    "interface.language": "desktop.language",
 }
 
 _ACTIVE_VOICE_PATH = {
@@ -304,7 +319,8 @@ class SettingsTool(Tool):
         "e.g. a Google Drive/OneDrive/Dropbox folder); sync.webdav.base_url/remote_dir/username/password_env/timeout_s; "
         "sync.s3.endpoint/bucket/prefix/region/access_key_env/secret_key_env/session_token_env/path_style/timeout_s; "
         "sync.git.repo_url/repo_dir/remote/branch/remote_dir/timeout_s; "
-        "audio.clarify_timeout_s; desktop.pause_hotkey; desktop.indicator_width; "
+        "audio.clarify_timeout_s; desktop.language (en|ru|es|de|fr|it|pt|uk|tr|zh|ja|ko or empty for system language); "
+        "desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
         "Changes are saved to config.toml and take effect automatically after the current reply."
     )
@@ -458,6 +474,7 @@ class SettingsTool(Tool):
                 "git.remote_dir": cfg.get("sync.git.remote_dir", "mydive"),
             },
             "desktop": {
+                "language": cfg.get("desktop.language", ""),
                 "pause_hotkey": cfg.get("desktop.pause_hotkey", ""),
                 "indicator_width": cfg.get("desktop.indicator_width", 240),
                 "indicator_opacity": cfg.get("desktop.indicator_opacity", 0.85),

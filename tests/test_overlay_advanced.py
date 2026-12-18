@@ -282,6 +282,15 @@ def test_overlay_preserves_physical_size_across_monitor_dpi(qapp, tmp_path: Path
         # Moving back to 100% restores the same physical size (300x200).
         window._handle_dpi_change(1.0)
         assert (window.width(), window.height()) == (300, 200)
+        # Repeated monitor moves at mixed DPI must not compound shrinking.
+        for new_dpr in (1.25, 1.5, 1.0, 1.75, 1.25, 1.0):
+            window._handle_dpi_change(new_dpr)
+            phys_w = window.width() * new_dpr
+            phys_h = window.height() * new_dpr
+            assert abs(phys_w - 300) <= 2 and abs(phys_h - 200) <= 2, (new_dpr, window.size(), window._physical_size)
+        window.resize(300, 200)
+        window._physical_size = (300, 200)
+        window._last_dpr = 1.0
         # A real user resize updates the remembered physical size for the current DPI.
         if abs(dpr - 1.0) < 0.001:
             window.resize(360, 240)
@@ -389,5 +398,129 @@ def test_overlay_web_block_navigation_and_js(qapp, tmp_path: Path):
         blocks = {b["id"]: b for b in restored.list_blocks()}
         assert "site" in blocks and blocks["site"]["kind"] == "web"
         assert blocks["site"]["url"].endswith("two.html") or "two.html" in blocks["site"]["url"]
+    finally:
+        restored.close_all()
+
+
+
+def test_overlay_text_auto_height_and_corner_anchor(qapp, tmp_path: Path):
+    import json
+
+    from PySide6.QtGui import QGuiApplication
+
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        short = manager.show(kind="text", text="Короткая строка", width=320, auto_height=True)
+        long_html = "<p>" + ("Длинный текст для автоподбора высоты блока. " * 12) + "</p>"
+        long = manager.show(kind="text", html=long_html, width=320, auto_height=True)
+        assert short["auto_height"] is True and short["height"] == short["actual_height"]
+        assert long["height"] == long["actual_height"]
+        assert long["height"] > short["height"] > 80 or long["height"] > short["height"]
+        # Updating content while auto_height remains enabled refits height.
+        updated = manager.update(block_id=long["id"], html="<p>Снова коротко</p>", auto_height=True)
+        assert updated["actual_height"] <= long["height"]
+        assert updated["width"] == 320
+
+        screen = QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry()
+        dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+        margin = 12
+        top_left = manager.show(
+            kind="text",
+            text="Угол",
+            width=200,
+            height=100,
+            anchor="top-left",
+            monitor=1,
+            margin=margin,
+        )
+        bottom_right = manager.show(
+            kind="text",
+            text="Угол 2",
+            width=200,
+            height=100,
+            anchor="bottom-right",
+            monitor=1,
+            margin=margin,
+        )
+        assert top_left["anchor"] == "top-left" and top_left["monitor"] == 1 and top_left["margin"] == margin
+        assert top_left["x"] == int(round(geo.x() * dpr + margin))
+        assert top_left["y"] == int(round(geo.y() * dpr + margin))
+        expected_right = int(round((geo.x() + geo.width()) * dpr - margin))
+        expected_bottom = int(round((geo.y() + geo.height()) * dpr - margin))
+        assert bottom_right["x"] + bottom_right["width"] == expected_right
+        assert bottom_right["y"] + bottom_right["height"] == expected_bottom
+        assert "actual_height" in json.loads(
+            OverlayTool({"_overlay": manager}).run(action="get", id=bottom_right["id"]).text
+        )
+        try:
+            manager.show(kind="text", text="bad", anchor="middle")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid anchor must raise ValueError")
+    finally:
+        manager.close_all()
+
+
+
+def test_overlay_transparent_background_and_zero_padding(qapp, tmp_path: Path):
+    import json
+
+    from PIL import Image
+
+    from mydive.desktop.overlay import OverlayManager
+
+    image_path = tmp_path / "transparent.png"
+    Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(image_path)
+    manager = OverlayManager(root=tmp_path, persist=True)
+    try:
+        info = manager.show(
+            kind="image",
+            block_id="clean",
+            image_path=str(image_path),
+            x=10,
+            y=20,
+            width=160,
+            height=120,
+            background="transparent",
+            background_opacity=0,
+            opacity=1.0,
+            padding=0,
+            border=False,
+            header=False,
+            grip=False,
+        )
+        qapp.processEvents()
+        window = manager._blocks["clean"]
+        assert info["background"] == "transparent"
+        assert info["background_opacity"] == 0.0 and window.background_opacity() == 0.0
+        assert info["opacity"] == 1.0 and info["padding"] == 0 and info["grip"] is False
+        assert window._background.alpha() == 0
+        assert window._content_margins() == (0, 0, 160, 120)
+        assert window._view.geometry().getRect() == (0, 0, 160, 120)
+        assert window._view.document().documentMargin() == 0
+        assert window._show_grip is False
+        # Whole-block opacity and background opacity are independent.
+        manager.update(block_id="clean", background="rgba(0,0,0,0)", background_opacity=0.0, opacity=0.8)
+        assert abs(window.opacity() - 0.8) < 0.001 and window.background_opacity() == 0.0
+        assert window._background.alpha() == 0
+        # Transparent background with visible header/border remains possible if requested.
+        manager.update(block_id="clean", background="#112233", background_opacity=0.5, opacity=1.0, border=True, header=True, grip=True, padding=4)
+        assert window.background_opacity() == 0.5 and window.padding() == 4 and window.show_grip() is True
+        assert window._content_margins() == (2, 24, 156, 94)
+        assert window._view.document().documentMargin() == 4
+    finally:
+        manager.close_all()
+    state = json.loads((tmp_path / ".mydive" / "overlays.json").read_text(encoding="utf-8"))
+    entry = state["blocks"][0]
+    assert entry["background_opacity"] == 0.5 and entry["padding"] == 4 and entry["grip"] is True
+    restored = OverlayManager(root=tmp_path, persist=True)
+    try:
+        restored_win = restored._blocks["clean"]
+        assert restored_win.background_opacity() == 0.5
+        assert restored_win.padding() == 4 and restored_win.show_grip() is True
     finally:
         restored.close_all()

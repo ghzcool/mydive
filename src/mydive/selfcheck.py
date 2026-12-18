@@ -50,6 +50,8 @@ def run_selfcheck() -> int:
         "pygetwindow",
         "pycaw",
         "comtypes",
+        "soundcard",
+        "psutil",
         "openai",
         "httpx",
         "vosk",
@@ -77,6 +79,12 @@ def run_selfcheck() -> int:
         "mydive.tools.state",
         "mydive.tools.file_tools",
         "mydive.tools.logs",
+        "mydive.tools.audio_record",
+        "mydive.tools.processes",
+        "mydive.tools.notify",
+        "mydive.tools.window_input",
+        "mydive.clipboard_history",
+        "mydive.temp_paths",
         "mydive.speech",
         "mydive.proc",
         "mydive.images.zimage",
@@ -163,7 +171,7 @@ def run_selfcheck() -> int:
 
         runtime_dir = find_runtime_dir(data_dir)
         checks["sdcpp_runtime"] = (
-            "ok" if runtime_dir is not None else "MISSING: bundled stable-diffusion.cpp runtime"
+            "ok" if runtime_dir is not None else "MISSING: stable-diffusion.cpp runtime (data_dir/sdcpp resource)"
         )
         if runtime_dir is None:
             ok = False

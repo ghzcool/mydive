@@ -104,6 +104,20 @@ async function commandTabsUpdate(params) {
   return { tab: await tabInfo(done) };
 }
 
+async function commandTabsActivate(params) {
+  const tabId = Number(params.tab_id);
+  if (!tabId) throw new Error("tab_id is required");
+  const tab = await chrome.tabs.update(tabId, { active: true });
+  if (tab && tab.windowId !== undefined) {
+    try {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch (e) {
+      // window focus may be restricted; tab is still activated
+    }
+  }
+  return { tab: await tabInfo(tab) };
+}
+
 async function commandTabsClose(params) {
   let tabId = params.tab_id;
   if (tabId === undefined || tabId === null) {
@@ -154,6 +168,8 @@ async function handleCommand(cmd) {
       return await commandTabsCreate(params);
     case "tabs_update":
       return await commandTabsUpdate(params);
+    case "tabs_activate":
+      return await commandTabsActivate(params);
     case "tabs_close":
       return await commandTabsClose(params);
     case "cdp":

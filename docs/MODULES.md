@@ -257,7 +257,7 @@ max_pixels = 262144            # max total pixels (512x512); other aspect ratios
 [images.zimage]
 model_profile = "q4_k_s"       # q3_k_s | q4_k_s | q4_k_m
 models_dir = "models"          # downloaded on demand from Hugging Face into the shared models folder; gitignored
-runtime_dir = ""               # empty = bundled stable-diffusion.cpp runtime; set a folder to override
+runtime_dir = ""               # empty = stable-diffusion.cpp runtime from resources; set a folder to override
 width = 512
 height = 512
 steps = 9

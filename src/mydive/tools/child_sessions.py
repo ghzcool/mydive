@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +41,29 @@ class ChildSessionsTool(Tool):
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "list", "list_active", "status", "wait", "cancel", "cancel_all", "delete", "clear"],
+                "enum": ["start", "batch", "list", "list_active", "status", "wait", "cancel", "cancel_all", "delete", "clear"],
                 "description": "Operation (default 'start').",
             },
             "task": {
                 "type": "string",
                 "description": "Task description for the child session (required for action='start').",
+            },
+            "tasks": {
+                "type": "array",
+                "description": "For action='batch': list of task objects {task, tools?, role?, name?, context?} started in parallel; returns all reports when wait=true.",
+                "items": {"type": "object"},
+            },
+            "wait": {
+                "type": "boolean",
+                "description": "For action='batch': wait until all started child sessions finish and return their reports (default true).",
+            },
+            "filter": {
+                "type": "string",
+                "description": "For action='list': filter sessions by state: 'active'/'running' (only active), 'idle', 'error' or 'all' (default all).",
+            },
+            "active_only": {
+                "type": "boolean",
+                "description": "For action='list': return only currently running/active child sessions (shortcut for filter='active').",
             },
             "tools": {
                 "type": "array",
@@ -155,8 +173,118 @@ class ChildSessionsTool(Tool):
                     ensure_ascii=False,
                 )
             )
+        if op in {"batch", "start_batch", "start_many"}:
+            raw_tasks = kwargs.get("tasks")
+            if raw_tasks is None:
+                raw_tasks = kwargs.get("items")
+            if not isinstance(raw_tasks, list) or not raw_tasks:
+                raise ValueError("tasks (non-empty list) is required for batch child sessions")
+            if len(raw_tasks) > 50:
+                raise ValueError("too many tasks in batch (max 50)")
+            shared_tools = kwargs.get("tools")
+            should_wait = bool(kwargs.get("wait", True))
+            timeout_s = float(kwargs.get("timeout_s") or 60.0)
+            started: list[dict[str, Any]] = []
+            for index, item in enumerate(raw_tasks, start=1):
+                if not isinstance(item, dict):
+                    started.append({"index": index, "error": "task must be an object"})
+                    continue
+                task_text = item.get("task", item.get("prompt"))
+                tools_value = item.get("tools", shared_tools if shared_tools is not None else [])
+                role = str(item.get("role") or kwargs.get("role") or "").strip()
+                name = str(item.get("name") or role or f"batch-{index}")
+                context = str(item.get("context") or "")
+                try:
+                    result = manager.start_task(
+                        task=str(task_text or ""),
+                        tools=tools_value,
+                        role=role,
+                        name=name,
+                        context=context,
+                        notify_parent=bool(item.get("notify_parent", kwargs.get("notify_parent", False))),
+                        reuse=bool(item.get("reuse", kwargs.get("reuse", True))),
+                    )
+                    started.append(
+                        {
+                            "index": index,
+                            "session_id": result.get("session_id") or result.get("id"),
+                            "name": result.get("name"),
+                            "role": result.get("role"),
+                            "state": result.get("state"),
+                            "reused": bool(result.get("reused", False)),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    started.append({"index": index, "error": f"{type(exc).__name__}: {exc}"})
+            if not should_wait:
+                return ToolResult(
+                    text=json.dumps({"started": started, "count": len(started)}, ensure_ascii=False),
+                    is_error=bool(all("error" in s for s in started)),
+                )
+            deadline = time.monotonic() + max(0.1, min(3600.0, timeout_s))
+            reports: list[dict[str, Any]] = []
+            for item in started:
+                if "error" in item:
+                    reports.append(item)
+                    continue
+                sid = str(item["session_id"])
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    info = manager.wait_session(sid, timeout_s=remaining)
+                    reports.append(
+                        {
+                            "index": item.get("index"),
+                            "session_id": sid,
+                            "name": info.get("name"),
+                            "role": info.get("role"),
+                            "state": info.get("state"),
+                            "timed_out": bool(info.get("timed_out", False)),
+                            "result": info.get("last_result") or "",
+                            "error": info.get("last_error") or "",
+                            "task_count": info.get("task_count"),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    reports.append(
+                        {
+                            "index": item.get("index"),
+                            "session_id": sid,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "timed_out": True,
+                        }
+                    )
+            errors = sum(1 for r in reports if r.get("error") or r.get("timed_out"))
+            return ToolResult(
+                text=json.dumps(
+                    {
+                        "count": len(reports),
+                        "errors": errors,
+                        "all_completed": all(
+                            not r.get("timed_out") and r.get("state") != "running" for r in reports
+                        ),
+                        "reports": reports,
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=bool(errors and all(r.get("error") or r.get("timed_out") for r in reports)),
+            )
         if op in {"list", "list_active"}:
-            sessions = manager.list_active_sessions() if op == "list_active" else manager.list_sessions()
+            active_only = op == "list_active" or bool(kwargs.get("active_only", False))
+            state_filter = str(kwargs.get("filter") or kwargs.get("state") or "").strip().lower()
+            if state_filter in {"active", "running", "busy"}:
+                active_only = True
+            sessions = manager.list_active_sessions() if active_only else manager.list_sessions()
+            if state_filter and not active_only:
+                if state_filter in {"all", "*", ""}:
+                    pass
+                elif state_filter in {"idle", "error"}:
+                    sessions = [s for s in sessions if str(s.get("state") or "").lower() == state_filter]
+                else:
+                    sessions = [
+                        s
+                        for s in sessions
+                        if state_filter in str(s.get("state") or "").lower()
+                    ]
             summaries = [self._session_summary(item) for item in sessions]
             return ToolResult(text=json.dumps(summaries, ensure_ascii=False, indent=2))
         if op == "cancel_all":

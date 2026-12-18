@@ -12,7 +12,17 @@ from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
 from .child_sessions import ChildSessionsTool
 from .emergency import EmergencyTool
-from .file_tools import EditFileTool, ReadFileTool, SearchFilesTool, WriteFileTool
+from .audio_record import RecordAudioTool
+from .file_tools import (
+    BatchFilesTool,
+    EditFileTool,
+    ReadFileTool,
+    SearchFilesTool,
+    WriteFileTool,
+)
+from .notify import NotifyTool
+from .processes import ProcessesTool
+from .window_input import WindowInputTool
 from .ffmpeg import FFmpegTool
 from .imagegen import ImagegenTool
 from .imagemagick import ImageMagickTool
@@ -23,7 +33,8 @@ from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
 from .overlay import OverlayTool
-from .screenshot import ScreenshotAreaTool, ScreenshotTool, ScreenMapping
+from .file_tools import FileInfoTool, ListDirTool
+from .screenshot import ScreenshotAreaTool, ScreenshotBatchTool, ScreenshotBurstTool, ScreenshotTool, ScreenMapping
 from .settings import SettingsTool
 from .shell import ShellTool
 from .skills import SkillsTool
@@ -37,6 +48,8 @@ from .windows import WindowsTool
 BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "screenshot": ScreenshotTool,
     "screenshot_area": ScreenshotAreaTool,
+    "screenshot_batch": ScreenshotBatchTool,
+    "screenshot_burst": ScreenshotBurstTool,
     "mouse": MouseTool,
     "keyboard": KeyboardTool,
     "windows": WindowsTool,
@@ -65,7 +78,12 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "write_file": WriteFileTool,
     "edit_file": EditFileTool,
     "search_files": SearchFilesTool,
+    "batch_files": BatchFilesTool,
     "logs": LogsTool,
+    "record_audio": RecordAudioTool,
+    "processes": ProcessesTool,
+    "notify": NotifyTool,
+    "window_input": WindowInputTool,
 }
 
 
@@ -96,13 +114,15 @@ def build_default_registry(
         if name == "imagegen" and not images_enabled:
             continue
         options = dict(cfg.section(f"tools.{name}"))
-        if name == "screenshot_area":
+        if name in {"screenshot_area", "screenshot_batch"}:
             merged = dict(cfg.section("tools.screenshot"))
             merged.update(options)
             options = merged
         options.setdefault("_root", str(cfg.root))
-        if name in {"screenshot", "screenshot_area", "mouse", "input_queue"}:
+        if name in {"screenshot", "screenshot_area", "screenshot_batch", "mouse", "input_queue"}:
             options["_screen_map"] = screen_map
+        if name == "notify" and notify is not None:
+            options["_notify"] = notify
         if name == "opencode" and notify is not None:
             options["_notify"] = notify
         if name == "memory":

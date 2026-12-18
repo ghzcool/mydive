@@ -13,8 +13,8 @@ class StateTool(Tool):
     name = "state"
     description = (
         "Inspect the assistant runtime state before deciding whether to speak: current state "
-        "(waiting_wake/listening/thinking/acting/speaking), whether speech playback is active, the current "
-        "spoken text/owner, speech queue length, recently spoken texts, whether the user's voice input is "
+        "(waiting_wake/listening/thinking/acting/speaking), is_speaking (actual TTS playback active), the current "
+        "spoken text/owner, speech queue_length, remaining_s, recently spoken texts, whether the user's voice input is "
         "being recorded, current tool, and pending child-session reports/running child sessions. "
         "Use this to avoid starting a second narration or repeating something already voiced."
     )
@@ -40,10 +40,13 @@ class StateTool(Tool):
         coordinator = get_speech_coordinator()
         speech = coordinator.status()
         info["speech"] = speech
-        info.setdefault("speaking", bool(speech.get("speaking")))
+        info.setdefault("speaking", bool(speech.get("is_speaking")))
+        info.setdefault("is_speaking", bool(speech.get("is_speaking")))
         info.setdefault("current_speech", str(speech.get("current_text") or ""))
         info.setdefault("speech_owner", str(speech.get("owner") or ""))
         info.setdefault("speech_queue", int(speech.get("queue") or 0))
+        info.setdefault("speech_queue_length", int(speech.get("queue_length") or 0))
+        info.setdefault("speech_remaining_s", speech.get("remaining_s"))
         info.setdefault("state", "unknown")
         info.setdefault("recording_voice_input", False)
         info.setdefault("pending_child_reports", 0)

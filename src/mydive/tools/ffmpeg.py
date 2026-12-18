@@ -5,9 +5,11 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import os
 from pathlib import Path
 from typing import Any, Callable
 
+from ..temp_paths import make_temp_dir
 from .base import Tool, ToolResult
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -98,10 +100,14 @@ class FFmpegTool(Tool):
         "no_audio, no_video; use codecs 'copy' to remux), extract_audio (input_path -> audio output; codec "
         "chosen from output extension or audio_codec, optional bitrate/sample_rate/channels/start_s/"
         "duration_s), extract_frame (single frame at time_s -> image output, optional width/height/"
-        "geometry/format/quality), gif (video -> animated GIF with start_s/duration_s/fps/width), "
+        "geometry/format/quality), extract_frames (extract a frame series from input_path into output_dir "
+        "with interval_s step seconds or fps, optional start_s/duration_s/end_s range and width/height/scale), "
+        "gif (video -> animated GIF with start_s/duration_s/fps/width), "
         "trim (cut start_s..duration_s or end_s; optional copy=true for stream copy), concat (join "
-        "input_paths into output_path via concat demuxer -c copy), run (raw FFmpeg args list; no shell), "
-        "version. Paths can be absolute or relative to the MyDive root; output parent folders are created."
+        "input_paths into output_path via concat demuxer -c copy), batch (jobs=[{action,input_path,...}, ...] "
+        "with optional output_dir to extract frames from several videos/segments or cut several clips in one call), "
+        "run (raw FFmpeg args list; no shell), version. Paths can be absolute or relative to the MyDive root; "
+        "output parent folders are created."
     )
     parameters = {
         "type": "object",
@@ -113,9 +119,11 @@ class FFmpegTool(Tool):
                     "convert",
                     "extract_audio",
                     "extract_frame",
+                    "extract_frames",
                     "gif",
                     "trim",
                     "concat",
+                    "batch",
                     "run",
                     "version",
                 ],
@@ -128,6 +136,20 @@ class FFmpegTool(Tool):
                 "description": "Multiple input files for action='concat'.",
             },
             "output_path": {"type": "string", "description": "Output file path (parent folders auto-created)."},
+            "output_dir": {
+                "type": "string",
+                "description": "Output folder for extract_frames or batch jobs (default temp folder for frames; batch writes generated files here).",
+            },
+            "interval_s": {
+                "type": "number",
+                "description": "Seconds between extracted frames for extract_frames (e.g. 1 or 2; default 1).",
+            },
+            "jobs": {
+                "type": "array",
+                "description": "For action='batch': list of job objects; each has action plus its own arguments (extract_frames, trim, extract_audio, convert, gif, extract_frame, concat).",
+                "items": {"type": "object"},
+            },
+            "stop_on_error": {"type": "boolean", "description": "For action='batch': stop on first failed job (default false)."},
             "args": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -432,6 +454,61 @@ class FFmpegTool(Tool):
             cmd.append(str(out))
             return cmd, out, True, "ffmpeg"
 
+        if action in {"extract_frames", "frames", "frame_series"}:
+            inp = self._resolve(kwargs.get("input_path"), label="input_path", must_exist=True)
+            raw_dir = str(kwargs.get("output_dir") or "").strip().strip('"')
+            if raw_dir:
+                out_dir = self._resolve(raw_dir, label="output_dir")
+            else:
+                out_dir = make_temp_dir(prefix="ffmpeg-frames-")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            interval = self._number(kwargs, "interval_s", "step_s", "step")
+            fps_val = self._number(kwargs, "fps")
+            if interval is not None:
+                if interval <= 0:
+                    raise ValueError("interval_s must be > 0")
+                rate = 1.0 / interval
+            elif fps_val is not None:
+                if fps_val <= 0:
+                    raise ValueError("fps must be > 0")
+                rate = fps_val
+            else:
+                rate = 1.0
+            rate_text = str(int(rate) if rate == int(rate) else round(rate, 6))
+            fmt = str(kwargs.get("format") or "jpg").strip().lower().lstrip(".")
+            if fmt == "jpeg":
+                fmt = "jpg"
+            if fmt not in {"jpg", "png", "webp", "bmp"}:
+                raise ValueError("format for extract_frames must be jpg, png, webp or bmp")
+            filename_pattern = str(kwargs.get("filename_pattern") or "").strip() or f"frame-%04d.{fmt}"
+            if "%" not in filename_pattern:
+                base_name, ext = os.path.splitext(filename_pattern)
+                if not ext:
+                    ext = f".{fmt}"
+                filename_pattern = f"{base_name}-%04d{ext}"
+            pattern_path = out_dir / filename_pattern
+            vf = f"fps={rate_text}"
+            scale = self._scale_filter(kwargs)
+            if scale:
+                vf += "," + scale
+            cmd = [*base]
+            start = self._number(kwargs, "start_s", "start")
+            if start is not None and start > 0:
+                cmd += ["-ss", str(start)]
+            cmd += ["-i", str(inp)]
+            duration = self._number(kwargs, "duration_s", "duration")
+            end = self._number(kwargs, "end_s", "end")
+            if duration is None and end is not None and start is not None:
+                duration = end - start
+            if duration is not None and duration > 0:
+                cmd += ["-t", str(duration)]
+            cmd += ["-vf", vf]
+            quality = kwargs.get("quality")
+            if quality not in (None, "") and fmt == "jpg":
+                cmd += ["-q:v", str(max(1, min(31, int(quality))))]
+            cmd.append(str(pattern_path))
+            return cmd, out_dir, False, "ffmpeg-frames"
+
         if action == "gif":
             inp = self._resolve(kwargs.get("input_path"), label="input_path", must_exist=True)
             out = self._resolve(kwargs.get("output_path"), label="output_path", make_parent=True)
@@ -519,8 +596,98 @@ class FFmpegTool(Tool):
         self._concat_list = path
         return path
 
+    def _run_batch(self, kwargs: dict[str, Any]) -> ToolResult:
+        jobs = kwargs.get("jobs")
+        if jobs is None:
+            jobs = kwargs.get("operations", kwargs.get("items"))
+        if not isinstance(jobs, list) or not jobs:
+            raise ValueError("jobs (non-empty list) is required for action='batch'")
+        if len(jobs) > 100:
+            raise ValueError("too many ffmpeg batch jobs (max 100)")
+        raw_out = str(kwargs.get("output_dir") or "").strip().strip('"')
+        base_out_dir: Path | None = None
+        if raw_out:
+            base_out_dir = self._resolve(raw_out, label="output_dir")
+            base_out_dir.mkdir(parents=True, exist_ok=True)
+        stop_on_error = bool(kwargs.get("stop_on_error", False))
+        suffix_map = {
+            "trim": ".mp4",
+            "convert": ".mp4",
+            "extract_audio": ".mp3",
+            "extract_frame": ".jpg",
+            "gif": ".gif",
+            "concat": ".mp4",
+        }
+        aliases = {
+            "probe": "info",
+            "identify": "info",
+            "metadata": "info",
+            "transcode": "convert",
+            "remux": "convert",
+            "audio": "extract_audio",
+            "frame": "extract_frame",
+            "thumbnail": "extract_frame",
+            "frames": "extract_frames",
+            "frame_series": "extract_frames",
+            "cut": "trim",
+            "clip": "trim",
+            "raw": "run",
+            "command": "run",
+        }
+        blocks: list[str] = []
+        errors = 0
+        for index, raw_job in enumerate(jobs, start=1):
+            if not isinstance(raw_job, dict):
+                errors += 1
+                blocks.append(f"[{index}] Error: job must be an object")
+                if stop_on_error:
+                    break
+                continue
+            job = dict(raw_job)
+            raw_action = str(job.pop("action", "") or "").strip().lower()
+            job_action = aliases.get(raw_action, raw_action)
+            if not job_action or job_action in {"batch", "batch_run"}:
+                errors += 1
+                blocks.append(f"[{index}] Error: job action is required")
+                if stop_on_error:
+                    break
+                continue
+            if job_action == "extract_frames":
+                if not str(job.get("output_dir") or "").strip():
+                    if base_out_dir is not None:
+                        job["output_dir"] = str(base_out_dir / f"frames-{index:02d}")
+            elif job_action in suffix_map and not str(job.get("output_path") or "").strip():
+                out_dir = base_out_dir or make_temp_dir(prefix="ffmpeg-batch-")
+                stem = Path(str(job.get("input_path") or job.get("input_paths") or f"output-{index}")).stem or f"output-{index}"
+                suffix = suffix_map[job_action]
+                fmt = str(job.get("format") or "").strip().lower().lstrip(".")
+                if fmt:
+                    suffix = "." + ("jpg" if fmt == "jpeg" else fmt)
+                job["output_path"] = str(out_dir / f"{stem}-{index:02d}{suffix}")
+            try:
+                result = self.run(action=job_action, **job)
+                if result.is_error:
+                    errors += 1
+                blocks.append(f"[{index}] {job_action}\\n{result.text}")
+                if result.is_error and stop_on_error:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                blocks.append(f"[{index}] {job_action}\\nError: {type(exc).__name__}: {exc}")
+                if stop_on_error:
+                    break
+        header = f"FFmpeg batch: {len(jobs)} job(s), errors={errors}."
+        if base_out_dir is not None:
+            header += f" Output dir: {base_out_dir}"
+        return ToolResult(
+            text=header + "\\n---\\n" + "\\n\\n---\\n\\n".join(blocks),
+            is_error=bool(errors and not any("completed" in block for block in blocks)),
+        )
+
     def run(self, action: str = "run", **kwargs: Any) -> ToolResult:
         op = str(action or "run").strip().lower()
+        if op in {"batch", "batch_run"}:
+            return self._run_batch(kwargs)
         if op in {"probe", "identify", "metadata"}:
             op = "info"
         elif op in {"transcode", "remux"}:
@@ -529,6 +696,8 @@ class FFmpegTool(Tool):
             op = "extract_audio"
         elif op in {"frame", "thumbnail"}:
             op = "extract_frame"
+        elif op in {"frames", "frame_series"}:
+            op = "extract_frames"
         elif op in {"cut", "clip"}:
             op = "trim"
         elif op in {"raw", "command"}:
@@ -548,6 +717,26 @@ class FFmpegTool(Tool):
             return error
         stdout = str(getattr(result, "stdout", "") or "").strip()
         stderr = str(getattr(result, "stderr", "") or "").strip()
+        if op == "extract_frames":
+            out_dir = output_path
+            files: list[Path] = []
+            if out_dir is not None and out_dir.is_dir():
+                files = sorted(
+                    p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+                )
+            if not files:
+                return ToolResult(
+                    text=f"FFmpeg extract_frames reported success but created no frames in {out_dir}."
+                    + (f"\\n{stderr[-1500:]}" if stderr else ""),
+                    is_error=True,
+                )
+            lines = [
+                "FFmpeg extract_frames completed.",
+                f"Output dir: {out_dir}",
+                f"Frames: {len(files)}",
+            ]
+            lines.extend(f"- {path}" for path in files)
+            return ToolResult(text="\\n".join(lines))
         if expect_output:
             if output_path is not None and not output_path.is_file():
                 return ToolResult(

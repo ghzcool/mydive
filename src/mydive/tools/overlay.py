@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..desktop.overlay import normalize_kind
+from ..desktop.overlay import ANCHOR_VALUES, normalize_kind
 from .base import Tool, ToolResult
 
 
@@ -19,7 +19,9 @@ class OverlayTool(Tool):
         "action icon at bottom center); kind='web' — «Сайт» (an embedded browser page controlled by the "
         "agent). Blocks are frameless always-on-top windows; the user can drag and resize them manually, "
         "and the agent can read the current physical screen coordinates/size with action='list' or 'get' "
-        "and reposition/resize them via x/y/width/height. Multiple blocks coexist and are updated "
+        "and reposition/resize them via x/y/width/height. Batch actions 'batch'/'batch_show'/'batch_update' "
+        "take blocks=[{...}, ...] to create/update multiple blocks in one call and return all ids/geometry. "
+        "Multiple blocks coexist and are updated "
         "independently by id. Omit id on action='show' to create a new block (returns id like 'text-1', "
         "'image-1', 'video-1' or 'web-1'); pass an existing id to update content/geometry. "
         "Groups (visually invisible metadata): pass group='игры' on show/update to assign a block to a "
@@ -32,7 +34,12 @@ class OverlayTool(Tool):
         "blocks programmatically with action='scroll' (id + direction up/down/page_up/page_down/top/"
         "bottom, amount in px, or position px, or percent 0-100). Pure image blocks never scroll. "
         "Block title strip is optional: `header=true` (default) shows title, `header=false` hides it. "
-        "Minimum block size is 80x80 px. "
+        "Text blocks support auto_height=true (fit height to rendered content; `height`/`actual_height` in "
+        "the result is the real post-render height) and corner anchoring via anchor='top-left'|'top-right'|"
+        "'bottom-left'|'bottom-right' with monitor (1-based, default 1) and margin pixels (default 16) "
+        "relative to the monitor's usable area. Background chrome and whole-block opacity are independent: "
+        "use background_opacity=0 (with optional border=false/header=false/grip=false/padding=0 and opacity=1) "
+        "to show only content/image with a fully transparent background, no chrome and no padding. Minimum block size is 80x80 px. "
         "Video blocks: create with kind='video', video_path=<local file or http(s)/rtsp URL>; options "
         "autoplay (default true), loop, volume 0-100, muted. Control playback with action='video', "
         "id=..., video_action='play'|'pause'|'toggle'|'stop'|'seek'|'seek_by'|'volume'|'mute'|'unmute'|"
@@ -57,6 +64,9 @@ class OverlayTool(Tool):
                 "enum": [
                     "show",
                     "update",
+                    "batch",
+                    "batch_show",
+                    "batch_update",
                     "hide",
                     "show_group",
                     "hide_group",
@@ -82,6 +92,15 @@ class OverlayTool(Tool):
             "group": {
                 "type": "string",
                 "description": "Optional group name (invisible metadata). Assign on show/update; filter/operate with show_group, hide_group, clear, list.",
+            },
+            "blocks": {
+                "type": "array",
+                "description": "For action='batch'/'batch_show'/'batch_update': list of objects each with the same show/update fields (id/block_id, kind, text/html, x/y/width/height, auto_height, anchor, monitor, margin, group, etc.). Returns ids and geometry for every block.",
+                "items": {"type": "object"},
+            },
+            "stop_on_error": {
+                "type": "boolean",
+                "description": "For batch overlay actions: stop on the first failed item (default false; collect per-item errors).",
             },
             "title": {
                 "type": "string",
@@ -213,16 +232,45 @@ class OverlayTool(Tool):
             "height": {"type": "integer", "description": "Block height in screen pixels."},
             "background": {
                 "type": "string",
-                "description": "CSS background color, e.g. '#11161f' or '#ffffff'.",
+                "description": "CSS background color, e.g. '#11161f', '#ffffff', '#00000000', 'transparent' or 'rgba(0,0,0,0)'.",
             },
             "opacity": {
                 "type": "number",
-                "description": "Block opacity 0.2-1.0 (default 0.94).",
+                "description": "Whole-block opacity 0.0-1.0 (default 0.94), affects both content and background.",
+            },
+            "background_opacity": {
+                "type": "number",
+                "description": "Background/border/header chrome opacity 0.0-1.0, independent of content/whole-block opacity. 0 hides background, border, header strip and resize grip, leaving only content.",
+            },
+            "padding": {
+                "type": "integer",
+                "description": "Inner content padding in pixels (default 8; 0 = edge-to-edge content, no margins).",
+            },
+            "grip": {
+                "type": "boolean",
+                "description": "Draw the bottom-right resize grip (default true; false hides it).",
             },
             "scroll": {
                 "type": "string",
                 "enum": ["auto", "always", "never"],
                 "description": "Scrollbar mode for content blocks: auto (default), always, never.",
+            },
+            "auto_height": {
+                "type": "boolean",
+                "description": "For text blocks: automatically fit the block height to rendered content (actual height is returned as height/actual_height).",
+            },
+            "anchor": {
+                "type": "string",
+                "enum": list(ANCHOR_VALUES),
+                "description": "Pin the block to a screen corner of the selected monitor (overrides x/y; kept on updates/auto_height).",
+            },
+            "monitor": {
+                "type": "integer",
+                "description": "1-based monitor index for anchor (1 = primary monitor, default 1).",
+            },
+            "margin": {
+                "type": "integer",
+                "description": "Screen edge margin in physical pixels for anchored blocks (default 16).",
             },
             "header": {
                 "type": "boolean",
@@ -258,6 +306,85 @@ class OverlayTool(Tool):
                 is_error=True,
             )
         op = str(action or "show").strip().lower()
+        if op in {"batch", "batch_show", "batch_update"}:
+            raw_items = kwargs.get("blocks")
+            if raw_items is None:
+                raw_items = kwargs.get("items", kwargs.get("targets"))
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("blocks (non-empty list) is required for batch overlay action")
+            if len(raw_items) > 50:
+                raise ValueError("too many overlay blocks in batch (max 50)")
+            require_existing = op == "batch_update"
+            stop_on_error = bool(kwargs.get("stop_on_error", False))
+            allowed = {
+                "block_id",
+                "kind",
+                "title",
+                "html",
+                "text",
+                "image_path",
+                "video_path",
+                "url",
+                "x",
+                "y",
+                "width",
+                "height",
+                "background",
+                "opacity",
+                "scroll",
+                "header",
+                "border",
+                "group",
+                "autoplay",
+                "loop",
+                "volume",
+                "muted",
+                "position",
+                "zoom",
+                "auto_height",
+                "anchor",
+                "monitor",
+                "margin",
+            }
+            results: list[dict[str, Any]] = []
+            errors = 0
+            for index, item in enumerate(raw_items, start=1):
+                if not isinstance(item, dict):
+                    errors += 1
+                    results.append({"index": index, "error": "item must be an object"})
+                    if stop_on_error:
+                        break
+                    continue
+                args = {key: value for key, value in item.items() if key in allowed}
+                if "block_id" not in args and item.get("id") is not None:
+                    args["block_id"] = item.get("id")
+                try:
+                    info = overlay.show(require_existing=require_existing, **args)
+                    info["index"] = index
+                    results.append(info)
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    results.append(
+                        {
+                            "index": index,
+                            "block_id": args.get("block_id", item.get("id")),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    if stop_on_error:
+                        break
+            created = sum(1 for item in results if not item.get("error") and int(item.get("index", 0)) >= 1)
+            return ToolResult(
+                text=json.dumps(
+                    {
+                        "count": len(results),
+                        "errors": errors,
+                        "results": results,
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=False,
+            )
         block_id = kwargs.get("id")
         if block_id is None:
             block_id = kwargs.get("block_id")
@@ -282,7 +409,14 @@ class OverlayTool(Tool):
                 "height",
                 "background",
                 "opacity",
+                "background_opacity",
+                "padding",
+                "grip",
                 "scroll",
+                "auto_height",
+                "anchor",
+                "monitor",
+                "margin",
                 "header",
                 "border",
                 "autoplay",

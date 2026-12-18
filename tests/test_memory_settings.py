@@ -147,17 +147,20 @@ def test_context_compaction_summarizes_and_reinjects_memory(tmp_path: Path):
         {"role": "assistant", "content": "old answer " + old_text},
         {"role": "user", "content": "recent question"},
     ]
-    # First call = compaction summarization, second call = answer to recent question.
+    # The active task is answered first; compaction runs afterwards only when idle.
     llm.responses = [
-        LLMResponse(content="- User is Pavel; persona: female character"),
         LLMResponse(content="Ответ на недавний вопрос."),
+        LLMResponse(content="- User is Pavel; persona: female character"),
     ]
     answer = agent.run("recent follow-up")
     assert answer == "Ответ на недавний вопрос."
+    assert "Compress the conversation above" not in str(llm.calls[0][-1].get("content") or "")
+    assert agent.wait_for_idle_compaction(5.0)
     assert compactions and "Context compacted" in compactions[0]
     assert len(llm.calls) == 2
-    summary_prompt = llm.calls[0][1]["content"]
-    assert "old question" in summary_prompt
+    summary_call = llm.calls[1]
+    assert any("old question" in str(m.get("content") or "") for m in summary_call)
+    assert "Compress the conversation above" in str(summary_call[-1].get("content") or "")
     system_prompt = agent.messages[0]["content"]
     assert "Pavel" in system_prompt  # summary
     assert "Пользователя зовут Павел" in system_prompt  # memory re-injected
@@ -177,7 +180,7 @@ def test_context_compaction_survives_summary_failure(tmp_path: Path):
 
         def complete(self, messages, tools=None, session_id=None):
             self.n += 1
-            if self.n == 1:
+            if self.n == 2:
                 raise RuntimeError("summary backend down")
             return LLMResponse(content="Recovered answer")
 
@@ -195,8 +198,113 @@ def test_context_compaction_survives_summary_failure(tmp_path: Path):
         {"role": "user", "content": "new question"},
     ]
     assert agent.run("new question") == "Recovered answer"
+    assert agent.wait_for_idle_compaction(5.0)
     assert "Automatic summary unavailable" in agent._compacted_summary
     assert agent.messages[1]["content"] == "new question"
+
+
+def test_threshold_compaction_waits_until_active_task_finishes():
+    from mydive.tools.base import Tool, ToolResult
+
+    class EchoTool(Tool):
+        name = "echo"
+        description = "Echo text"
+        parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+        def run(self, **kwargs: Any) -> ToolResult:
+            return ToolResult(text=str(kwargs.get("text", "")))
+
+    class ToolThenSummaryLLM(LLMClient):
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def complete(self, messages, tools=None, session_id=None):
+            last_text = str(messages[-1].get("content") or "")
+            self.calls.append(last_text)
+            if "Compress the conversation above" in last_text:
+                return LLMResponse(content="- concise summary")
+            if not any(m.get("role") == "tool" for m in messages):
+                return LLMResponse(
+                    tool_calls=[ToolCall(id="t1", name="echo", arguments={"text": "step"})]
+                )
+            return LLMResponse(content="finished")
+
+    registry = ToolRegistry()
+    registry.register(EchoTool())
+    llm = ToolThenSummaryLLM()
+    agent = Agent(
+        llm,
+        registry,
+        context_window_tokens=1000,
+        compact_at_ratio=0.3,
+        compact_keep_turns=1,
+    )
+    # The system prompt alone is already above the threshold, so mid-task
+    # compaction would have happened before the training step if not deferred.
+    assert agent.run("do the task") == "finished"
+    assert agent.wait_for_idle_compaction(5.0)
+    assert len(llm.calls) == 3
+    assert "Compress the conversation above" not in llm.calls[0]
+    assert "Compress the conversation above" not in llm.calls[1]
+    assert "Compress the conversation above" in llm.calls[2]
+    assert agent._compacted_summary == "- concise summary"
+
+
+def test_background_compaction_does_not_block_new_task_and_discards_stale_summary():
+    import threading
+
+    summary_started = threading.Event()
+    release_summary = threading.Event()
+
+    class SlowSummaryLLM(LLMClient):
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.summaries = 0
+
+        def complete(self, messages, tools=None, session_id=None):
+            last_text = str(messages[-1].get("content") or "")
+            if "Compress the conversation above" in last_text:
+                with self.lock:
+                    self.summaries += 1
+                    number = self.summaries
+                if number == 1:
+                    summary_started.set()
+                    assert release_summary.wait(5.0)
+                    return LLMResponse(content="- stale summary")
+                return LLMResponse(content="- fresh summary")
+            for message in reversed(messages):
+                if message.get("role") == "user":
+                    return LLMResponse(content="answer: " + str(message.get("content") or ""))
+            return LLMResponse(content="ok")
+
+    agent = Agent(
+        SlowSummaryLLM(),
+        ToolRegistry(),
+        context_window_tokens=1000,
+        compact_at_ratio=0.3,
+        compact_keep_turns=1,
+    )
+    agent.messages += [
+        {"role": "user", "content": "old question " + "old filler " * 300},
+        {"role": "assistant", "content": "old answer"},
+    ]
+    assert agent.run("first task") == "answer: first task"
+    assert summary_started.wait(5.0)
+    # While the slow summary LLM call is running in the background, a new task
+    # must start and finish immediately without waiting for compaction.
+    outcomes: list[str] = []
+    second = threading.Thread(target=lambda: outcomes.append(agent.run("second task")), daemon=True)
+    second.start()
+    second.join(timeout=3.0)
+    assert not second.is_alive(), "new task was blocked by background compaction"
+    assert outcomes == ["answer: second task"]
+    release_summary.set()
+    assert agent.wait_for_idle_compaction(5.0)
+    # The stale summary built from the old conversation is discarded; a fresh
+    # summary is produced once the agent is idle again.
+    assert agent._compacted_summary == "- fresh summary"
+    rest = [str(m.get("content") or "") for m in agent.messages[1:]]
+    assert "second task" in rest and "answer: second task" in rest
 
 
 def test_agent_adopt_session_preserves_history(tmp_path: Path):
@@ -332,3 +440,26 @@ def test_tts_factory_piper(tmp_path: Path):
 
     cfg = Config({"tts": {"active": "piper", "piper": {"voice": "ru_RU-irina-medium", "model_dir": "models/piper"}}}, tmp_path)
     assert isinstance(create_tts(cfg), PiperTTS)
+
+
+
+def test_memory_and_skills_merge_duplicates_on_save(tmp_path: Path):
+    from mydive.memory import SkillStore
+
+    memory = MemoryStore(tmp_path / "memory.md")
+    memory.save("Always use the dark theme for all applications on this computer")
+    merged_index = memory.save("Always use the dark theme for all applications on this computer please")
+    assert merged_index == 1
+    items = memory.load()
+    assert len(items) == 1 and items[0].endswith("please")
+    # Saving a shorter duplicate does not overwrite the more complete wording.
+    assert memory.save("Always use the dark theme for all applications on this computer") == 1
+    assert memory.load() == items
+    replaced = memory.replace([items[0], items[0], "User lives in Tallinn"])
+    assert replaced == [items[0], "User lives in Tallinn"]
+
+    skills = SkillStore(tmp_path / "skills.md")
+    skills.save("Check the screenshot scale before clicking.")
+    skills.save("Check the screenshot scale before clicking carefully.")
+    loaded = skills.load()
+    assert len(loaded) == 1 and loaded[0].endswith("carefully.")

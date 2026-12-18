@@ -152,3 +152,73 @@ def test_screenshot_area_by_window_title(monkeypatch):
     assert not result.is_error and result.images
     assert "window='My Window'" in result.text
     assert "captured area 60x40 px at screen origin (10,20)" in result.text
+
+
+
+def test_windows_geometry_move_resize_actions(monkeypatch):
+    class FakeWindow:
+        def __init__(self):
+            self.title = "MyDive — Log"
+            self.left = 10
+            self.top = 20
+            self.width = 300
+            self.height = 200
+            self.visible = True
+            self._hWnd = 0
+
+        def moveTo(self, x, y):
+            self.left, self.top = int(x), int(y)
+
+        def resizeTo(self, width, height):
+            self.width, self.height = int(width), int(height)
+
+    fake = FakeWindow()
+    import mydive.tools.windows as win_mod
+
+    monkeypatch.setattr(WindowsTool, "_find", staticmethod(lambda title: fake))
+    tool = WindowsTool({})
+    geom = json.loads(tool.run(action="geometry", title="MyDive").text)
+    assert geom == {"window": "MyDive — Log", "x": 10, "y": 20, "width": 300, "height": 200}
+    moved = json.loads(tool.run(action="move", title="MyDive", x=40, y=50).text)
+    assert (moved["x"], moved["y"], moved["width"], moved["height"]) == (40, 50, 300, 200)
+    resized = json.loads(tool.run(action="resize", title="MyDive", width=640, height=480).text)
+    assert (resized["x"], resized["y"], resized["width"], resized["height"]) == (40, 50, 640, 480)
+    both = json.loads(tool.run(action="set_geometry", title="MyDive", x=5, height=120).text)
+    assert (both["x"], both["y"], both["width"], both["height"]) == (5, 50, 640, 120)
+
+
+def test_screenshot_batch_window_target_by_title(monkeypatch):
+    import mydive.tools.windows as win_mod
+    from mydive.tools.screenshot import ScreenshotBatchTool
+
+    monkeypatch.setattr(win_mod, "get_window_rect", lambda title: (10, 20, 60, 40))
+
+    class FakeShot:
+        def __init__(self):
+            self.size = (60, 40)
+            self.rgb = b"\x00" * (60 * 40 * 3)
+
+    class FakeMSS:
+        def __init__(self):
+            self.monitors = [
+                {"left": 0, "top": 0, "width": 100, "height": 100},
+                {"left": 0, "top": 0, "width": 100, "height": 100},
+            ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def grab(self, bbox):
+            assert bbox == {"left": 10, "top": 20, "width": 60, "height": 40}
+            return FakeShot()
+
+    monkeypatch.setitem(sys.modules, "mss", SimpleNamespace(mss=lambda: FakeMSS()))
+    tool = ScreenshotBatchTool({"grid": False, "crosshair": False})
+    result = tool.run(targets=[{"label": "Log window", "window": "My Window"}])
+    assert not result.is_error and result.images
+    assert "Log window" in result.text and "window='My Window'" in result.text
+    assert "captured area 60x40 px at screen origin (10,20)" in result.text
+    assert result.images[0].label == "1:Log window"

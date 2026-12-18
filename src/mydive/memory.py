@@ -18,6 +18,10 @@ def entry_id(text: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
 
 
+def _normalize_entry(text: str) -> str:
+    return " ".join(str(text or "").split()).strip()
+
+
 def _similar_entries(first: str, second: str) -> bool:
     a = " ".join(str(first or "").lower().replace("ё", "е").split())
     b = " ".join(str(second or "").lower().replace("ё", "е").split())
@@ -28,6 +32,28 @@ def _similar_entries(first: str, second: str) -> bool:
     if min(len(a), len(b)) < 12:
         return False
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+
+
+def _merge_duplicate_entries(items: list[str]) -> list[str]:
+    """Deduplicate exact/near-duplicate entries, keeping the most complete wording."""
+    merged: list[str] = []
+    for raw in items:
+        item = _normalize_entry(raw)
+        if not item:
+            continue
+        match_index: int | None = None
+        for index, existing in enumerate(merged):
+            if _similar_entries(existing, item):
+                match_index = index
+                break
+        if match_index is None:
+            merged.append(item)
+            continue
+        existing = merged[match_index]
+        # Merge duplicates into one complete entry (prefer the longer/more detailed text).
+        if len(item) > len(existing):
+            merged[match_index] = item
+    return merged
 
 
 class MemoryStore:
@@ -71,22 +97,25 @@ class MemoryStore:
         self._notify_change()
 
     def replace(self, items: list[str]) -> list[str]:
-        """Replace the whole list with normalized unique entries."""
-        cleaned: list[str] = []
-        for raw in items:
-            item = " ".join(str(raw or "").split()).strip()
-            if item and item not in cleaned:
-                cleaned.append(item)
+        """Replace the whole list with normalized unique/merged entries."""
+        cleaned = _merge_duplicate_entries(items)
         self._write(cleaned)
         return cleaned
 
     def save(self, text: str) -> int:
-        item = " ".join(str(text or "").split()).strip()
+        item = _normalize_entry(text)
         if not item:
             raise ValueError("memory content must not be empty")
-        items = self.load()
-        if item in items:
-            return items.index(item) + 1
+        original = self.load()
+        items = _merge_duplicate_entries(original)
+        for index, existing in enumerate(items):
+            if _similar_entries(existing, item):
+                # Merge duplicates on save: keep the more detailed wording in place.
+                if len(item) > len(existing):
+                    items[index] = item
+                if items != original:
+                    self._write(items)
+                return index + 1
         items.append(item)
         self._write(items)
         return len(items)
@@ -139,18 +168,10 @@ class SkillStore(MemoryStore):
         super().__init__(path, header=SKILLS_HEADER)
 
     def save(self, text: str) -> int:
-        item = " ".join(str(text or "").split()).strip()
+        item = _normalize_entry(text)
         if not item:
             raise ValueError("skill content must not be empty")
-        items = self.load()
-        if item in items:
-            return items.index(item) + 1
-        for index, existing in enumerate(items):
-            if _similar_entries(existing, item):
-                return index + 1
-        items.append(item)
-        self._write(items)
-        return len(items)
+        return super().save(item)
 
     def as_prompt(self) -> str:
         items = self.load()

@@ -69,3 +69,32 @@ def test_search_files_by_mask_and_content_then_read_range(tmp_path):
     # The returned line number can be used directly with read_file.
     read = ReadFileTool({"_root": str(tmp_path)}).run("src/a.py", start_line=3, end_line=3)
     assert "find_me_here = True" in read.text
+
+
+
+def test_list_dir_and_file_info_tools(tmp_path):
+    from mydive.tools.file_tools import FileInfoTool, ListDirTool
+
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "folder" / "inner.txt").write_text("hello", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("Первая строка\nВторая строка\n", encoding="utf-8")
+    (tmp_path / ".hidden").write_text("x", encoding="utf-8")
+    (tmp_path / "cp.txt").write_bytes("Привет\nМир\n".encode("cp1251"))
+    (tmp_path / "bin.dat").write_bytes(b"\x00\x01\x02abc")
+
+    listed = ListDirTool({"_root": str(tmp_path)}).run()
+    assert "Directory:" in listed.text and "Entries: 4" in listed.text
+    assert "[DIR]  folder" in listed.text and "[FILE]" in listed.text
+    assert "a.txt" in listed.text and ".hidden" not in listed.text
+    with_hidden = ListDirTool({"_root": str(tmp_path)}).run(include_hidden=True)
+    assert ".hidden" in with_hidden.text
+
+    info = FileInfoTool({"_root": str(tmp_path)}).run("a.txt")
+    assert "Type: file" in info.text and "Size:" in info.text
+    assert "Encoding: utf-8" in info.text and "Lines: 2" in info.text
+    cp_info = FileInfoTool({"_root": str(tmp_path)}).run("cp.txt")
+    assert "Encoding: cp1251" in cp_info.text and "Lines: 2" in cp_info.text
+    bin_info = FileInfoTool({"_root": str(tmp_path)}).run("bin.dat")
+    assert "Encoding: binary" in bin_info.text
+    dir_info = FileInfoTool({"_root": str(tmp_path)}).run("folder")
+    assert "Type: directory" in dir_info.text and "Entries: 1" in dir_info.text

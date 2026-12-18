@@ -59,8 +59,9 @@ class SpeakTool(Tool):
         "or set background=true so playback runs in a background thread without delaying task execution. "
         "If speak delivers your entire reply to the user, finish with an empty final answer so the "
         "default voice does not repeat it. Playback is coordinated globally: only one speech plays at a time, "
-        "duplicate text that is already speaking/recently spoken is skipped, and action='status' reports "
-        "whether speech is active/queued/current. Use action='status' before starting critical narration; "
+        "duplicate text that is already speaking/recently spoken is skipped, and action='status' returns JSON "
+        "with is_speaking (actual audio playing), current_text, queue_length, remaining_s/remaining_ms, "
+        "elapsed_s, phase and recently_spoken. Use action='status' before starting critical narration; "
         "if another speech is active and wait=false, playback is skipped instead of overlapping."
     )
     parameters = {
@@ -283,6 +284,8 @@ class SpeakTool(Tool):
                 spoken_text,
                 owner="speak_tool",
                 wait=wait_for_slot,
+                playing=True,
+                duration_s=duration,
             )
             if lease is None:
                 status = coordinator.status()

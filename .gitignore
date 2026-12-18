@@ -21,6 +21,7 @@ htmlcov/
 # Local models and runtime artifacts
 models/
 deps/
+sdcpp/
 logs/
 artifacts/
 tmp/

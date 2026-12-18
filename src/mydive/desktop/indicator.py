@@ -8,6 +8,7 @@ from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QR
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
+from ..i18n import tr
 from .state import display_text, state_info
 
 DEFAULT_INDICATOR_WIDTH = 240
@@ -37,8 +38,10 @@ class IndicatorWindow(QWidget):
         self.setFixedSize(DEFAULT_INDICATOR_WIDTH, 46)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip(
-            "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
-            "счётчик действий открывает журнал; кнопка справа — стоп"
+            tr(
+                "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
+                "счётчик действий открывает журнал; кнопка справа — стоп"
+            )
         )
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 

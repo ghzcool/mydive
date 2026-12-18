@@ -238,7 +238,7 @@ def sync_resources(
 def local_resource_paths(root: str | Path) -> list[str]:
     """List files currently present under models/ (for publishing a manifest)."""
     root = Path(root)
-    prefixes = ("models/vosk-model-small-ru-0.22", "models/piper")
+    prefixes = ("models/vosk-model-small-ru-0.22", "models/piper", "sdcpp")
     paths: list[str] = []
     for prefix in prefixes:
         base = root / prefix

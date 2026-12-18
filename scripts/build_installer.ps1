@@ -69,19 +69,6 @@ Write-Host "Building PyInstaller bundle (onedir, windowed)..."
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 if (-not (Test-Path "dist\MyDive\MyDive.exe")) { throw "dist\MyDive\MyDive.exe was not produced" }
 
-Write-Host "Copying bundled stable-diffusion.cpp runtime into dist\MyDive\_internal\sdcpp ..."
-$distSdcpp = Join-Path $root "dist\MyDive\_internal\sdcpp"
-New-Item -ItemType Directory -Path $distSdcpp -Force | Out-Null
-foreach ($file in $runtimeFiles) {
-    Copy-Item -LiteralPath (Join-Path $runtimeStage $file) -Destination (Join-Path $distSdcpp $file) -Force
-}
-foreach ($extra in @("ggml.txt", "stable-diffusion.cpp.txt")) {
-    $extraFile = Join-Path $runtimeStage $extra
-    if (Test-Path -LiteralPath $extraFile) {
-        Copy-Item -LiteralPath $extraFile -Destination (Join-Path $distSdcpp $extra) -Force
-    }
-}
-
 $candidates = @(
     @(
         $IsccPath,

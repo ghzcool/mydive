@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..i18n import tr
+
 STATES: dict[str, dict[str, Any]] = {
     "waiting_wake": {"label": "Жду «Алиса»", "color": "#4a90d9", "pulse": False},
     "listening": {"label": "Слушаю…", "color": "#2ecc71", "pulse": True},
@@ -35,20 +37,21 @@ def wake_display_name(phrase: str | None) -> str:
 
 
 def display_text(state: str, detail: str = "", wake_phrase: str | None = None) -> str:
-    """Return the Russian label shown in the indicator and tray."""
+    """Return the localized label shown in the indicator and tray."""
     info = state_info(state)
     if state == "waiting_wake":
-        return f"Жду «{wake_display_name(wake_phrase or (detail if detail.startswith('wake:') else 'алиса'))}»"
-    label = str(info["label"])
+        wake = wake_display_name(wake_phrase or (detail if detail.startswith("wake:") else "алиса"))
+        return tr("Жду «{}»",).format(wake)
+    label = tr(str(info["label"]))
     detail = (detail or "").strip()
     if not detail:
         return label
     if state == "acting":
-        tool = TOOL_LABELS_RU.get(detail.lower(), detail)
-        return f"Выполняю: {tool}"
+        tool = tr(TOOL_LABELS_RU.get(detail.lower(), detail))
+        return tr("Выполняю: {}").format(tool)
     if state == "error":
         short = detail.replace("\n", " ")
         if len(short) > 60:
             short = short[:57] + "…"
-        return f"Ошибка: {short}"
+        return tr("Ошибка: {}").format(short)
     return label

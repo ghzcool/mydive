@@ -115,8 +115,8 @@ def test_compaction_keeps_full_transcript_without_char_truncation(tmp_path: Path
             self.session_ids.append(session_id)
             self.tools_calls.append(tools)
             if len(self.calls) == 1:
-                return LLMResponse(content="- concise summary")
-            return LLMResponse(content="final answer")
+                return LLMResponse(content="final answer")
+            return LLMResponse(content="- concise summary")
 
     llm = SummaryLLM()
     agent = Agent(llm, ToolRegistry(), context_window_tokens=6000, compact_at_ratio=0.5, compact_keep_turns=1)
@@ -132,17 +132,19 @@ def test_compaction_keeps_full_transcript_without_char_truncation(tmp_path: Path
     ]
     initial_system = agent.messages[0]["content"]
     assert agent.run("recent follow-up") == "final answer"
-    summary_prompt = llm.calls[0][1]["content"]
+    assert agent.wait_for_idle_compaction(5.0)
+    summary_call = llm.calls[1]
+    summary_prompt = "\n".join(str(m.get("content") or "") for m in summary_call)
     for marker in (marker_start, marker_mid, marker_end):
         assert marker in summary_prompt
     assert "...[truncated]..." not in summary_prompt
     # Compaction reuses the main conversation session and the already cached prefix;
     # the final instruction itself does not duplicate the transcript.
-    assert llm.session_ids[0] == agent.session_id
-    assert llm.calls[0][0]["content"] == initial_system
-    instruction = llm.calls[0][-1]["content"]
+    assert all(sid == agent.session_id for sid in llm.session_ids)
+    assert summary_call[0]["content"] == initial_system
+    instruction = summary_call[-1]["content"]
     assert marker_start not in instruction and "bullet points" in instruction
-    assert llm.tools_calls[0] == []
+    assert llm.tools_calls[1] == []
 
 
 def test_render_message_for_summary_keeps_full_tool_arguments():

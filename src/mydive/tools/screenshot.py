@@ -5,7 +5,11 @@ from __future__ import annotations
 import io
 import math
 import threading
+import time
+from pathlib import Path
 from typing import Any
+
+from ..temp_paths import make_temp_dir
 
 from .base import ImageAttachment, Tool, ToolResult
 
@@ -472,3 +476,259 @@ class ScreenshotAreaTool(ScreenshotTool):
             text=text,
             images=[ImageAttachment(data=buffer.getvalue(), mime="image/jpeg", label="screenshot-area")],
         )
+
+
+class ScreenshotBatchTool(Tool):
+    """Capture several screen areas or windows in one call with captions."""
+
+    name = "screenshot_batch"
+    description = (
+        "Capture multiple screen areas or windows in one tool call (max 20), each with its own caption/label. "
+        "Args: targets list of objects: {label?, window? (title substring), region? [x,y,w,h], monitor? (1-based), "
+        "grid?, crosshair?}; optional top-level grid/crosshair defaults. Each capture is native 1:1 resolution, "
+        "updates the shared ScreenMapping, and returns one JPEG per target in target order plus a captioned text "
+        "summary. Use screenshot/screenshot_area for single frequent captures; batch is for several at once."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "targets": {
+                "type": "array",
+                "description": "List of capture targets (window title, region or monitor).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "description": "Caption for this capture."},
+                        "window": {"type": "string", "description": "Window title substring."},
+                        "title": {"type": "string", "description": "Alias for window."},
+                        "region": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "Capture region [x,y,width,height] in screen pixels.",
+                        },
+                        "monitor": {"type": "integer", "description": "1-based monitor index (full monitor area)."},
+                        "grid": {"type": "boolean"},
+                        "crosshair": {"type": "boolean"},
+                    },
+                },
+            },
+            "grid": {"type": "boolean", "description": "Default grid overlay for all targets."},
+            "crosshair": {"type": "boolean", "description": "Default crosshair overlay for all targets."},
+        },
+        "required": ["targets"],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self._area = ScreenshotAreaTool(options)
+
+    def _capture_one(
+        self,
+        target: dict[str, Any],
+        *,
+        default_grid: bool | None,
+        default_crosshair: bool | None,
+    ) -> ToolResult:
+        window = target.get("window", target.get("title"))
+        grid = target.get("grid", default_grid)
+        crosshair = target.get("crosshair", default_crosshair)
+        if window:
+            return self._area.run(window=str(window), grid=grid, crosshair=crosshair)
+        if target.get("region") is not None:
+            region = target["region"]
+            if not isinstance(region, (list, tuple)) or len(region) != 4:
+                raise ValueError("target region must be [x, y, width, height]")
+            x, y, w, h = (int(v) for v in region)
+            return self._area.run(x=x, y=y, width=w, height=h, grid=grid, crosshair=crosshair)
+        monitor = target.get("monitor")
+        if monitor is not None:
+            import mss
+
+            with mss.mss() as sct:
+                monitors = sct.monitors
+                idx = int(monitor)
+                if idx < 0 or idx >= len(monitors):
+                    raise ValueError(f"monitor {idx} out of range; available: 0..{len(monitors) - 1}")
+                bbox = monitors[idx]
+            return self._area.run(
+                x=int(bbox["left"]),
+                y=int(bbox["top"]),
+                width=int(bbox["width"]),
+                height=int(bbox["height"]),
+                grid=grid,
+                crosshair=crosshair,
+            )
+        raise ValueError("each target requires window/title, region or monitor")
+
+    def run(
+        self,
+        targets: list[dict[str, Any]],
+        grid: bool | None = None,
+        crosshair: bool | None = None,
+    ) -> ToolResult:
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("targets must be a non-empty list")
+        if len(targets) > 20:
+            raise ValueError("too many targets (max 20)")
+        blocks: list[str] = []
+        images: list[ImageAttachment] = []
+        errors = 0
+        for index, target in enumerate(targets, start=1):
+            if not isinstance(target, dict):
+                errors += 1
+                blocks.append(f"[{index}] invalid target")
+                continue
+            label = str(target.get("label") or target.get("window") or target.get("title") or f"target-{index}")
+            try:
+                result = self._capture_one(target, default_grid=grid, default_crosshair=crosshair)
+                if result.is_error:
+                    raise RuntimeError(result.text)
+                for image in result.images:
+                    images.append(
+                        ImageAttachment(data=image.data, mime=image.mime, label=f"{index}:{label}")
+                    )
+                blocks.append(f"[{index}] {label}\n{result.text}")
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                blocks.append(f"[{index}] {label}\nError: {type(exc).__name__}: {exc}")
+        text = f"Batch screenshots: {len(targets)} target(s), errors={errors}.\n" + "\n---\n".join(blocks)
+        return ToolResult(text=text, images=images, is_error=bool(errors and not images))
+
+
+class ScreenshotBurstTool(Tool):
+    """Capture a timed series/burst of screen or area screenshots."""
+
+    name = "screenshot_burst"
+    description = (
+        "Capture a timed series of screenshots of the screen, monitor, window or region. Args: frames (number "
+        "of shots, default 3, max 120), fps (frames per second, default 1), scale (resolution factor applied to "
+        "width and height, default 0.5 = half native per axis), monitor (1-based, default 1), region [x,y,w,h] "
+        "or window title substring, output_dir (default a new folder in the system temporary MyDive folder), "
+        "jpeg_quality (default 80), format ('jpg'/'png'). Returns a list of saved frame paths and metadata."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "frames": {"type": "integer", "description": "Number of screenshots to take (default 3, max 120)."},
+            "fps": {"type": "number", "description": "Capture rate in frames per second (default 1)."},
+            "scale": {"type": "number", "description": "Resolution scale for each axis (default 0.5 = half native)."},
+            "monitor": {"type": "integer", "description": "1-based monitor index when no region/window is given (default 1)."},
+            "region": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Optional [x,y,width,height] area in screen pixels.",
+            },
+            "window": {"type": "string", "description": "Optional window title substring."},
+            "output_dir": {"type": "string", "description": "Folder for frames (default temp folder)."},
+            "jpeg_quality": {"type": "integer", "description": "JPEG quality for jpg frames (default 80)."},
+            "format": {"type": "string", "enum": ["jpg", "jpeg", "png"], "description": "Frame format (default jpg)."},
+        },
+        "required": [],
+    }
+
+    def __init__(self, options: dict[str, Any] | None = None):
+        super().__init__(options)
+        self._root = Path(str(self.options.get("_root", "."))).expanduser()
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(
+        self,
+        frames: int = 3,
+        fps: float = 1.0,
+        scale: float = 0.5,
+        monitor: int = 1,
+        region: list[int] | None = None,
+        window: str | None = None,
+        output_dir: str | None = None,
+        jpeg_quality: int = 80,
+        format: str = "jpg",
+    ) -> ToolResult:
+        import mss
+        from PIL import Image
+
+        count = int(frames if frames is not None else 3)
+        if count < 1 or count > 120:
+            raise ValueError("frames must be between 1 and 120")
+        rate = float(fps if fps is not None else 1.0)
+        if rate <= 0 or rate > 30:
+            raise ValueError("fps must be > 0 and <= 30")
+        factor = float(scale if scale is not None else 0.5)
+        if factor <= 0 or factor > 2.0:
+            raise ValueError("scale must be > 0 and <= 2")
+        fmt = str(format or "jpg").strip().lower()
+        if fmt == "jpeg":
+            fmt = "jpg"
+        if fmt not in {"jpg", "png"}:
+            raise ValueError("format must be jpg or png")
+        if output_dir and str(output_dir).strip():
+            out_dir = Path(str(output_dir).strip().strip('"')).expanduser()
+            if not out_dir.is_absolute():
+                out_dir = self._root / out_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = make_temp_dir(prefix="screenshots-")
+        self._cancel_event.clear()
+        saved: list[str] = []
+        orig_size = (0, 0)
+        ret_size = (0, 0)
+        origin = (0, 0)
+        interval = 1.0 / rate
+        with mss.mss() as sct:
+            monitors = sct.monitors
+            if window:
+                from .windows import get_window_rect
+
+                wx, wy, ww, wh = get_window_rect(str(window))
+                bbox = {"left": wx, "top": wy, "width": ww, "height": wh}
+            elif region is not None:
+                if len(region) != 4:
+                    raise ValueError("region must be [x, y, width, height]")
+                x, y, w, h = (int(v) for v in region)
+                if w <= 0 or h <= 0:
+                    raise ValueError("region width and height must be positive")
+                bbox = {"left": x, "top": y, "width": w, "height": h}
+            else:
+                idx = int(monitor)
+                if idx < 0 or idx >= len(monitors):
+                    raise ValueError(f"monitor {idx} out of range; available indices: 0..{len(monitors) - 1}")
+                bbox = monitors[idx]
+            origin = (int(bbox["left"]), int(bbox["top"]))
+            start = time.monotonic()
+            for frame_index in range(count):
+                if self._cancel_event.is_set():
+                    break
+                target_time = start + frame_index * interval
+                remaining = target_time - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                shot = sct.grab(bbox)
+                image = Image.frombytes("RGB", shot.size, shot.rgb)
+                orig_size = image.size
+                new_w = max(1, int(round(orig_size[0] * factor)))
+                new_h = max(1, int(round(orig_size[1] * factor)))
+                if (new_w, new_h) != orig_size:
+                    image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                ret_size = image.size
+                path = out_dir / f"frame-{len(saved) + 1:04d}.{fmt}"
+                if fmt == "jpg":
+                    image.save(path, format="JPEG", quality=max(1, min(100, int(jpeg_quality or 80))))
+                else:
+                    image.save(path, format="PNG")
+                saved.append(str(path))
+        if not saved:
+            return ToolResult(text="Screenshot burst cancelled before any frame was captured.", is_error=True)
+        lines = [
+            f"Captured {len(saved)} frame(s) at {rate:g} fps; scale={factor:g}; "
+            f"captured area {orig_size[0]}x{orig_size[1]} at origin=({origin[0]},{origin[1]}); "
+            f"returned {ret_size[0]}x{ret_size[1]} px; output dir: {out_dir}",
+            "Frames:",
+        ]
+        lines.extend(f"- {path}" for path in saved)
+        return ToolResult(text="\n".join(lines))

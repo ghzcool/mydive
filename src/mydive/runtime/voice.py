@@ -18,7 +18,7 @@ from ..audio.wav import pcm16_to_float32
 from ..config import Config
 from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
-from ..speech import get_speech_coordinator
+from ..speech import get_speech_coordinator, wav_duration_s
 from ..stt import create_stt
 from ..tools.base import ToolResult
 from ..tts import create_tts
@@ -561,6 +561,7 @@ class VoiceAssistant:
                         begin = getattr(self.player, "begin", None)
                         if callable(begin):
                             begin()
+                        coordinator.mark_playing(lease, duration_s=wav_duration_s(wav))
                         self.player.play_wav_bytes(wav)
                     completed = not (cancel_event is not None and cancel_event.is_set())
                     return completed
@@ -589,6 +590,7 @@ class VoiceAssistant:
                             break
                         # play_wav_bytes blocks until this chunk has finished playing,
                         # so the next chunk never overlaps the current one.
+                        coordinator.mark_playing(lease, duration_s=wav_duration_s(item))
                         self.player.play_wav_bytes(item)
                 completed = not (cancel_event is not None and cancel_event.is_set())
                 return completed
@@ -1385,13 +1387,13 @@ class VoiceAssistant:
             return ("finished", None)
         completed = False
         try:
-            outcome, next_text = self._speak_interruptible_inner(text)
+            outcome, next_text = self._speak_interruptible_inner(text, lease)
             completed = outcome == "finished"
             return outcome, next_text
         finally:
             coordinator.release(lease, completed=completed)
 
-    def _speak_interruptible_inner(self, text: str) -> tuple[str, str | None]:
+    def _speak_interruptible_inner(self, text: str, lease: Any = None) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
 
         Returns (outcome, transcript):
@@ -1423,6 +1425,7 @@ class VoiceAssistant:
                         if synth_cancel.is_set():
                             break
                         try:
+                            get_speech_coordinator().mark_playing(lease, duration_s=wav_duration_s(item))
                             self.player.play_wav_bytes(item)
                         except Exception as exc:  # noqa: BLE001
                             print(
@@ -1779,10 +1782,13 @@ def build_voice_assistant(
                 "child_sessions_running": len(active_children),
                 "active_child_sessions": active_children,
                 "current_tool": "",
-                "speaking": bool(coordinator.get("speaking")),
+                "speaking": bool(coordinator.get("is_speaking")),
+                "is_speaking": bool(coordinator.get("is_speaking")),
                 "current_speech": str(coordinator.get("current_text") or ""),
                 "speech_owner": str(coordinator.get("owner") or ""),
                 "speech_queue": int(coordinator.get("queue") or 0),
+                "speech_queue_length": int(coordinator.get("queue_length") or 0),
+                "speech_remaining_s": coordinator.get("remaining_s"),
             }
         current_tool = ""
         agent_obj = getattr(assistant_state, "agent", None)
@@ -1798,10 +1804,13 @@ def build_voice_assistant(
             "child_sessions_running": len(active_children),
             "active_child_sessions": active_children,
             "current_tool": current_tool,
-            "speaking": bool(coordinator.get("speaking")),
+            "speaking": bool(coordinator.get("is_speaking")),
+            "is_speaking": bool(coordinator.get("is_speaking")),
             "current_speech": str(coordinator.get("current_text") or ""),
             "speech_owner": str(coordinator.get("owner") or ""),
             "speech_queue": int(coordinator.get("queue") or 0),
+            "speech_queue_length": int(coordinator.get("queue_length") or 0),
+            "speech_remaining_s": coordinator.get("remaining_s"),
         }
 
     audio_options = cfg.section("audio")

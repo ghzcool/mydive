@@ -75,12 +75,21 @@ def test_speech_coordinator_serializes_and_dedups():
     assert normalize_speech_text(" Привет,  МИР! ") == "привет мир"
     lease, reason = coord.acquire("First narration line", owner="voice")
     assert lease is not None and reason == "acquired"
+    reserved = coord.status()
+    assert reserved["busy"] is True and reserved["is_speaking"] is False
+    assert reserved["phase"] == "synthesizing"
     dup, reason = coord.acquire("first narration, line!", owner="speak_tool", wait=False)
     assert dup is None and reason == "duplicate_current"
     busy, reason = coord.acquire("Second different line", owner="speak_tool", wait=False)
     assert busy is None and reason == "busy"
-    assert coord.status()["speaking"] is True
-    assert coord.status()["current_text"] == "First narration line"
+    assert coord.mark_playing(lease, duration_s=3.0) is True
+    status = coord.status()
+    assert status["is_speaking"] is True and status["speaking"] is True
+    assert status["phase"] == "playing"
+    assert status["current_text"] == "First narration line"
+    assert status["queue_length"] == 0
+    assert status["duration_s"] == 3.0
+    assert status["remaining_s"] is not None and 0 < status["remaining_s"] <= 3.0
 
     result: dict[str, object] = {}
 
@@ -92,6 +101,7 @@ def test_speech_coordinator_serializes_and_dedups():
     time.sleep(0.06)
     assert thread.is_alive()
     assert coord.status()["queue"] == 1
+    assert coord.status()["queue_length"] == 1
     coord.release(lease, completed=True)
     thread.join(1.0)
     assert result["reason"] == "acquired" and result["lease"] is not None
@@ -155,10 +165,13 @@ def test_speak_tool_status_busy_and_duplicate_suppression(tmp_path):
         }
     )
     coord = get_speech_coordinator()
-    lease, _ = coord.acquire("Existing speech line", owner="voice")
+    lease, _ = coord.acquire("Existing speech line", owner="voice", playing=True, duration_s=5.0)
     assert lease is not None
     status = json.loads(tool.run(action="status").text)
-    assert status["speaking"] is True and status["current_text"] == "Existing speech line"
+    assert status["is_speaking"] is True and status["speaking"] is True
+    assert status["current_text"] == "Existing speech line"
+    assert status["queue_length"] == 0
+    assert status["remaining_s"] is not None and 0 < status["remaining_s"] <= 5.0
     skipped = tool.run(text="New line")
     assert "skipped" in skipped.text.lower() and "busy" in skipped.text.lower()
     assert player.played == []
@@ -174,7 +187,7 @@ def test_speak_tool_status_busy_and_duplicate_suppression(tmp_path):
 
 def test_state_tool_reports_speech_and_pending_reports():
     coord = get_speech_coordinator()
-    lease, _ = coord.acquire("Currently voiced text", owner="voice_answer")
+    lease, _ = coord.acquire("Currently voiced text", owner="voice_answer", playing=True, duration_s=4.0)
     assert lease is not None
     provider_info = {
         "state": "speaking",
@@ -186,9 +199,12 @@ def test_state_tool_reports_speech_and_pending_reports():
     result = StateTool({"_state_provider": lambda: provider_info}).run()
     info = json.loads(result.text)
     assert info["state"] == "speaking"
-    assert info["speaking"] is True
+    assert info["speaking"] is True and info["is_speaking"] is True
+    assert info["speech"]["is_speaking"] is True
     assert info["current_speech"] == "Currently voiced text"
     assert info["speech_owner"] == "voice_answer"
+    assert info["speech_queue_length"] == 0
+    assert info["speech_remaining_s"] is not None and 0 < info["speech_remaining_s"] <= 4.0
     assert info["pending_child_reports"] == 2
     assert info["child_sessions_running"] == 1
     coord.release(lease, completed=True)
@@ -200,9 +216,39 @@ def test_registry_exposes_new_tools(tmp_path):
 
     cfg = Config({"llm": {"max_steps": 2}, "tools": {"disabled": []}}, tmp_path)
     registry = build_default_registry(cfg)
-    for name in ("state", "read_file", "write_file", "edit_file", "search_files", "logs", "speak", "shell"):
-        assert name in registry.names(), name
+    names = set(registry.names())
+    for name in (
+        "state",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "search_files",
+        "batch_files",
+        "screenshot_batch",
+        "screenshot_burst",
+        "record_audio",
+        "processes",
+        "notify",
+        "window_input",
+        "logs",
+        "speak",
+        "shell",
+    ):
+        assert name in names, name
+    # Single duplicates with batch/general analogues were removed to keep tool schemas lean.
+    for removed in ("list_dir", "file_info", "screenshot_window"):
+        assert removed not in names, removed
     assert "window" in registry.get("screenshot_area").parameters["properties"]
+    assert "targets" in registry.get("screenshot_batch").parameters["properties"]
+    assert "frames" in registry.get("screenshot_burst").parameters["properties"]
+    windows_props = registry.get("windows").parameters["properties"]
+    assert "geometry" in windows_props["action"]["enum"] and "set_geometry" in windows_props["action"]["enum"]
+    assert "batch" in windows_props["action"]["enum"] and "items" in windows_props
+    overlay_props = registry.get("overlay").parameters["properties"]
+    assert "auto_height" in overlay_props and "anchor" in overlay_props and "blocks" in overlay_props
+    system_props = registry.get("system").parameters["properties"]
+    for action in ("brightness", "bluetooth", "audio_devices", "clipboard_history", "clipboard_pick"):
+        assert action in system_props["action"]["enum"], action
 
 
 def test_memory_ids_search_replace_and_batch_delete(tmp_path):
