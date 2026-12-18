@@ -47,12 +47,6 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..proc import hidden_process_kwargs
-from ..automation import (
-    AutomationStore,
-    AutomationTask,
-    describe_next,
-    describe_schedule,
-)
 from ..audio.capture import list_input_devices, system_default_input_key
 from ..config import Config
 from ..i18n import (
@@ -78,6 +72,7 @@ from ..memory import MemoryStore, SkillStore
 from ..sync import SYNC_CHOICES, resolve_store_paths, sync_all, sync_status
 from ..tts import piper_voices as piper_voice_store
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
+from .automation_ui import AutomationEditDialog
 from .hotkey import parse_hotkey
 from .settings_store import save_settings
 
@@ -243,6 +238,7 @@ LANGUAGES = [
     ("tr", "Türkçe"),
     ("zh", "中文"),
     ("ja", "日本語"),
+    ("bg", "Български"),
 ]
 WHISPER_MODELS = [
     ("small", "small — по умолчанию (быстрый и точный)"),
@@ -288,130 +284,6 @@ REASONING_CHOICES = [
 ]
 
 
-class AutomationEditDialog(QDialog):
-    """Add/edit one automation task (one-time, daily or interval)."""
-
-    def __init__(
-        self,
-        parent: QWidget | None,
-        task: AutomationTask | None = None,
-        *,
-        title: str = "Автоматизация",
-    ):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(580, 480)
-        self._task = task
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self._title = QLineEdit(self)
-        self._title.setPlaceholderText("Например: Напомнить позвонить маме")
-        self._prompt = QPlainTextEdit(self)
-        self._prompt.setPlaceholderText("Что сделать/сказать, когда задача сработает")
-        self._prompt.setFixedHeight(90)
-        self._type = QComboBox(self)
-        self._type.addItem("Один раз", "once")
-        self._type.addItem("Ежедневно", "daily")
-        self._type.addItem("Каждые N минут", "interval")
-        self._stack = QStackedWidget(self)
-        once_page = QWidget(self)
-        once_form = QFormLayout(once_page)
-        once_form.setContentsMargins(0, 0, 0, 0)
-        self._run_at = QDateTimeEdit(self)
-        self._run_at.setCalendarPopup(True)
-        self._run_at.setDisplayFormat("dd.MM.yyyy HH:mm")
-        self._run_at.setDateTime(QDateTime.currentDateTime().addSecs(300))
-        once_form.addRow("Когда запустить:", self._run_at)
-        daily_page = QWidget(self)
-        daily_form = QFormLayout(daily_page)
-        daily_form.setContentsMargins(0, 0, 0, 0)
-        self._time = QTimeEdit(self)
-        self._time.setDisplayFormat("HH:mm")
-        self._time.setTime(QTime(9, 0))
-        daily_form.addRow("Время (каждый день):", self._time)
-        interval_page = QWidget(self)
-        interval_form = QFormLayout(interval_page)
-        interval_form.setContentsMargins(0, 0, 0, 0)
-        self._interval = QSpinBox(self)
-        self._interval.setRange(1, 10080)
-        self._interval.setValue(60)
-        self._interval.setSuffix(" мин")
-        interval_form.addRow("Интервал:", self._interval)
-        self._stack.addWidget(once_page)
-        self._stack.addWidget(daily_page)
-        self._stack.addWidget(interval_page)
-        self._type.currentIndexChanged.connect(self._stack.setCurrentIndex)
-        self._speak = QCheckBox("Озвучивать результат голосом", self)
-        self._speak.setChecked(True)
-        self._persist_session = QCheckBox(
-            "Сохранять сессию между запусками (история и автосжатие на 70%)", self
-        )
-        self._persist_session.setChecked(True)
-        form.addRow("Название:", self._title)
-        form.addRow("Задача:", self._prompt)
-        form.addRow("Расписание:", self._type)
-        form.addRow("", self._stack)
-        form.addRow("", self._speak)
-        form.addRow("", self._persist_session)
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self)
-        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
-        if save_btn is not None:
-            save_btn.setText("Сохранить")
-        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
-        if cancel_btn is not None:
-            cancel_btn.setText("Отмена")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        localize_widget_tree(self)
-        if task is not None:
-            self._title.setText(task.title)
-            self._prompt.setPlainText(task.prompt)
-            index = self._type.findData(task.schedule_type)
-            self._type.setCurrentIndex(max(0, index))
-            if task.run_at:
-                dt = QDateTime.fromString(task.run_at, Qt.DateFormat.ISODate)
-                if dt.isValid():
-                    self._run_at.setDateTime(dt)
-            if task.time:
-                t = QTime.fromString(task.time, "HH:mm")
-                if t.isValid():
-                    self._time.setTime(t)
-            self._interval.setValue(max(1, int(task.interval_minutes or 60)))
-            self._speak.setChecked(bool(task.speak))
-            self._persist_session.setChecked(bool(getattr(task, 'persist_session', True)))
-
-    def collect(self) -> dict[str, Any]:
-        prompt = self._prompt.toPlainText().strip()
-        if not prompt:
-            raise ValueError("Укажите задачу (что сделать).")
-        title = self._title.text().strip() or prompt[:60]
-        schedule_type = str(self._type.currentData())
-        result: dict[str, Any] = {
-            "title": title,
-            "prompt": prompt,
-            "schedule_type": schedule_type,
-            "speak": bool(self._speak.isChecked()),
-            "persist_session": bool(self._persist_session.isChecked()),
-        }
-        if schedule_type == "once":
-            result["run_at"] = self._run_at.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
-        elif schedule_type == "daily":
-            result["time"] = self._time.time().toString("HH:mm")
-        else:
-            result["interval_minutes"] = int(self._interval.value())
-        return result
-
-    def accept(self) -> None:  # noqa: D401
-        try:
-            self.collect()
-        except ValueError as exc:
-            QMessageBox.warning(self, self.windowTitle(), str(exc))
-            return
-        super().accept()
-
-
 class SettingsDialog(QDialog):
     settings_saved = Signal()
 
@@ -438,7 +310,6 @@ class SettingsDialog(QDialog):
         self._sync_busy = False
         self._sync_secret_fields: list[tuple[QLineEdit, QLineEdit]] = []
         self.language_changed = False
-        self.automation_store = AutomationStore(cfg.resolve_path(cfg.get("automation.path", ".mydive/automations.json")))
         self.setWindowTitle("Настройки MyDive")
         self.setWindowFlags(
             self.windowFlags()
@@ -475,7 +346,6 @@ class SettingsDialog(QDialog):
         self._build_sync_tab()
         self._build_voice_tab()
         self._build_system_tab()
-        self._build_automation_tab()
         self._build_about_tab()
         self._whisper_timer = QTimer(self)
         self._whisper_timer.setInterval(300)
@@ -493,10 +363,6 @@ class SettingsDialog(QDialog):
         self._sync_timer.setInterval(300)
         self._sync_timer.timeout.connect(self._update_sync_status_from_worker)
         self._sync_timer.start()
-        self._automation_timer = QTimer(self)
-        self._automation_timer.setInterval(400)
-        self._automation_timer.timeout.connect(self._update_automation_session_result)
-        self._automation_timer.start()
         if initial_tab:
             self.select_tab(initial_tab)
 
@@ -1432,8 +1298,7 @@ class SettingsDialog(QDialog):
             "sync": 5,
             "voice": 6,
             "system": 7,
-            "automation": 8,
-            "about": 9,
+            "about": 8,
         }
         key = str(name or "").strip().lower()
         index = mapping.get(key)
@@ -2092,291 +1957,6 @@ class SettingsDialog(QDialog):
         layout.addStretch(1)
         self._add_tab(tab, "Система")
 
-    def _build_automation_tab(self) -> None:
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
-        hint = QLabel(
-            "Запланированные задачи выполняются автоматически (один раз, ежедневно или каждые N минут). "
-            "Их также можно создавать и менять голосом. Изменения сохраняются сразу.",
-            tab,
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666;")
-        layout.addWidget(hint)
-        self._automation_table = QTableWidget(0, 6, tab)
-        self._automation_table.setHorizontalHeaderLabels(
-            ["Название", "Расписание", "Следующий запуск", "Голос", "Вкл", "Сессия"]
-        )
-        self._automation_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._automation_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._automation_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._automation_table.setMinimumHeight(180)
-        header = self._automation_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        layout.addWidget(self._automation_table, 1)
-        buttons = QHBoxLayout()
-        add_btn = QPushButton("Добавить…", tab)
-        edit_btn = QPushButton("Изменить…", tab)
-        delete_btn = QPushButton("Удалить", tab)
-        toggle_btn = QPushButton("Вкл/Выкл", tab)
-        refresh_btn = QPushButton("Обновить", tab)
-        self._automation_stop_btn = QPushButton("Остановить выполнение", tab)
-        self._automation_reset_btn = QPushButton("Сбросить сессию", tab)
-        self._automation_compact_btn = QPushButton("Сжать сессию", tab)
-        add_btn.clicked.connect(self._add_automation)
-        edit_btn.clicked.connect(self._edit_automation)
-        delete_btn.clicked.connect(self._delete_automation)
-        toggle_btn.clicked.connect(self._toggle_automation)
-        refresh_btn.clicked.connect(self._refresh_automations)
-        self._automation_stop_btn.clicked.connect(self._stop_active_automation)
-        self._automation_reset_btn.clicked.connect(self._reset_automation_session)
-        self._automation_compact_btn.clicked.connect(self._compact_automation_session)
-        for btn in (
-            add_btn,
-            edit_btn,
-            delete_btn,
-            toggle_btn,
-            refresh_btn,
-            self._automation_stop_btn,
-            self._automation_reset_btn,
-            self._automation_compact_btn,
-        ):
-            buttons.addWidget(btn)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
-        self._automation_status_label = QLabel(
-            "У каждой автоматизации может быть своя сессия: все срабатывания сохраняют историю, "
-            "а при заполнении на 70% контекст автоматически сжимается.", tab
-        )
-        self._automation_status_label.setWordWrap(True)
-        self._automation_status_label.setStyleSheet("color: #555;")
-        layout.addWidget(self._automation_status_label)
-        self._automation_session_result: dict[str, Any] | None = None
-        self._automation_compact_busy = False
-        self._add_tab(tab, "Автоматизация")
-        self._refresh_automations()
-
-    def _refresh_automations(self) -> None:
-        try:
-            tasks = self.automation_store.load()
-        except Exception:  # noqa: BLE001
-            tasks = []
-        table = self._automation_table
-        table.setRowCount(len(tasks))
-        from ..automation import automation_session_info, list_active_automation_runs
-
-        window_tokens = int(self.cfg.get("llm.context_window_tokens", 1000000) or 1000000)
-        ratio = float(self.cfg.get("automation.compact_at_ratio", 0.7) or 0.7)
-        active_ids = {item.get("task_id") for item in list_active_automation_runs(self.cfg.root)}
-        for row, task in enumerate(tasks):
-            if not bool(getattr(task, "persist_session", True)):
-                session_text = tr("не сохраняется")
-            else:
-                info = automation_session_info(
-                    self.cfg.root,
-                    task.id,
-                    context_window_tokens=window_tokens,
-                    compact_at_ratio=ratio,
-                )
-                if not info.get("exists"):
-                    session_text = tr("нет")
-                elif info.get("error"):
-                    session_text = tr("ошибка")
-                else:
-                    session_text = tr("{} сообщ., {}%").format(
-                        info.get("messages", 0), info.get("percent", 0)
-                    )
-                    if info.get("has_summary"):
-                        session_text += tr(" (сжата)")
-            if task.id in active_ids:
-                session_text = tr("ВЫПОЛНЯЕТСЯ; ") + session_text
-            values = [
-                task.title,
-                describe_schedule(task),
-                describe_next(task),
-                tr("да") if task.speak else tr("нет"),
-                tr("да") if task.enabled else tr("нет"),
-                session_text,
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if col == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, task.id)
-                table.setItem(row, col, item)
-
-    def _selected_automation_id(self) -> str | None:
-        row = self._automation_table.currentRow()
-        if row < 0:
-            return None
-        item = self._automation_table.item(row, 0)
-        if item is None:
-            return None
-        value = item.data(Qt.ItemDataRole.UserRole)
-        return str(value) if value else None
-
-    def _add_automation(self) -> None:
-        try:
-            dialog = AutomationEditDialog(self, None, title=tr("Новая автоматизация"))
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                data = dialog.collect()
-                task = AutomationTask(id="", **{**data, "enabled": True})
-                self.automation_store.add(task)
-                self._refresh_automations()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self, tr("Автоматизация"), tr("Не удалось добавить задачу:\n{}").format(exc)
-            )
-
-    def _edit_automation(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        try:
-            task = next((t for t in self.automation_store.load() if t.id == task_id), None)
-            if task is None:
-                return
-            dialog = AutomationEditDialog(self, task, title=tr("Изменение автоматизации"))
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                self.automation_store.update(task_id, dialog.collect())
-                self._refresh_automations()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self, tr("Автоматизация"), tr("Не удалось изменить задачу:\n{}").format(exc)
-            )
-
-    def _delete_automation(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        try:
-            if QMessageBox.question(
-                self,
-                tr("Автоматизация"),
-                tr("Удалить выбранную задачу?"),
-            ) != QMessageBox.StandardButton.Yes:
-                return
-            self.automation_store.delete(task_id)
-            self._refresh_automations()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self, tr("Автоматизация"), tr("Не удалось удалить задачу:\n{}").format(exc)
-            )
-
-    def _toggle_automation(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        try:
-            task = next((t for t in self.automation_store.load() if t.id == task_id), None)
-            if task is None:
-                return
-            self.automation_store.set_enabled(task_id, not task.enabled)
-            self._refresh_automations()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(
-                self, tr("Автоматизация"), tr("Не удалось переключить задачу:\n{}").format(exc)
-            )
-
-    def _stop_active_automation(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        from ..automation import cancel_automation_run
-
-        if cancel_automation_run(self.cfg.root, task_id):
-            self._automation_status_label.setText(
-                tr("Запрошена остановка активного выполнения задачи {}.").format(task_id)
-            )
-        else:
-            self._automation_status_label.setText(
-                tr("Задача {} сейчас не выполняется.").format(task_id)
-            )
-        self._refresh_automations()
-
-    def _reset_automation_session(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        try:
-            from ..automation import reset_automation_session
-
-            removed = reset_automation_session(self.cfg.root, task_id)
-            self._automation_status_label.setText(
-                tr("Сессия автоматизации {} сброшена.").format(task_id)
-                if removed
-                else tr("У задачи {} нет сохранённой сессии.").format(task_id)
-            )
-            self._refresh_automations()
-        except Exception as exc:  # noqa: BLE001
-            self._automation_status_label.setText(tr("Ошибка сброса сессии: {}").format(exc))
-
-    def _compact_automation_session(self) -> None:
-        task_id = self._selected_automation_id()
-        if not task_id:
-            QMessageBox.information(self, tr("Автоматизация"), tr("Выберите задачу в таблице."))
-            return
-        if self._automation_compact_busy:
-            return
-        from ..automation import automation_session_path
-
-        session_path = automation_session_path(self.cfg.root, task_id)
-        if not session_path.is_file():
-            self._automation_status_label.setText(
-                tr("У выбранной автоматизации нет сохранённой сессии для сжатия.")
-            )
-            return
-        self._automation_compact_busy = True
-        if hasattr(self, "_automation_compact_btn"):
-            self._automation_compact_btn.setEnabled(False)
-        self._automation_status_label.setText(
-            tr("Сжимаю сессию автоматизации {}…").format(task_id)
-        )
-
-        def worker() -> None:
-            try:
-                from ..automation import compact_automation_session
-
-                cfg = Config.load(self.config_path) if self.config_path.is_file() else self.cfg
-                message = compact_automation_session(cfg, task_id)
-                self._automation_session_result = {"task_id": task_id, "message": message, "error": ""}
-            except Exception as exc:  # noqa: BLE001
-                self._automation_session_result = {
-                    "task_id": task_id,
-                    "message": "",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-
-        threading.Thread(target=worker, daemon=True, name="mydive-settings-automation-compact").start()
-
-    def _update_automation_session_result(self) -> None:
-        payload = self._automation_session_result
-        if payload is None:
-            return
-        self._automation_session_result = None
-        self._automation_compact_busy = False
-        if hasattr(self, "_automation_compact_btn"):
-            self._automation_compact_btn.setEnabled(True)
-        label = getattr(self, "_automation_status_label", None)
-        if label is not None:
-            if payload.get("error"):
-                label.setText(
-                    tr("Не удалось сжать сессию: {}").format(payload["error"])
-                )
-            else:
-                label.setText(str(payload.get("message") or tr("Сессия сжата.")))
-        self._refresh_automations()
-
     def _build_about_tab(self) -> None:
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
@@ -2784,7 +2364,6 @@ class SettingsDialog(QDialog):
             "_piper_timer",
             "_sync_timer",
             "_children_timer",
-            "_automation_timer",
         ):
             timer = getattr(self, name, None)
             if timer is not None:

@@ -586,6 +586,7 @@ class OverlayWindow(QWidget):
         self._last_screen: Any = None
         self._physical_size: tuple[int, int] | None = None
         self._dpi_guard = False
+        self._connected_window: Any = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -773,26 +774,47 @@ class OverlayWindow(QWidget):
     def _current_screen(self):
         screen = None
         try:
-            screen = self.screen()
+            screen = QGuiApplication.screenAt(self.frameGeometry().center())
         except Exception:  # noqa: BLE001
             screen = None
         if screen is None:
             try:
-                screen = QGuiApplication.screenAt(self.frameGeometry().center())
+                screen = self.screen()
             except Exception:  # noqa: BLE001
                 screen = None
         if screen is None:
             screen = QGuiApplication.primaryScreen()
         return screen
 
-    def _current_dpr(self) -> float:
-        screen = self._current_screen()
-        if screen is None:
-            return 1.0
+    def _actual_dpr(self) -> float:
+        """Return the DPR the window is actually painted with (not a stale screen guess)."""
         try:
-            return max(0.5, float(screen.devicePixelRatio()))
+            handle = self.windowHandle()
         except Exception:  # noqa: BLE001
-            return 1.0
+            handle = None
+        if handle is not None:
+            try:
+                value = float(handle.devicePixelRatio())
+                if value >= 0.5:
+                    return value
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            value = float(self.devicePixelRatioF())
+            if value >= 0.5:
+                return value
+        except Exception:  # noqa: BLE001
+            pass
+        screen = self._current_screen()
+        if screen is not None:
+            try:
+                return max(0.5, float(screen.devicePixelRatio()))
+            except Exception:  # noqa: BLE001
+                pass
+        return 1.0
+
+    def _current_dpr(self) -> float:
+        return self._actual_dpr()
 
     def _max_logical_size(self) -> tuple[int, int]:
         screen = self._current_screen()
@@ -828,6 +850,29 @@ class OverlayWindow(QWidget):
             self._dpi_guard = False
         return True
 
+    def _enforce_physical_size(self, new_dpr: float, screen: Any = None) -> bool:
+        """Resize the logical window so its physical pixel size stays invariant."""
+        if self._physical_size is None or self._is_fullscreen:
+            return False
+        new_dpr = max(0.5, float(new_dpr))
+        max_w, max_h = self._max_logical_size()
+        if screen is not None:
+            try:
+                geo = screen.geometry()
+                max_w, max_h = max(MIN_WIDTH, int(geo.width())), max(MIN_HEIGHT, int(geo.height()))
+            except Exception:  # noqa: BLE001
+                pass
+        target_w = max(MIN_WIDTH, min(max_w, int(round(self._physical_size[0] / new_dpr))))
+        target_h = max(MIN_HEIGHT, min(max_h, int(round(self._physical_size[1] / new_dpr))))
+        if target_w == self.width() and target_h == self.height():
+            return False
+        self._dpi_guard = True
+        try:
+            self.resize(target_w, target_h)
+        finally:
+            self._dpi_guard = False
+        return True
+
     def _handle_dpi_change(self, new_dpr: float, screen: Any = None) -> None:
         """Keep the physical pixel size constant when crossing monitors with a different DPI."""
         new_dpr = max(0.5, float(new_dpr))
@@ -839,55 +884,37 @@ class OverlayWindow(QWidget):
                 max(1, int(round(self.width() * old_dpr))),
                 max(1, int(round(self.height() * old_dpr))),
             )
-        max_w, max_h = self._max_logical_size()
-        if screen is not None:
-            try:
-                geo = screen.geometry()
-                max_w, max_h = max(MIN_WIDTH, int(geo.width())), max(MIN_HEIGHT, int(geo.height()))
-            except Exception:  # noqa: BLE001
-                pass
-        target_w = max(MIN_WIDTH, min(max_w, int(round(self._physical_size[0] / new_dpr))))
-        target_h = max(MIN_HEIGHT, min(max_h, int(round(self._physical_size[1] / new_dpr))))
-        self._dpi_guard = True
         self._last_dpr = new_dpr
         if screen is not None:
             self._last_screen = screen
-        try:
-            # Always enforce screen bounds even when the DPI itself did not change.
-            if target_w != self.width() or target_h != self.height():
-                self.resize(target_w, target_h)
-            # Re-snapshot actual physical size after clamping/rounding so repeated
-            # monitor moves never compound shrinking via floating-point drift.
-            self._physical_size = (
-                int(round(self.width() * new_dpr)),
-                int(round(self.height() * new_dpr)),
-            )
-        finally:
-            self._dpi_guard = False
+        # The remembered physical size is authoritative: never re-snapshot it here,
+        # otherwise rounding (or Qt's own WM_DPICHANGED geometry update) can make the
+        # block grow/shrink on every monitor crossing.
+        self._enforce_physical_size(new_dpr, screen=screen)
 
     def _sync_dpi_from_screen(self) -> None:
         if self._dpi_guard:
             return
         screen = self._current_screen()
+        dpr = self._actual_dpr()
         if self._last_screen is None:
             self._last_screen = screen
-            self._last_dpr = self._current_dpr()
+            self._last_dpr = dpr
             if self._physical_size is None:
                 self._physical_size = (
-                    int(round(self.width() * self._last_dpr)),
-                    int(round(self.height() * self._last_dpr)),
+                    int(round(self.width() * dpr)),
+                    int(round(self.height() * dpr)),
                 )
             return
-        if screen is not self._last_screen:
-            try:
-                new_dpr = max(0.5, float(screen.devicePixelRatio())) if screen is not None else 1.0
-            except Exception:  # noqa: BLE001
-                new_dpr = 1.0
-            self._handle_dpi_change(new_dpr, screen=screen)
-            return
-        dpr = self._current_dpr()
-        if self._last_dpr > 0 and abs(dpr - self._last_dpr) >= 0.001:
+        if screen is not self._last_screen or (
+            self._last_dpr > 0 and abs(dpr - self._last_dpr) >= 0.001
+        ):
             self._handle_dpi_change(dpr, screen=screen)
+            return
+        # While dragging, Qt/Windows may deliver its own DPI-scaled geometry; keep
+        # enforcing the remembered physical size so the block never grows/shrinks.
+        if self._drag_offset is not None and self._physical_size is not None:
+            self._enforce_physical_size(dpr, screen=screen)
 
     def _header_height(self) -> int:
         return HEADER_HEIGHT if self._show_header else 0
@@ -1849,6 +1876,40 @@ class OverlayWindow(QWidget):
         if self._web_view is not None:
             self._web_view.setGeometry(v_left, v_top, v_w, v_h)
 
+    def _connect_window_signals(self) -> None:
+        try:
+            handle = self.windowHandle()
+        except Exception:  # noqa: BLE001
+            handle = None
+        if handle is None or handle is self._connected_window:
+            return
+        try:
+            handle.screenChanged.connect(self._on_window_screen_changed)
+            self._connected_window = handle
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_window_screen_changed(self, _screen: Any = None) -> None:
+        try:
+            self._sync_dpi_from_screen()
+        except Exception:  # noqa: BLE001 - Qt slot must never raise
+            write_crash_log("[overlay dpi] " + traceback.format_exc())
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self._connect_window_signals()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().changeEvent(event)
+        try:
+            etype = event.type()
+            dpr_change = getattr(QEvent.Type, "DevicePixelRatioChange", None)
+            screen_change = getattr(QEvent.Type, "ScreenChangeInternal", None)
+            if etype == dpr_change or etype == screen_change:
+                self._sync_dpi_from_screen()
+        except Exception:  # noqa: BLE001
+            pass
+
     def moveEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().moveEvent(event)
         self._sync_dpi_from_screen()
@@ -1862,7 +1923,7 @@ class OverlayWindow(QWidget):
         if self._image_path is not None:
             self._render_content()
         if not self._dpi_guard and not self._is_fullscreen and self._drag_offset is None:
-            dpr = self._current_dpr()
+            dpr = self._actual_dpr()
             if self._last_dpr > 0 and abs(dpr - self._last_dpr) < 0.001:
                 self._physical_size = (
                     int(round(self.width() * dpr)),
@@ -2001,6 +2062,8 @@ class OverlayWindow(QWidget):
             self._drag_offset = None
         else:
             self._resize_edges = 0
+            if self._physical_size is None:
+                self._snapshot_physical_size()
             self._drag_offset = global_pos - self.frameGeometry().topLeft()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self._view.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)

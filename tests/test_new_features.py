@@ -932,7 +932,7 @@ def test_log_window_context_buttons_and_settings_without_console(tmp_path: Path)
     dialog = SettingsDialog(Config.load(config_path), config_path)
     tab_names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
     assert "Консоль" not in tab_names
-    assert "Автоматизация" in tab_names
+    assert "Автоматизация" not in tab_names
     dialog.close()
     app.processEvents()
 

@@ -34,6 +34,7 @@ SUPPORTED_LANGUAGES: list[tuple[str, str]] = [
     ("zh", "中文"),
     ("ja", "日本語"),
     ("ko", "한국어"),
+    ("bg", "Български"),
 ]
 SUPPORTED_CODES = {code for code, _name in SUPPORTED_LANGUAGES}
 _CODE_BY_LANGID = {
@@ -49,6 +50,7 @@ _CODE_BY_LANGID = {
     0x04: "zh",
     0x11: "ja",
     0x12: "ko",
+    0x02: "bg",
 }
 _LOCALE_ALIASES = {
     "russian": "ru",
@@ -63,6 +65,7 @@ _LOCALE_ALIASES = {
     "chinese": "zh",
     "japanese": "ja",
     "korean": "ko",
+    "bulgarian": "bg",
 }
 _current_language = DEFAULT_LANGUAGE  # resolved from the system locale below once helpers exist
 

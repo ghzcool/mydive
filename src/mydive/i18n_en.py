@@ -28,6 +28,7 @@ EN: dict[str, str] = {
     "Память и навыки…": "Memory & skills…",
     "Синхронизация…": "Sync…",
     "Активные сессии…": "Active sessions…",
+    "Автоматизация…": "Automation…",
     "Инструкция": "User guide",
     "Журнал…": "Journal…",
     "Открыть папку логов": "Open logs folder",

@@ -26,7 +26,7 @@ def qapp():
 
 
 def test_language_resolution_supports_codes_system_locale_and_english_fallback(monkeypatch):
-    assert SUPPORTED_CODES >= {"en", "ru", "es", "de", "fr", "it", "pt", "uk", "tr", "zh", "ja", "ko"}
+    assert SUPPORTED_CODES >= {"en", "ru", "es", "de", "fr", "it", "pt", "uk", "tr", "zh", "ja", "ko", "bg"}
     assert resolve_ui_language("en") == "en"
     assert resolve_ui_language("ru") == "ru"
     assert resolve_ui_language("", system_language="de") == "de"
@@ -39,6 +39,9 @@ def test_language_resolution_supports_codes_system_locale_and_english_fallback(m
     monkeypatch.setenv("MYDIVE_LANGUAGE", "pt-BR")
     assert detect_system_language() == "pt"
     assert resolve_ui_language("") == "pt"
+    monkeypatch.setenv("MYDIVE_LANGUAGE", "bg-BG")
+    assert detect_system_language() == "bg"
+    assert resolve_ui_language("") == "bg"
 
 
 def test_core_ui_strings_are_translated_for_all_supported_languages():
@@ -56,7 +59,7 @@ def test_core_ui_strings_are_translated_for_all_supported_languages():
         for key in sample_keys:
             translated = tr(key)
             assert translated
-            if code != "ru":
+            if code != "ru" and not (code == "bg" and key == "Настройки…"):
                 assert translated != key, (code, key)
     set_language("zh")
     assert tr("Система") == "系统"
@@ -66,6 +69,9 @@ def test_core_ui_strings_are_translated_for_all_supported_languages():
     assert tr("Системный язык") == "System language"
     assert translate_text("Система", "de") == "System"
     assert translate_text("Система", "zh") == "系统"
+    assert translate_text("Настройки MyDive", "bg") == "Настройки на MyDive"
+    assert translate_text("Система", "bg") == "Система"
+    assert translate_text("Слушаю…", "bg") == "Слушам…"
     # Missing catalog entry falls back to English, then to the source string.
     assert translate_text("Система", "es") == "Sistema"
     set_language("ru")
@@ -82,6 +88,9 @@ def test_state_labels_follow_current_language():
     assert display_text("listening") == "Escuchando…"
     set_language("de")
     assert display_text("thinking") == "Denke nach…"
+    set_language("bg")
+    assert display_text("listening") == "Слушам…"
+    assert display_text("acting", "keyboard") == "Изпълнявам: клавиатура"
     set_language("ru")
     assert display_text("listening") == "Слушаю…"
 
@@ -177,12 +186,15 @@ def test_installer_language_defaults_and_writes_ui_and_recognition_language():
     repo_root = Path(__file__).resolve().parents[1]
     iss = (repo_root / "installer" / "mydive.iss").read_text(encoding="utf-8")
     # Installer wizard translations for popular Inno Setup languages.
-    for language in ("english", "russian", "spanish", "german", "french", "italian", "portuguese", "ukrainian", "turkish"):
+    for language in ("english", "russian", "spanish", "german", "french", "italian", "portuguese", "ukrainian", "turkish", "bulgarian"):
         assert f'Name: "{language}"' in iss
     # Custom language page offers all app languages and detects the system language
     # with an English fallback.
-    for label in ("English", "Русский", "Español", "Deutsch", "Français", "Italiano", "Português", "Українська", "Türkçe", "中文", "日本語", "한국어"):
+    for label in ("English", "Русский", "Español", "Deutsch", "Français", "Italiano", "Português", "Українська", "Türkçe", "中文", "日本語", "한국어", "Български"):
         assert f"'{label}'" in iss
+    assert "12: Result := 'bg';" in iss
+    assert "else if Primary = 'bg' then Result := 'bg'" in iss
+    assert "'bulgarian': Result := 'bg';" in iss
     assert "DetectSystemLanguageCode" in iss
     assert "RegQueryStringValue(HKCU, 'Control Panel\\International', 'LocaleName'" in iss
     assert "else\n    Result := 'en';" in iss

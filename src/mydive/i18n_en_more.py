@@ -213,6 +213,8 @@ MORE: dict[str, str] = {
     "Не удалось удалить задачу:\n{}": "Failed to delete task:\n{}",
     "Не удалось переключить задачу:\n{}": "Failed to toggle task:\n{}",
     "Некорректная горячая клавиша: {}": "Invalid hotkey: {}",
+    "Управление автоматизациями доступно в запущенном приложении MyDive.": "Automation management is available in the running MyDive app.",
+    "Автоматизация": "Automation",
     "сохранён в {} (пусто — не менять)": "saved in {} (empty = keep unchanged)",
     "задано в {} (пусто — не менять)": "set in {} (empty = keep unchanged)",
     "Не удалось сжать сессию: {}": "Failed to compact session: {}",

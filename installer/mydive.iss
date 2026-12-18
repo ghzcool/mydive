@@ -45,6 +45,7 @@ Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "bulgarian"; MessagesFile: "compiler:Languages\Bulgarian.isl"
 Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
 
@@ -117,6 +118,7 @@ begin
     9: Result := 'zh';
     10: Result := 'ja';
     11: Result := 'ko';
+    12: Result := 'bg';
   else
     Result := 'en';
   end;
@@ -127,7 +129,7 @@ var
   I: Integer;
 begin
   Result := 0;
-  for I := 0 to 11 do
+  for I := 0 to 12 do
   begin
     if LanguageCodeAt(I) = Code then
     begin
@@ -157,6 +159,7 @@ begin
     else if Primary = 'zh' then Result := 'zh'
     else if Primary = 'ja' then Result := 'ja'
     else if Primary = 'ko' then Result := 'ko'
+    else if Primary = 'bg' then Result := 'bg'
     else if Primary = 'en' then Result := 'en';
   end;
   if Result = '' then
@@ -170,6 +173,7 @@ begin
       'portuguese', 'brazilianportuguese': Result := 'pt';
       'ukrainian': Result := 'uk';
       'turkish': Result := 'tr';
+      'bulgarian': Result := 'bg';
       else Result := 'en';
     end;
   end;
@@ -256,6 +260,7 @@ begin
   LanguageCombo.Items.Add('中文');
   LanguageCombo.Items.Add('日本語');
   LanguageCombo.Items.Add('한국어');
+  LanguageCombo.Items.Add('Български');
   LanguageCombo.ItemIndex := LanguageIndexForCode(DetectSystemLanguageCode);
 
   LlmPage := CreateCustomPage(LanguagePage.ID, 'Языковая модель (LLM)',

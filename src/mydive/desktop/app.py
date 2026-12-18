@@ -859,6 +859,9 @@ class DesktopController(QObject):
         self.children_action = QAction("Активные сессии…", self)
         self.children_action.triggered.connect(lambda: self.open_active_sessions())
 
+        self.automations_action = QAction("Автоматизация…", self)
+        self.automations_action.triggered.connect(lambda: self.open_automations())
+
         self.guide_action = QAction("Инструкция", self)
         self.guide_action.triggered.connect(self.open_guide)
 
@@ -899,6 +902,7 @@ class DesktopController(QObject):
                 self.memory_action,
                 self.sync_action,
                 self.children_action,
+                self.automations_action,
                 self.guide_action,
                 self.log_action,
                 self.logs_folder_action,
@@ -919,6 +923,7 @@ class DesktopController(QObject):
         menu.addAction(self.memory_action)
         menu.addAction(self.sync_action)
         menu.addAction(self.children_action)
+        menu.addAction(self.automations_action)
         menu.addAction(self.log_action)
         menu.addAction(self.logs_folder_action)
         menu.addAction(self.guide_action)
@@ -1158,7 +1163,12 @@ class DesktopController(QObject):
     # --- windows / actions ---------------------------------------------
     def _ensure_log_window(self) -> LogWindow:
         if self._log_window is None:
-            self._log_window = LogWindow(self.activity, child_manager=self.child_manager)
+            self._log_window = LogWindow(
+                self.activity,
+                child_manager=self.child_manager,
+                config=self.cfg,
+                config_path=self.config_path,
+            )
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
             self._log_window.set_wake_phrase(self._wake_phrase)
             self._log_window.set_state(self.indicator.state(), self.indicator.detail())
@@ -1184,6 +1194,10 @@ class DesktopController(QObject):
     @_guard_slot
     def open_active_sessions(self) -> None:
         self._show_log_tab(2)
+
+    @_guard_slot
+    def open_automations(self) -> None:
+        self._show_log_tab(3)
 
     @_guard_slot
     def stop_current_task(self) -> None:
@@ -1307,6 +1321,11 @@ class DesktopController(QObject):
                 self.child_manager.cfg = self.cfg
             except Exception:  # noqa: BLE001
                 pass
+            if self._log_window is not None:
+                try:
+                    self._log_window.set_config(self.cfg, self.config_path)
+                except Exception:  # noqa: BLE001
+                    pass
             self._apply_indicator_preferences()
             self._start_hotkey()
             self._apply_sync_timer()

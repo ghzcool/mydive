@@ -203,39 +203,51 @@ def test_automation_edit_dialog_and_settings_session_ui(qapp, tmp_path: Path, mo
     )
     dialog = SettingsDialog(cfg, config_path)
     try:
-        # Every settings tab is inside a scroll area for low-resolution screens.
-        assert dialog.tabs.count() >= 10
+        # Automations moved from Settings to the «Активность и журнал» window.
+        assert dialog.tabs.count() >= 9
         for index in range(dialog.tabs.count()):
             assert isinstance(dialog.tabs.widget(index), QScrollArea)
+        tab_names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
+        assert "Автоматизация" not in tab_names
         saved_signals: list[int] = []
         dialog.settings_saved.connect(lambda: saved_signals.append(1))
-        dialog.select_tab("automation")
-        assert dialog.tabs.tabText(dialog.tabs.currentIndex()) == "Автоматизация"
-        row = next(
-            r
-            for r in range(dialog._automation_table.rowCount())
-            if dialog._automation_table.item(r, 0).data(Qt.ItemDataRole.UserRole) == task.id
+
+        from mydive.desktop.activity import ActivityLog, LogWindow
+
+        window = LogWindow(
+            ActivityLog(tmp_path / "activity.log"),
+            config=cfg,
+            config_path=config_path,
         )
-        session_text = dialog._automation_table.item(row, 5).text()
-        assert "сообщ." in session_text and "%" in session_text
-        dialog._automation_table.selectRow(row)
+        try:
+            assert window.tabs.tabText(3) == "Автоматизация"
+            row = next(
+                r
+                for r in range(window._automation_table.rowCount())
+                if window._automation_table.item(r, 0).data(Qt.ItemDataRole.UserRole) == task.id
+            )
+            session_text = window._automation_table.item(row, 5).text()
+            assert "сообщ." in session_text and "%" in session_text
+            window._automation_table.selectRow(row)
 
-        # Reset session button.
-        dialog._reset_automation_session()
-        assert not session_path.exists()
-        assert "сброшена" in dialog._automation_status_label.text()
-        assert dialog._automation_table.item(row, 5).text() == "нет"
+            # Reset session button.
+            window._reset_automation_session()
+            assert not session_path.exists()
+            assert "сброшена" in window._automation_status_label.text()
+            assert window._automation_table.item(row, 5).text() == "нет"
 
-        # Manual compact runs in a worker and reports the result.
-        session_path.write_text(json.dumps({"messages": [{"role": "user", "content": "x"}]}), encoding="utf-8")
-        monkeypatch.setattr("mydive.automation.compact_automation_session", lambda cfg_arg, tid: "Сжато вручную.")
-        dialog._compact_automation_session()
-        deadline = time.monotonic() + 3
-        while dialog._automation_compact_busy and time.monotonic() < deadline:
-            qapp.processEvents()
-            dialog._update_automation_session_result()
-            time.sleep(0.02)
-        assert "Сжато вручную" in dialog._automation_status_label.text()
+            # Manual compact runs in a worker and reports the result.
+            session_path.write_text(json.dumps({"messages": [{"role": "user", "content": "x"}]}), encoding="utf-8")
+            monkeypatch.setattr("mydive.automation.compact_automation_session", lambda cfg_arg, tid: "Сжато вручную.")
+            window._compact_automation_session()
+            deadline = time.monotonic() + 3
+            while window._automation_compact_busy and time.monotonic() < deadline:
+                qapp.processEvents()
+                window._update_automation_session_result()
+                time.sleep(0.02)
+            assert "Сжато вручную" in window._automation_status_label.text()
+        finally:
+            window.close()
 
         # Save keeps the dialog open and emits settings_saved.
         dialog.show()

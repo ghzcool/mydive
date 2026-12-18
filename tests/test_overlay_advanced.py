@@ -305,6 +305,52 @@ def test_overlay_preserves_physical_size_across_monitor_dpi(qapp, tmp_path: Path
         manager.close_all()
 
 
+def test_overlay_drag_across_dpi_does_not_grow_or_shrink(qapp, tmp_path: Path):
+    from PySide6.QtCore import QPoint
+
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(kind="text", text="drag", x=20, y=20, width=300, height=200)
+        qapp.processEvents()
+        window = manager._blocks[info["id"]]
+        window._last_dpr = 1.0
+        window._physical_size = (300, 200)
+        window._dpi_guard = True
+        window.resize(300, 200)
+        window._dpi_guard = False
+        fake_dpr = {"value": 1.5}
+        window._actual_dpr = lambda: fake_dpr["value"]  # type: ignore[method-assign]
+        window._drag_offset = QPoint(20, 20)
+
+        # Crossing to a 150% monitor: Qt may auto-resize or keep logical size; in
+        # both cases the physical size must stay 300x200 (logical 200x133).
+        window._sync_dpi_from_screen()
+        assert (window.width(), window.height()) == (200, 133)
+        assert window._physical_size == (300, 200)
+        window.resize(300, 200)
+        qapp.processEvents()
+        assert (window.width(), window.height()) == (200, 133)
+        assert window._physical_size == (300, 200)
+
+        # Crossing to a 200% monitor, then back, must never grow or shrink it.
+        fake_dpr["value"] = 2.0
+        window._sync_dpi_from_screen()
+        assert (window.width(), window.height()) == (150, 100)
+        assert window._physical_size == (300, 200)
+        window.resize(300, 200)
+        qapp.processEvents()
+        assert (window.width(), window.height()) == (150, 100)
+        fake_dpr["value"] = 1.0
+        window._sync_dpi_from_screen()
+        assert (window.width(), window.height()) == (300, 200)
+        assert window._physical_size == (300, 200)
+        window._drag_offset = None
+    finally:
+        manager.close_all()
+
+
 def test_overlay_restore_clamps_corrupted_huge_geometry(qapp, tmp_path: Path):
     import json
 
