@@ -34,7 +34,7 @@ from .mouse import MouseTool
 from .opencode import OpenCodeTool
 from .overlay import OverlayTool
 from .file_tools import FileInfoTool, ListDirTool
-from .screenshot import ScreenshotAreaTool, ScreenshotBatchTool, ScreenshotBurstTool, ScreenshotTool, ScreenMapping
+from .screenshot import ScreenshotAreaTool, ScreenshotBatchTool, ScreenshotBurstTool, ScreenshotTool
 from .settings import SettingsTool
 from .shell import ShellTool
 from .skills import SkillsTool
@@ -101,7 +101,6 @@ def build_default_registry(
     state_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
-    screen_map = ScreenMapping()
     disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
     images_enabled = bool(cfg.get("images.enabled", True))
     if only is not None:
@@ -119,8 +118,6 @@ def build_default_registry(
             merged.update(options)
             options = merged
         options.setdefault("_root", str(cfg.root))
-        if name in {"screenshot", "screenshot_area", "screenshot_batch", "mouse", "input_queue"}:
-            options["_screen_map"] = screen_map
         if name == "notify" and notify is not None:
             options["_notify"] = notify
         if name == "opencode" and notify is not None:
@@ -171,7 +168,6 @@ def build_default_registry(
 
 __all__ = [
     "ImageAttachment",
-    "ScreenMapping",
     "Tool",
     "ToolRegistry",
     "ToolResult",

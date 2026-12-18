@@ -121,7 +121,7 @@ def test_settings_system_tab_has_language_selector_and_saves_it(qapp, tmp_path: 
         combo_codes = {dialog._ui_language.itemData(i) for i in range(dialog._ui_language.count())}
         assert "" in combo_codes and "en" in combo_codes and "ru" in combo_codes and "zh" in combo_codes
         assert dialog._autostart.text() == "Start MyDive when signing in to Windows"
-        assert dialog._screenshot_grid.text().startswith("Draw a 100 px coordinate grid")
+        assert dialog._screenshot_grid.text().startswith("Draw a screen-coordinate grid")
         # System option label includes the resolved system language name.
         assert dialog._ui_language.itemText(0).startswith("System language (")
 

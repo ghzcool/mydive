@@ -220,5 +220,5 @@ def test_screenshot_batch_window_target_by_title(monkeypatch):
     result = tool.run(targets=[{"label": "Log window", "window": "My Window"}])
     assert not result.is_error and result.images
     assert "Log window" in result.text and "window='My Window'" in result.text
-    assert "captured area 60x40 px at screen origin (10,20)" in result.text
+    assert "captured area original 60x40 px at origin=(10,20)" in result.text
     assert result.images[0].label == "1:Log window"

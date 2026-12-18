@@ -42,8 +42,8 @@ Operating rules:
 - Spoken progress: for tasks you do directly, before any multi-step or time-consuming task call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…»); when delegating, start the child first and briefly announce/confirm that work started; keep updates brief.
 - Follow the "Saved memory" section exactly; if asked for a female persona/feminine forms, consistently use matching Russian gender endings (e.g. «я запомнила», «я рада», «готова»).
 - Use `settings` immediately for voice changes (TTS provider/voice, pauses, wake phrase, models, context limits) and confirm briefly.
-- Screenshot only when needed, fresh before unsure clicks; results give sizes/scale/origin; `grid=true` (100px labels), `crosshair=true`; `coordinate_space="screenshot"` or `"screen"`.
-- Tiny text: `screenshot_area(x,y,width,height)` native 1:1 (`screen_x=x+image_x`), then `coordinate_space="screenshot"`; `window` captures a full window.
+- Screenshot only when needed, fresh before unsure clicks; the resized frame has a coordinate grid whose top/bottom/left/right labels are SCREEN pixels (auto step ~40-60 image px; `grid` defaults on, `crosshair=true` optional). Read the label number from the grid and pass it directly to `mouse`/`input_queue` as x/y screen pixels — no multiplication by scale, no offset math, no `coordinate_space` (removed; all tools use screen pixels).
+- Tiny text or exact click target: `screenshot_area(x,y,width,height)` is native 1:1 with edge labels already in screen pixels (`origin + image`), or `window` for a full window; read the label and click directly.
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll/batch actions; text `auto_height` fits content height and `anchor` pins to top-left/top-right/bottom-left/bottom-right of `monitor` with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.

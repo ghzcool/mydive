@@ -1947,9 +1947,29 @@ class SettingsDialog(QDialog):
             "Максимальная ширина скриншота, отправляемого модели; 0 — без ресайза (оригинал)."
         )
         screenshot_form.addRow("Ресайз скриншотов:", self._screenshot_resize)
-        self._screenshot_grid = QCheckBox("По умолчанию рисовать координатную сетку 100 px (розовая, полупрозрачная)", tab)
-        self._screenshot_grid.setChecked(bool(self.cfg.get("tools.screenshot.grid", False)))
+        self._screenshot_grid = QCheckBox(
+            "По умолчанию рисовать координатную сетку с подписями в экранных пикселях (розовая, полупрозрачная)",
+            tab,
+        )
+        self._screenshot_grid.setChecked(bool(self.cfg.get("tools.screenshot.grid", True)))
         screenshot_form.addRow("", self._screenshot_grid)
+        self._screenshot_grid_step = QSpinBox(tab)
+        self._screenshot_grid_step.setRange(0, 1000)
+        self._screenshot_grid_step.setSingleStep(10)
+        self._screenshot_grid_step.setSuffix(" px")
+        self._screenshot_grid_step.setSpecialValueText(tr("Авто (≈40–60 px на кадре)"))
+        self._screenshot_grid_step.setValue(int(self.cfg.get("tools.screenshot.grid_step", 0) or 0))
+        self._screenshot_grid_step.setToolTip(
+            "Шаг сетки в экранных пикселях; 0 — подбирать автоматически, чтобы линии на уменьшенном кадре шли примерно через 40–60 px."
+        )
+        screenshot_form.addRow("Шаг сетки:", self._screenshot_grid_step)
+        self._screenshot_label_font = QSpinBox(tab)
+        self._screenshot_label_font.setRange(12, 48)
+        self._screenshot_label_font.setSingleStep(1)
+        self._screenshot_label_font.setSuffix(" px")
+        self._screenshot_label_font.setValue(int(self.cfg.get("tools.screenshot.label_font_px", 12) or 12))
+        self._screenshot_label_font.setToolTip("Размер шрифта подписей сетки на итоговом изображении (не меньше 12 px).")
+        screenshot_form.addRow("Размер подписей сетки:", self._screenshot_label_font)
         self._screenshot_crosshair = QCheckBox("По умолчанию рисовать перекрестье в позиции курсора", tab)
         self._screenshot_crosshair.setChecked(bool(self.cfg.get("tools.screenshot.crosshair", False)))
         screenshot_form.addRow("", self._screenshot_crosshair)
@@ -2163,6 +2183,8 @@ class SettingsDialog(QDialog):
                 "max_width": int(self._data_of(self._screenshot_resize) or "0"),
                 "grid": bool(self._screenshot_grid.isChecked()),
                 "crosshair": bool(self._screenshot_crosshair.isChecked()),
+                "grid_step": int(self._screenshot_grid_step.value()),
+                "label_font_px": int(self._screenshot_label_font.value()),
             }
         }
         hotkey_spec = self._pause_hotkey.text().strip().lower()

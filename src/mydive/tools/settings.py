@@ -198,7 +198,8 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "tools.screenshot.max_width": _int_range(0, 10000),
     "tools.screenshot.grid": _bool,
     "tools.screenshot.crosshair": _bool,
-    "tools.screenshot.grid_step": _int_range(10, 1000),
+    "tools.screenshot.grid_step": _int_range(0, 1000),
+    "tools.screenshot.label_font_px": _int_range(12, 48),
     "tools.browser.headless": _bool,
     "tools.imagemagick.magick_path": _string,
     "tools.imagemagick.timeout_s": _float_range(5.0, 600.0),
@@ -305,7 +306,10 @@ class SettingsTool(Tool):
         "llm.reasoning_effort (''|none|minimal|low|medium|high|max; 'none' disables reasoning); "
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
         "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
-        "tools.screenshot.grid (bool); tools.screenshot.crosshair (bool); tools.browser.headless (bool, hide MyDive's own browser); "
+        "tools.screenshot.grid (bool; default true, overlay screen-coordinate grid with labels); tools.screenshot.crosshair (bool); "
+        "tools.screenshot.grid_step (0 = auto ~40-60 px on scaled image, or fixed screen px); "
+        "tools.screenshot.label_font_px (12-48, grid label font in image pixels); "
+        "tools.browser.headless (bool, hide MyDive's own browser); "
         "tools.imagemagick.magick_path (empty = portable ImageMagick installed by setup); tools.imagemagick.timeout_s; "
         "tools.ffmpeg.ffmpeg_path; tools.ffmpeg.ffprobe_path; tools.ffmpeg.timeout_s; "
         "images.enabled (bool, master switch for image generation; false removes imagegen from the agent and it explains that image generation is off); "
@@ -420,8 +424,10 @@ class SettingsTool(Tool):
             },
             "tools": {
                 "screenshot.max_width": cfg.get("tools.screenshot.max_width", 1600),
-                "screenshot.grid": cfg.get("tools.screenshot.grid", False),
+                "screenshot.grid": cfg.get("tools.screenshot.grid", True),
                 "screenshot.crosshair": cfg.get("tools.screenshot.crosshair", False),
+                "screenshot.grid_step": cfg.get("tools.screenshot.grid_step", 0),
+                "screenshot.label_font_px": cfg.get("tools.screenshot.label_font_px", 12),
                 "browser.headless": cfg.get("tools.browser.headless", True),
                 "imagemagick.magick_path": cfg.get("tools.imagemagick.magick_path", ""),
                 "imagemagick.timeout_s": cfg.get("tools.imagemagick.timeout_s", 60),

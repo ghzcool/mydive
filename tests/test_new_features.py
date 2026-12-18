@@ -25,7 +25,7 @@ from mydive.tools.ask_user import AskUserTool
 from mydive.tools.base import Tool, ToolRegistry, ToolResult
 from mydive.tools.input_queue import InputQueueTool
 from mydive.tools.mouse import MouseTool
-from mydive.tools.screenshot import ScreenshotTool, ScreenMapping
+from mydive.tools.screenshot import ScreenshotTool, choose_grid_step
 from mydive.tools.skills import SkillsTool
 
 
@@ -72,7 +72,9 @@ def test_default_config_values():
     assert cfg.get("voice.speak_progress") is True
     assert cfg.get("skills.auto_learn") is True
     assert cfg.get("tools.screenshot.max_width") == 1600
-    assert cfg.get("tools.screenshot.grid_step") == 100
+    assert cfg.get("tools.screenshot.grid_step") == 0
+    assert cfg.get("tools.screenshot.label_font_px") == 12
+    assert cfg.get("tools.screenshot.grid") is True
     assert cfg.get("desktop.indicator_ready_delay_ms") == 1800
     assert cfg.get("tools.browser.headless") is True
     assert cfg.get("tools.browser.bridge_port") == 39217
@@ -99,6 +101,8 @@ def test_settings_tool_new_ranges_and_reasoning(tmp_path: Path):
             "tools.screenshot.max_width": 0,
             "tools.screenshot.grid": True,
             "tools.screenshot.crosshair": True,
+            "tools.screenshot.grid_step": 150,
+            "tools.screenshot.label_font_px": 16,
             "voice.speak_progress": False,
             "audio.clarify_timeout_s": 7.5,
             "audio.input_device": "USB Mic",
@@ -111,6 +115,8 @@ def test_settings_tool_new_ranges_and_reasoning(tmp_path: Path):
     assert cfg.get("tools.screenshot.max_width") == 0
     assert cfg.get("tools.screenshot.grid") is True
     assert cfg.get("tools.screenshot.crosshair") is True
+    assert cfg.get("tools.screenshot.grid_step") == 150
+    assert cfg.get("tools.screenshot.label_font_px") == 16
     assert cfg.get("voice.speak_progress") is False
     assert cfg.get("audio.clarify_timeout_s") == pytest.approx(7.5)
     assert cfg.get("audio.input_device") == "USB Mic"
@@ -266,32 +272,82 @@ def _install_fake_mss(monkeypatch):
     monkeypatch.setitem(sys.modules, "mss", module)
 
 
-def test_screenshot_resize_grid_crosshair_and_mapping(tmp_path: Path, monkeypatch):
+def test_screenshot_grid_auto_step_screen_labels_negative_origin_and_crosshair(tmp_path: Path, monkeypatch):
+    from PIL import Image
+
+    from mydive.tools.screenshot import _draw_overlays
+
+    # Auto step keeps grid lines about 40-60 image px apart.
+    assert choose_grid_step(2.5, 2.5, 0) == 100  # 0.4x image: 100 screen px -> 40 image px
+    assert choose_grid_step(4.0, 4.0, 0) == 200  # 0.25x image: 200 screen px -> 50 image px
+    assert choose_grid_step(2.0, 2.0, 0) == 100
+    assert choose_grid_step(2.5, 2.5, 150) == 150
+
     _install_fake_mss(monkeypatch)
     monkeypatch.setattr("mydive.tools.screenshot._cursor_position", lambda: (120, 40))
-    screen_map = ScreenMapping()
-    tool = ScreenshotTool({"max_width": 1600, "grid": False, "crosshair": False, "_screen_map": screen_map})
+    tool = ScreenshotTool({"max_width": 1600, "grid": False, "crosshair": False})
 
     plain = tool.run(monitor=1, max_width=100)
     assert not plain.is_error and plain.images
     assert "returned screenshot 100x50 px" in plain.text
     assert "coordinate scale factor screen/screenshot = 2.0000 x 2.0000" in plain.text
-    assert "coordinate_space='screenshot'" in plain.text
-    assert screen_map.to_screen(50, 25) == (100, 50)
+    assert "Grid OFF" in plain.text and "no coordinate_space" in plain.text
 
     original = tool.run(monitor=1, max_width=0)
     assert "returned screenshot 200x100 px (original (no resize))" in original.text
-    assert screen_map.to_screen(150, 80) == (150, 80)
 
-    overlay = tool.run(monitor=1, max_width=200, grid=True, crosshair=True)
+    overlay = tool.run(monitor=1, max_width=100, grid=True, crosshair=True)
     assert "Overlays: grid=on (step 100px), crosshair=on" in overlay.text
+    assert "grid labeled in screen pixels" in overlay.text
+    assert "scale=2.0000x2.0000" in overlay.text and "origin=(0,0)" in overlay.text
+    assert "no recalc" in overlay.text
     assert "cursor position: screen (120,40), inside captured area" in overlay.text
     assert overlay.images[0].data != plain.images[0].data
 
+    # Resized screenshot (0.4x) of a monitor with negative screen origin: labels
+    # are screen coordinates and include negative values on all four edges.
+    base = Image.new("RGB", (100, 50), (15, 25, 35))
+    rendered, meta = _draw_overlays(
+        base,
+        origin_x=-1920,
+        origin_y=-100,
+        orig_w=250,
+        orig_h=125,
+        scale_x=2.5,
+        scale_y=2.5,
+        grid=True,
+        crosshair=False,
+        cursor=None,
+        grid_step=choose_grid_step(2.5, 2.5, 0),
+        label_font_px=12,
+    )
+    assert rendered.size == (100, 50)
+    x_values = [entry["screen"] for entry in meta["x_labels"]]
+    y_values = [entry["screen"] for entry in meta["y_labels"]]
+    assert x_values == [-1900, -1800, -1700]
+    assert y_values == [-100, 0]
+    assert meta["grid_step"] == 100 and meta["label_font_px"] == 12
+    # Grid lines/labels differ from the flat base image.
+    assert rendered.tobytes() != base.tobytes()
 
-def test_mouse_and_input_queue_accept_screenshot_coordinates(monkeypatch):
-    mapping = ScreenMapping()
-    mapping.update(origin_x=100, origin_y=50, scale_x=2.0, scale_y=2.0, image_w=800, image_h=450)
+    # Negative origin via the actual tool response.
+    class NegativeMSS(_FakeMSSContext):
+        monitors = [
+            {"left": -1920, "top": -100, "width": 200, "height": 100},
+            {"left": -1920, "top": -100, "width": 200, "height": 100},
+        ]
+
+        def grab(self, bbox):
+            return _FakeShot()
+
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=lambda: NegativeMSS()))
+    neg = tool.run(monitor=1, max_width=100, grid=True)
+    assert "origin=(-1920,-100)" in neg.text
+    assert "grid labeled in screen pixels" in neg.text
+    assert "step=100 screen px" in neg.text
+
+
+def test_mouse_and_input_queue_use_screen_pixels_and_warn_for_legacy_coordinate_space(monkeypatch):
     calls: list[tuple[str, tuple[int, int]]] = []
 
     class FakePag:
@@ -326,22 +382,40 @@ def test_mouse_and_input_queue_accept_screenshot_coordinates(monkeypatch):
             calls.append(("scroll", (int(steps), 0)))
 
     monkeypatch.setattr(MouseTool, "_pag", staticmethod(lambda: FakePag))
-    mouse = MouseTool({"_screen_map": mapping})
-    res = mouse.run(action="click", x=10, y=20, coordinate_space="screenshot")
-    assert "at (120, 90)" in res.text
-    queue = InputQueueTool({"_screen_map": mapping})
-    queue.run(
+    mouse = MouseTool({})
+    res = mouse.run(action="click", x=10, y=20)
+    assert "at (10, 20) [screen]" in res.text
+    assert "Deprecation" not in res.text
+    assert "coordinate_space" not in mouse.schema()["function"]["parameters"]["properties"]
+    # Removed coordinate_space is ignored predictably with a deprecation warning.
+    legacy = mouse.run(action="click", x=10, y=20, coordinate_space="screenshot")
+    assert "Deprecation warning" in legacy.text and "always screen pixels" in legacy.text
+    assert ("click", (10, 20)) in calls
+
+    queue = InputQueueTool({})
+    assert "coordinate_space" not in queue.schema()["function"]["parameters"]["properties"]
+    qres = queue.run(
         actions=[
-            {"action": "move", "x": 5, "y": 6},
-            {"action": "click", "x": 10, "y": 20, "coordinate_space": "screen"},
+            {"action": "move", "x": 5, "y": 6, "coordinate_space": "screen"},
+            {"action": "click", "x": 10, "y": 20},
         ],
+        delay_ms=0,
+    )
+    assert "executed 2/2 actions" in qres.text
+    assert ("move", (5, 6)) in calls and ("click", (10, 20)) in calls
+    qlegacy = queue.run(
+        actions=[{"action": "move", "x": 7, "y": 8}],
         coordinate_space="screenshot",
         delay_ms=0,
     )
-    assert ("move", (110, 62)) in calls
-    assert ("click", (10, 20)) in calls
-    with pytest.raises(ValueError, match="No screenshot coordinates"):
-        MouseTool({}).run(action="move", x=1, y=2, coordinate_space="screenshot")
+    assert "Deprecation warning" in qlegacy.text
+    assert ("move", (7, 8)) in calls
+    qlegacy_item = queue.run(
+        actions=[{"action": "move", "x": 9, "y": 10, "coordinate_space": "screenshot"}],
+        delay_ms=0,
+    )
+    assert "Deprecation warning" in qlegacy_item.text
+    assert ("move", (9, 10)) in calls
 
 
 def test_input_queue_without_screenshot_uses_screen_space(monkeypatch):
@@ -660,7 +734,13 @@ def test_settings_dialog_new_controls_and_whisper_progress(tmp_path: Path, monke
     updates, _env = dialog._collect()
     assert dialog._validate(updates) is None
     assert updates["llm"]["reasoning_effort"] == "none"
-    assert updates["tools"]["screenshot"] == {"max_width": 1280, "grid": True, "crosshair": True}
+    assert updates["tools"]["screenshot"] == {
+        "max_width": 1280,
+        "grid": True,
+        "crosshair": True,
+        "grid_step": 0,
+        "label_font_px": 12,
+    }
     assert updates["voice"]["speak_progress"] is False
     assert updates["audio"]["clarify_timeout_s"] == pytest.approx(7.5)
 
@@ -1405,7 +1485,7 @@ def test_screenshot_area_native_resolution_and_shared_coordinates(tmp_path: Path
     import types
     from PIL import Image
 
-    from mydive.tools.screenshot import ScreenshotAreaTool, ScreenMapping
+    from mydive.tools.screenshot import ScreenshotAreaTool, _draw_overlays
 
     class FakeShot:
         def __init__(self, bbox):
@@ -1432,18 +1512,41 @@ def test_screenshot_area_native_resolution_and_shared_coordinates(tmp_path: Path
     monkeypatch.setitem(sys.modules, "mss", module)
     monkeypatch.setattr("mydive.tools.screenshot._cursor_position", lambda: (35, 45))
 
-    mapping = ScreenMapping()
-    tool = ScreenshotAreaTool({"_screen_map": mapping, "grid": False, "crosshair": False, "jpeg_quality": 92})
+    tool = ScreenshotAreaTool({"grid": False, "crosshair": False, "jpeg_quality": 92})
     result = tool.run(x=10, y=20, width=60, height=40)
     assert not result.is_error and result.images
     assert "captured area 60x40 px at screen origin (10,20)" in result.text
     assert "returned screenshot 60x40 px at native 1:1 resolution (no resize)" in result.text
     assert "coordinate scale factor screen/screenshot = 1.0000 x 1.0000" in result.text
     assert "screen_x = image_x + 10, screen_y = image_y + 20" in result.text
-    assert "inside captured area at screenshot (25,25)" in result.text
+    assert "inside captured area at image (25,25)" in result.text
+    assert "no coordinate_space" in result.text
     img = Image.open(io.BytesIO(result.images[0].data))
     assert img.size == (60, 40)
-    assert mapping.to_screen(5, 7) == (15, 27)
+
+    # Grid labels include the capture origin in screen pixels (origin + image).
+    grid_shot = tool.run(x=10, y=20, width=60, height=40, grid=True)
+    assert "Grid ON: labeled in screen pixels" in grid_shot.text
+    assert "origin=(10,20)" in grid_shot.text
+    assert "no coordinate_space" in grid_shot.text
+    base = Image.new("RGB", (60, 40), (10, 20, 30))
+    rendered, meta = _draw_overlays(
+        base,
+        origin_x=10,
+        origin_y=20,
+        orig_w=60,
+        orig_h=40,
+        scale_x=1.0,
+        scale_y=1.0,
+        grid=True,
+        crosshair=False,
+        cursor=None,
+        grid_step=20,
+        label_font_px=12,
+    )
+    assert [entry["screen"] for entry in meta["x_labels"]] == [20, 40, 60]
+    assert [entry["screen"] for entry in meta["y_labels"]] == [20, 40]
+    assert rendered.size == (60, 40) and rendered.tobytes() != base.tobytes()
 
     with pytest.raises(ValueError, match="outside screen bounds"):
         tool.run(x=390, y=10, width=20, height=20)
@@ -1456,6 +1559,9 @@ def test_screenshot_area_native_resolution_and_shared_coordinates(tmp_path: Path
     cfg = Config.load(repo_root / "config.toml")
     registry = build_default_registry(cfg)
     assert "screenshot_area" in registry.names()
-    assert registry.get("screenshot").screen_map is registry.get("screenshot_area").screen_map
-    assert registry.get("screenshot_area").screen_map is registry.get("mouse")._screen_map
-    assert registry.get("screenshot_area").screen_map is registry.get("input_queue")._mouse._screen_map
+    for name in ("mouse", "input_queue"):
+        schema = registry.get(name).schema()["function"]["parameters"]["properties"]
+        assert "coordinate_space" not in schema
+        assert "coordinate_space" not in str(schema)
+    assert "screen pixels" in registry.get("mouse").description.lower()
+    assert "screen pixels" in registry.get("screenshot").description.lower()

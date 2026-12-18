@@ -244,9 +244,10 @@ indicator_fade_ms = 450
 [tools.screenshot]
 max_width = 1600           # resize mode: 0 = original, or max width in px (1920/1600/1280/1024/800)
 jpeg_quality = 80
-grid = false               # default coordinate grid overlay
+grid = true                # default screen-coordinate grid with edge labels
 crosshair = false          # default cursor crosshair overlay
-grid_step = 100            # grid step in screen pixels
+grid_step = 0              # grid step in screen px; 0 = auto (~40-60 px on the scaled image)
+label_font_px = 12         # grid label font size in image pixels (>= 12)
 
 [tools.imagemagick]
 magick_path = ""               # empty = auto (portable ImageMagick downloaded by installer into %LOCALAPPDATA%\MyDive\imagemagick)

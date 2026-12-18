@@ -203,9 +203,10 @@ timeout_s = 60
 [tools.screenshot]
 max_width = 1600              # 0 = original, or max width px (settings offers 0/1920/1600/1280/1024/800)
 jpeg_quality = 80
-grid = false                  # default faint pink 100-px coordinate grid with edge labels
+grid = true                   # default screen-coordinate grid with labels on all four edges
 crosshair = false             # default cursor crosshair overlay (works even if cursor is hidden)
-grid_step = 100               # grid step in screen pixels
+grid_step = 0                 # 0 = auto (~40-60 px on the scaled image); or fixed step in screen px
+label_font_px = 12            # grid label font size on the returned image (>= 12 px)
 
 [desktop]
 pause_hotkey = "ctrl+alt+m"     # global pause/resume hotkey; empty disables it

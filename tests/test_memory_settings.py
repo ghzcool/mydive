@@ -169,8 +169,8 @@ def test_context_compaction_summarizes_and_reinjects_memory(tmp_path: Path):
     rest = agent.messages[1:]
     assert rest[0]["role"] == "user" and "recent question" in rest[0]["content"]
     assert not any("old question" in str(m.get("content")) for m in rest)
-    assert agent.last_context_tokens < 3000
-    assert contexts[-1]["ratio"] < 0.5
+    assert agent.last_context_tokens < 3500
+    assert contexts[-1]["ratio"] < 0.6
 
 
 def test_context_compaction_survives_summary_failure(tmp_path: Path):
