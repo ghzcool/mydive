@@ -36,6 +36,7 @@ from .file_tools import FileInfoTool, ListDirTool
 from .screenshot import ScreenshotAreaTool, ScreenshotBatchTool, ScreenshotBurstTool, ScreenshotTool
 from .settings import SettingsTool
 from .shell import ShellTool
+from .silence import SilentTool
 from .skills import SkillsTool
 from .speak import SpeakTool
 from .state import StateTool
@@ -72,6 +73,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "child_sessions": ChildSessionsTool,
     "webui": WebUITool,
     "sync": SyncTool,
+    "silent": SilentTool,
     "emergency": EmergencyTool,
     "read_file": ReadFileTool,
     "write_file": WriteFileTool,

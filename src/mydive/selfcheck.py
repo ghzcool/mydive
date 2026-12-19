@@ -115,6 +115,9 @@ def run_selfcheck() -> int:
         "mydive.tools.webui",
         "mydive.tools.sync",
         "mydive.tools.child_sessions",
+        "mydive.tools.parent_session",
+        "mydive.tools.silence",
+        "mydive.log_files",
         "mydive.guide",
         "mydive.tts.piper_voices",
     ]

@@ -81,8 +81,9 @@ def test_child_session_reuse_parallel_and_tool_restriction(tmp_path: Path, monke
         agent = manager._sessions["child-1"].agent
         assert agent is not None
         names = set(agent.registry.names())
-        assert names == {"memory"}
+        assert names == {"memory", "parent_session"}
         assert not (names & FORBIDDEN_CHILD_TOOLS)
+        assert not set(FORBIDDEN_CHILD_TOOLS) & {"parent_session"}
 
         # Same role + tools reuses the idle child session (history is kept).
         second = manager.start_task(
@@ -139,6 +140,8 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         props = ChildSessionsTool.parameters["properties"]
         assert "wait" not in props and "timeout_s" not in props
         assert "wait" not in props["action"]["enum"]
+        assert "send" in props["action"]["enum"] and "reply" in props["action"]["enum"]
+        assert "message" in props and "request_id" in props and "interrupt" in props
         deleted = json.loads(tool.run(action="delete", session_id=one["session_id"]).text)
         assert deleted["deleted"] == one["session_id"]
         cleared = json.loads(tool.run(action="clear").text)
@@ -146,7 +149,8 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         assert manager.list_sessions() == []
 
         # Tool validation: forbidden / unknown tools are rejected.
-        for bad in ("ask_user", "announce", "speak", "child_sessions"):
+        for bad in ("ask_user", "announce", "speak", "notify", "emergency", "silent", "child_sessions"):
+            assert bad in FORBIDDEN_CHILD_TOOLS
             with pytest.raises(ValueError):
                 manager.start_task(task="x", tools=[bad])
         with pytest.raises(ValueError):
@@ -373,7 +377,15 @@ def test_prompt_and_tool_require_immediate_reusable_child_delegation():
     assert "FIRST tool call" in desc
     assert "similar follow-up tasks continue in the same worker" in desc
     assert "REUSED" in desc
+    assert "Keep `task` concise" in desc
+    assert "Do NOT copy memory/skills entries" in desc or "do NOT copy memory/skills entries" in desc
+    assert "notify the user" in desc
+    assert "`silent`" in CHILD_SYSTEM_PROMPT
     assert "reused" in CHILD_SYSTEM_PROMPT
+    assert "concise factual report" in CHILD_SYSTEM_PROMPT
+    assert "Do not restate the task" in CHILD_SYSTEM_PROMPT
+    task_schema = ChildSessionsTool().parameters["properties"]["task"]["description"]
+    assert "Do NOT include memory/skills entries" in task_schema
 
 
 def test_child_sessions_tool_responses_are_compact(tmp_path: Path, monkeypatch):

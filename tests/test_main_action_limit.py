@@ -60,6 +60,7 @@ def test_main_session_toolset_is_limited_to_standalone_and_child_tools():
     allowed = set(MAIN_SESSION_TOOLS)
     assert {
         "child_sessions",
+        "silent",
         "system",
         "notify",
         "memory",
@@ -127,6 +128,12 @@ def test_main_session_prompt_catalogs_all_tools_and_unavailable_ones():
     assert "FIRST tool call" in default
     assert "actually store it" in default
     assert "You have no action-count cap" in prompt
+    assert "Never allocate main-only/interactive tools" in prompt
+    assert "`notify`" in prompt and "`emergency`" in prompt and "`silent`" in prompt
+    assert "Do NOT paste memory/skills entries" in prompt
+    assert "child reports concise" in prompt.lower()
+    assert "[silent]" in default
+    assert "`silent`" in default
 
 
 def test_build_agent_filters_main_registry_but_keeps_full_automation_registry(tmp_path: Path, monkeypatch):

@@ -43,7 +43,6 @@ CHILD_TOOL_COLORS: dict[str, str] = {
     "window_input": "#16a085",
     "imagegen": "#e84393",
     "overlay": "#fd79a8",
-    "notify": "#e84393",
     "memory": "#00b894",
     "skills": "#00b894",
     "sync": "#00b894",
@@ -53,13 +52,8 @@ CHILD_TOOL_COLORS: dict[str, str] = {
     "search_files": "#27ae60",
     "batch_files": "#27ae60",
     "logs": "#27ae60",
-    "speak": "#1abc9c",
-    "announce": "#fdcb6e",
-    "ask_user": "#fdcb6e",
-    "child_sessions": "#6c5ce7",
     "state": "#636e72",
     "automations": "#a29bfe",
-    "emergency": "#e74c3c",
 }
 CHILD_THINKING_COLOR = "#f39c12"
 CHILD_RUNNING_COLOR = "#9b59b6"

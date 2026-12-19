@@ -35,6 +35,7 @@ from ..i18n import (
     set_language,
     tr,
 )
+from ..log_files import tail_lines, trim_log_file
 from ..logging_setup import setup_logging
 from ..resources import DEFAULT_MANIFEST_URL, fetch_manifest, resource_status, sync_resources
 from ..updater import (
@@ -425,7 +426,14 @@ class DesktopController(QObject):
     def _on_child_session_report(self, text: str, info: Any) -> None:
         try:
             sid = info.get("id") if isinstance(info, dict) else ""
-            self.activity.add(f"[child-session] {sid} reported back to parent session")
+            kind = str(info.get("kind") or "report") if isinstance(info, dict) else "report"
+            labels = {
+                "report": "reported back to parent session",
+                "question": "question waiting for parent reply",
+                "confirmation_request": "confirmation request waiting for parent reply",
+                "message": "sent message to parent session",
+            }
+            self.activity.add(f"[child-session] {sid} {labels.get(kind, 'message for parent session')}")
         except Exception:  # noqa: BLE001
             pass
         service = getattr(self, "service", None)
@@ -644,6 +652,7 @@ class DesktopController(QObject):
                     self._automation_locks[task.id] = task_lock
             cancelled = False
             answer = ""
+            answer_silent = False
             with task_lock:
                 if run.cancelled:
                     print(f"[automation] {task.id} cancelled before start", flush=True)
@@ -669,6 +678,7 @@ class DesktopController(QObject):
                     agent.request_cancel()
                 try:
                     answer = agent.run(task.prompt)
+                    answer_silent = bool(getattr(agent, "last_answer_silent", False))
                 except TaskCancelled:
                     cancelled = True
                     answer = ""
@@ -689,7 +699,7 @@ class DesktopController(QObject):
                 return
             print(f"[automation] {task.title}: {answer}", flush=True)
             self.bridge.notification.emit(f"{task.title}: {answer}"[:300])
-            if task.speak and answer:
+            if task.speak and answer and not answer_silent:
                 try:
                     service = getattr(self, "service", None)
                     spoke = False
@@ -1639,7 +1649,7 @@ def _ensure_stdio(root: Path) -> None:
         return
     log_dir = root / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    stream = open(log_dir / "desktop.log", "a", encoding="utf-8", buffering=1)
+    stream = BoundedLogStream(log_dir / "desktop.log", DEFAULT_MAX_LOG_LINES)
     if sys.stdout is None:
         sys.stdout = stream
     if sys.stderr is None:

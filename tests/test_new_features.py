@@ -682,7 +682,8 @@ def test_update_helper_uses_no_window_and_wait_for_exit(tmp_path: Path, monkeypa
     installer.write_bytes(b"MZ")
     helper = updater.write_update_helper(tmp_path / "helper.ps1")
     text = helper.read_text(encoding="utf-8-sig")
-    assert "$p.WaitForExit()" in text
+    assert "$p.WaitForExit(1800000)" in text
+    assert "installer did not exit within 30 minutes" in text
     assert "Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=\"\"' -PassThru" in text
     assert "installer file is missing" in text
 

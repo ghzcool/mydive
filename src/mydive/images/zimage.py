@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..log_files import tail_lines, trim_log_file
 from .base import ImageClient, ImageGenerationResult, clamp_pixels
 from .zimage_models import (
     DEFAULT_ZIMAGE_PROFILE,
@@ -27,6 +28,7 @@ from .zimage_models import (
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _RUNTIME_FILES = ("sd-cli.exe", "sd-server.exe")
+ZIMAGE_LOG_MAX_LINES = 2000
 
 
 def bundled_runtime_candidates(root: Path | None = None) -> list[Path]:
@@ -322,7 +324,10 @@ class ZImageClient(ImageClient):
             self._unload_locked()
         paths = self._paths()
         port = self.server_port if self.server_port > 0 else _free_port()
-        log_fh = self._log_path().open("ab")
+        log_path = self._log_path()
+        if len(tail_lines(log_path, ZIMAGE_LOG_MAX_LINES + 1)) > ZIMAGE_LOG_MAX_LINES:
+            trim_log_file(log_path, ZIMAGE_LOG_MAX_LINES)
+        log_fh = log_path.open("ab")
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         log_fh.write(
             f"\n--- [{stamp}] starting sd-server for profile {self.model_profile} on port {port} ---\n".encode(
@@ -387,8 +392,7 @@ class ZImageClient(ImageClient):
 
     def _log_tail(self, lines: int = 12) -> str:
         try:
-            text = self._log_path().read_text(encoding="utf-8", errors="replace")
-            return " | ".join(line.strip() for line in text.splitlines()[-lines:] if line.strip())
+            return " | ".join(line.strip() for line in tail_lines(self._log_path(), lines) if line.strip())
         except Exception:  # noqa: BLE001
             return ""
 
@@ -694,7 +698,7 @@ class ZImageClient(ImageClient):
             try:
                 tail = " | ".join(
                     line.strip()
-                    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+                    for line in tail_lines(log_path, 8)
                     if line.strip()
                 )
             except Exception:  # noqa: BLE001

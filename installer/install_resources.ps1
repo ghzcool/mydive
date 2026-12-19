@@ -10,12 +10,18 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $script:DownloadedBytes = [int64]0
 $script:TotalBytes = [int64]0
+$script:DonePath = if ($ProgressPath) { "$ProgressPath.done" } else { "" }
 
 function Write-Log([string]$Message) {
     try {
         if ($Log) {
             $dir = Split-Path -Parent $Log
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $file = Get-Item -LiteralPath $Log -ErrorAction SilentlyContinue
+            if ($file -and $file.Length -gt 65536) {
+                $tail = @(Get-Content -LiteralPath $Log -Tail 500 -ErrorAction SilentlyContinue)
+                Set-Content -LiteralPath $Log -Value $tail -Encoding UTF8 -ErrorAction SilentlyContinue
+            }
             Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message) -Encoding UTF8
         }
     } catch { }
@@ -29,19 +35,37 @@ function Write-InstallProgress {
         [string]$ErrorText = ""
     )
     if (-not $ProgressPath) { return }
-    try {
-        $dir = Split-Path -Parent $ProgressPath
-        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        $safeLabel = ([string]$Label -replace '[^\x20-\x7E]', '?')
-        $safeError = (([string]$ErrorText -replace '[\r\n]+', ' ') -replace '[^\x20-\x7E]', '?')
-        $downMb = [int64][Math]::Floor($script:DownloadedBytes / 1MB)
-        $totalMb = [int64][Math]::Floor([Math]::Max($script:TotalBytes, $script:DownloadedBytes) / 1MB)
-        $text = "{0}`n{1}`n{2}`n{3}`n{4}`n{5}`n" -f $Percent, $downMb, $totalMb, $safeLabel, $Done, $safeError
-        $tmp = "$ProgressPath.tmp"
-        [System.IO.File]::WriteAllText($tmp, $text, [System.Text.Encoding]::ASCII)
-        if (Test-Path -LiteralPath $ProgressPath) { [System.IO.File]::Delete($ProgressPath) }
-        [System.IO.File]::Move($tmp, $ProgressPath)
-    } catch { }
+    $safeLabel = ([string]$Label -replace '[^\x20-\x7E]', '?')
+    $safeError = (([string]$ErrorText -replace '[\r\n]+', ' ') -replace '[^\x20-\x7E]', '?')
+    $downMb = [int64][Math]::Floor($script:DownloadedBytes / 1MB)
+    $totalMb = [int64][Math]::Floor([Math]::Max($script:TotalBytes, $script:DownloadedBytes) / 1MB)
+    $text = "{0}`n{1}`n{2}`n{3}`n{4}`n{5}`n" -f $Percent, $downMb, $totalMb, $safeLabel, $Done, $safeError
+    $dir = Split-Path -Parent $ProgressPath
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # Write directly with retries: a rename/delete can race with the installer reading the file.
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllText($ProgressPath, $text, [System.Text.Encoding]::ASCII)
+            return
+        } catch {
+            Start-Sleep -Milliseconds 30
+        }
+    }
+}
+
+function Write-DoneMarker {
+    param([int]$Failed = 0, [string]$ErrorText = "")
+    if (-not $script:DonePath) { return }
+    $safeError = (([string]$ErrorText -replace '[\r\n]+', ' ') -replace '[^\x20-\x7E]', '?')
+    $text = if ($Failed) { "1|$safeError" } else { "0" }
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllText($script:DonePath, $text, [System.Text.Encoding]::ASCII)
+            return
+        } catch {
+            Start-Sleep -Milliseconds 30
+        }
+    }
 }
 
 function Download-UrlToFile {
@@ -119,6 +143,7 @@ try {
     if ($Skip -eq "1") {
         Write-Log "resource download skipped by request"
         Write-InstallProgress -Percent 100 -Label "skipped" -Done 1
+        Write-DoneMarker -Failed 0
         exit 0
     }
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -288,9 +313,11 @@ try {
     Set-Content -LiteralPath (Join-Path $tmpStateDir "resources-state.json") -Value $state -Encoding UTF8
     Write-Log ("resource install finished: downloaded={0} skipped={1} bytes={2}" -f $downloaded, $skipped, $downloadedBytes)
     Write-InstallProgress -Percent 100 -Label "done" -Done 1 -ErrorText ""
+    Write-DoneMarker -Failed 0
     exit 0
 } catch {
     Write-Log ("resource install failed: {0}" -f $_.Exception.Message)
     Write-InstallProgress -Percent -1 -Label "failed" -Done 1 -ErrorText ("resource install failed: " + $_.Exception.Message)
+    Write-DoneMarker -Failed 1 -ErrorText ("resource install failed: " + $_.Exception.Message)
     exit 1
 }

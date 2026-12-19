@@ -522,10 +522,10 @@ const
 
 procedure InstallResources;
 var
-  ResultCode, Attempts, Percent, Downloaded, Total, Done: Integer;
+  ResultCode, Attempts, StaleAttempts, Percent, Downloaded, Total, Done: Integer;
   ScriptPath, DataDir, LogPath, Params, Skip, Detail, LabelText, ErrorText, LastDetail: String;
-  ProgressPath: String;
-  ProgressLines: TArrayOfString;
+  ProgressPath, DonePath, MarkText: String;
+  ProgressLines, DoneLines: TArrayOfString;
 begin
   Skip := ExpandConstant('{param:SKIPRESOURCES|0}');
   if Skip = '1' then
@@ -536,7 +536,9 @@ begin
   if not FileExists(ScriptPath) then
     Exit;
   ProgressPath := AddBackslash(DataDir) + 'logs\install-resources.progress';
+  DonePath := ProgressPath + '.done';
   DeleteFile(ProgressPath);
+  DeleteFile(DonePath);
   Params := '/NoProfile /ExecutionPolicy Bypass -File "' + ScriptPath + '" -DataDir "' + DataDir + '" -ManifestUrl "' + ResourceManifestUrl + '" -Log "' + LogPath + '" -ProgressPath "' + ProgressPath + '"';
   ResourcesProgressPage.SetText('Скачивание ресурсов', 'Подготовка к загрузке…');
   ResourcesProgressPage.SetProgress(0, 0);
@@ -551,23 +553,19 @@ begin
       Done := 1;
     end;
     Attempts := 0;
-    while (Done = 0) and (Attempts < 80000) do
+    StaleAttempts := 0;
+    while (Done = 0) and (Attempts < 80000) and (StaleAttempts < 3000) do
     begin
       if FileExists(ProgressPath) then
       begin
         if LoadStringsFromFile(ProgressPath, ProgressLines) then
         begin
-          if GetArrayLength(ProgressLines) >= 5 then
+          if GetArrayLength(ProgressLines) >= 4 then
           begin
             Percent := StrToIntDef(Trim(ProgressLines[0]), -1);
             Downloaded := StrToIntDef(Trim(ProgressLines[1]), 0);
             Total := StrToIntDef(Trim(ProgressLines[2]), 0);
             LabelText := Trim(ProgressLines[3]);
-            Done := StrToIntDef(Trim(ProgressLines[4]), 0);
-            if GetArrayLength(ProgressLines) >= 6 then
-              ErrorText := Trim(ProgressLines[5])
-            else
-              ErrorText := '';
             if (Percent >= 0) and (Total > 0) then
               ResourcesProgressPage.SetProgress(Percent, 100)
             else
@@ -583,7 +581,22 @@ begin
             begin
               ResourcesProgressPage.SetText('Скачивание ресурсов', Detail);
               LastDetail := Detail;
+              StaleAttempts := 0;
             end;
+          end;
+        end;
+      end;
+      if FileExists(DonePath) then
+      begin
+        Done := 1;
+        ErrorText := '';
+        if LoadStringsFromFile(DonePath, DoneLines) then
+        begin
+          if GetArrayLength(DoneLines) >= 1 then
+          begin
+            MarkText := Trim(DoneLines[0]);
+            if Copy(MarkText, 1, 2) = '1|' then
+              ErrorText := Trim(Copy(MarkText, 3, Length(MarkText)));
           end;
         end;
       end;
@@ -591,6 +604,7 @@ begin
       begin
         Sleep(200);
         Attempts := Attempts + 1;
+        StaleAttempts := StaleAttempts + 1;
       end;
     end;
     if Done = 0 then

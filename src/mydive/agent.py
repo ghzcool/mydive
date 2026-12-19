@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # sessions, and the main prompt lists them so the model knows what to delegate.
 MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
     "child_sessions",
+    "silent",
     "system",
     "overlay",
     "notify",
@@ -94,6 +95,30 @@ def main_session_tool_prompt() -> str:
         "child_sessions.tools."
     )
     lines.append(
+        "When delegating, keep `task` concise and task-specific: state the goal and only the "
+        "essential constraints/desired output. Do NOT paste memory/skills entries, tool "
+        "descriptions, or exact step-by-step instructions/code into `task` — the child sees the "
+        "system prompt, Saved memory, learned skills and its allocated tool descriptions itself. "
+        "Use `context` only for extra task-specific facts not already in memory/prompt. Keep child "
+        "reports concise too (only new results/blockers, no obvious or already-known details)."
+    )
+    lines.append(
+        "Never allocate main-only/interactive tools to children: `ask_user`, `announce`, `speak`, "
+        "`notify`, `emergency`, `silent` and `child_sessions` are forbidden in child sessions; "
+        "children cannot speak to or ask the user anything. Children always have `parent_session` "
+        "to communicate with you in both directions: they can ask questions/confirmation requests "
+        "and WAIT for your reply, send you updates, and receive your messages."
+    )
+    lines.append(
+        "Child questions and confirmation requests arrive as `[Child session question]` / "
+        "`[Child session confirmation request]` parent turns while the child is blocked waiting: "
+        "reply immediately with `child_sessions` action='reply' (request_id and/or session_id plus "
+        "message); if the decision needs the user, call `ask_user` first and then reply with the "
+        "user's answer. `[Child session message]` is a non-blocking update; redirect/answer with "
+        "`child_sessions` action='send' session_id=... message=... only if needed, otherwise use "
+        "`silent`/an empty answer."
+    )
+    lines.append(
         "You have no action-count cap; keep calling your available tools as needed when a task "
         "truly needs them, but delegate unavailable-tool/multi-step work to child sessions. "
         "Memory requests are one-step actions: call `memory` action='save' directly."
@@ -112,31 +137,33 @@ Operating rules:
 - Input = mouse/keyboard: use one `input_queue` call for multi-step sequences (click/hotkey/type/press/drag/scroll/wait); single mouse/keyboard calls only for isolated actions after a fresh screenshot.
 - YouTube: "latest/last video from <channel>" -> `browser` target="user" `youtube_latest`; topic search -> `youtube_search` then `youtube_play`; "like and close" -> `like` then `close`.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
-- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save call (and do not list first unless asked to check); list/search/delete/replace/clear by id, index or content (batch operations supported); duplicates merge on save.
+- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save; list/search/delete/replace/clear by id/index/content; duplicates merge.
 - General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply "Learned general skills" section; list/search/delete/replace/batch; duplicates merge.
-- File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs (`list_dir` details with sizes/encodings, `file_info`, read/write/edit/search).
-- `shell`: PowerShell default, UTF-8, truncation notice; `background=true` jobs with status/read_log(tail/filter)/stop. Use `logs` (name/tail/filter); `windows` filter/geometry/move/resize/batch; screenshot/screenshot_area `window`; `screenshot_batch`/`screenshot_burst`.
-- Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes` (list/close hung), `notify` (desktop toast), `window_input` (background input to a window), `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks, wait=true).
+- File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs.
+- `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
+- Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes`, `notify`, `window_input`, `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks) + send/reply.
 - Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
-- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) must be delegated immediately as your FIRST tool call: `child_sessions` action="start" with `task`, needed `tools`, stable domain `role` (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed screenshot/mouse/keyboard/input_queue/windows tools). For parallel children use one `child_sessions` action="batch" with `tasks=[...]` and `notify_parent=true` — it starts all tasks and returns immediately; never wait/poll (there is no blocking wait action). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; then briefly say work started and end the turn (child reports arrive later as new parent turns).
-- Child reports: `[Child session report]` arrives as a new parent turn; decide whether it adds new user-facing info — if duplicate or nothing to add, finish with an empty string (no text at all; never write words like "пусто" or "empty"); otherwise report briefly.
-- Spoken progress: for tasks you do directly, before any multi-step or time-consuming task call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…»); when delegating, start the child first and briefly announce/confirm that work started; keep updates brief.
+- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) — delegate immediately as your FIRST tool call: child_sessions action="start" with task, needed tools and stable domain role (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed tools). Parallel children: non-blocking batch tasks=[...] (no wait action). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; briefly say work started and end the turn.
+- Child reports arrive as new parent turns; decide if they add new user-facing info. For duplicates/nothing new, call `silent` or prefix the final answer with [silent] (or use an empty string; never write placeholder words like "empty" or "nothing"); otherwise report briefly.
+- Child questions/confirmation requests arrive as `[Child session question]` / `[Child session confirmation request]` parent turns while the child waits: reply immediately with `child_sessions` action='reply' (request_id or session_id + message); use `ask_user` first if the user must decide. `[Child session message]` updates are non-blocking; answer with action='send' only if needed.
+- No-voice flag: to keep a final answer unvoiced (duplicate/no-new-info child reports, internal acks), call `silent` or prefix the answer with [silent]; text stays in logs/context, TTS is skipped. Never use it when the user needs a spoken reply.
+- Spoken progress: for direct tasks, before any multi-step or time-consuming task call `announce` with a short sentence in the user's language saying what you are about to do; when delegating, start the child first and confirm briefly in the final answer.
 - Follow the "Saved memory" section exactly; if asked for a female persona/feminine forms, consistently use matching Russian gender endings (e.g. «я запомнила», «я рада», «готова»).
-- Use `settings` immediately for voice changes (TTS provider/voice, pauses, wake phrase, models, context limits) and confirm briefly.
-- Screenshot only when needed, fresh before unsure clicks; the resized frame has a coordinate grid whose top/bottom/left/right labels are SCREEN pixels (auto step ~40-60 image px; `grid` defaults on, `crosshair=true` optional). Read the label number from the grid and pass it directly to `mouse`/`input_queue` as x/y screen pixels — no multiplication by scale, no offset math, no `coordinate_space` (removed; all tools use screen pixels).
+- Use `settings` immediately for voice changes (TTS, pauses, wake phrase, models, context) and confirm briefly.
+- Screenshot only when needed, fresh before unsure clicks; grid labels are SCREEN pixels (auto step ~40–60 image px; `crosshair=true` optional). Pass label numbers directly to `mouse`/`input_queue` as x/y screen pixels — no scale/offset math or coordinate_space.
 - Tiny text or exact click target: `screenshot_area(x,y,width,height)` is native 1:1 with edge labels already in screen pixels (`origin + image`), or `window` for a full window; read the label and click directly.
 - {image_rule}
-- `overlay`: text/image/video/web blocks by id; groups + show_group/hide_group; video/web/scroll/batch actions; text `auto_height` fits content height and `anchor` pins to top-left/top-right/bottom-left/bottom-right of `monitor` with `margin`; blocks persist.
+- `overlay`: text/image/video/web blocks by id; groups/show_group/hide_group; video/web/scroll/batch; `auto_height` fits content; `anchor` pins to a monitor corner with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
-- `child_sessions`: starts reuse idle children with same role+tools; tool replies compact (id/state/reused; no task history); actions start/batch/list/list_active/status/cancel/cancel_all/delete/clear (no blocking wait action — batch returns immediately and reports arrive as separate parent events). When `[Child session report]` arrives, voice only if it adds new user-facing info — if duplicate or nothing to add, finish with an empty string (no text at all; never write words like "пусто" or "empty"); never repeat or overlap speech.
-- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; globally serialized, duplicate text skipped; action='status' reports is_speaking/current_text/queue_length/remaining_s, wait=false skips when busy; finish with empty final answer if nothing extra should be voiced.
+- `child_sessions`: reuses idle children with the same role+tools (compact replies: id/state/reused, no history); actions start/batch/list/list_active/status/send/reply/cancel/cancel_all/delete/clear (no blocking wait; batch returns immediately and reports arrive as parent events). Keep child `task` concise: no memory/skills copies, tool descriptions or exact steps (the child sees them itself); reports concise with only new results/blockers. Children use `parent_session` to ask you and wait; answer `[Child session question]`/`[Child session confirmation request]` immediately with `child_sessions` action='reply' (ask_user first if needed); `[Child session message]` needs action='send' only if new instructions are needed. When `[Child session report]` arrives, voice only if it adds new user-facing info — else call `silent` or finish with an empty string (never placeholder words like "empty"); never repeat or overlap speech.
+- `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; serialized, duplicate skipped; action='status' reports speech state; finish with empty answer if nothing extra to voice.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.
 - `sync`: memory/skills sync status/now/push.
 - Emergency: for «аварийная остановка/выключение/перезагрузка» or a critical situation call `emergency` (stop_all/shutdown/restart); announce briefly before shutdown/restart.
 - After acting, verify the result when practical (a fresh screenshot or tool output) before claiming success.
 - Do not invent actions or results. If a tool fails, adapt or briefly report the problem.
 - Coding: delegate to child_sessions tools=["opencode"], role="coding"; child uses opencode instead of GUI edits; pass meaningful project_dir (new -> new folder; follow-ups -> same folder).
-- Long software tasks: delegated child uses `opencode` action="start" (user is notified on finish); action="run" only for quick tasks needing an immediate result.
+- Long software tasks: delegated child uses `opencode` action="start"; action="run" only for quick tasks needing an immediate result.
 - Dangerous shell commands may require user confirmation; if refused, do not try to bypass it.
 
 """
@@ -236,6 +263,7 @@ class Agent:
         self.on_compaction = on_compaction
         self._compacted_summary = ""
         self.last_context_tokens = 0
+        self.last_answer_silent = False
         self._last_llm_usage: dict[str, Any] = {}
         self._context_memory_items: list[str] = []
         self._context_skills_items: list[str] = []
@@ -251,6 +279,7 @@ class Agent:
         self._idle_compaction_thread: threading.Thread | None = None
         self._closed = False
         self._inbox: list[tuple[bool, str]] = []
+        self._external_inbox: list[tuple[bool, str, str]] = []
         self._inbox_lock = threading.Lock()
         self.session_path = Path(session_path).expanduser() if session_path else None
         self.messages: list[dict[str, Any]] = []
@@ -347,10 +376,33 @@ class Agent:
         if interrupt:
             self._interrupt_event.set()
 
+    def inject_external_message(
+        self,
+        text: str,
+        *,
+        source: str = "parent",
+        interrupt: bool = False,
+    ) -> None:
+        """Deliver a message from another session (for example the parent session).
+
+        Unlike user supplement messages, external messages survive ``_clear_control`` so a
+        message arriving just before a run starts is still delivered in that run.
+        """
+        content = str(text or "").strip()
+        if not content:
+            return
+        with self._inbox_lock:
+            self._external_inbox.append((bool(interrupt), str(source or "parent"), content))
+        if interrupt:
+            self._interrupt_event.set()
+
     def _drain_inbox(self) -> int:
         with self._inbox_lock:
             pending = list(self._inbox)
             self._inbox.clear()
+            external = list(self._external_inbox)
+            self._external_inbox.clear()
+        count = 0
         for interrupt, text in pending:
             if interrupt:
                 content = (
@@ -363,11 +415,26 @@ class Agent:
                     "Incorporate it into the current work without restarting: " + text
                 )
             self.messages.append({"role": "user", "content": content})
-        return len(pending)
+            count += 1
+        for interrupt, source, text in external:
+            label = "main (parent) session" if source == "parent" else f"{source} session"
+            if interrupt:
+                content = (
+                    f"The {label} interrupted the current attempt with a correction/instruction. "
+                    "Stop the previous variant and follow this instead: " + text
+                )
+            else:
+                content = (
+                    f"Message from the {label} received while you are working. "
+                    "Incorporate it into the current task without restarting: " + text
+                )
+            self.messages.append({"role": "user", "content": content})
+            count += 1
+        return count
 
     def _inbox_pending(self) -> bool:
         with self._inbox_lock:
-            return bool(self._inbox)
+            return bool(self._inbox or self._external_inbox)
 
     def _clear_control(self) -> None:
         self._cancel_event.clear()
@@ -819,6 +886,8 @@ class Agent:
         with self._run_lock:
             self._bump_state_epoch()
             self._clear_control()
+            with self._inbox_lock:
+                self._external_inbox.clear()
             self._compacted_summary = ""
             self._pending_compaction = False
             self.messages = []
@@ -928,6 +997,8 @@ class Agent:
                 self._schedule_idle_compaction()
 
     def _run_impl(self, user_text: str) -> str:
+        self.last_answer_silent = False
+        self._reset_silence_tool()
         self._clear_control()
         self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_text})
@@ -1033,19 +1104,58 @@ class Agent:
             if interrupted:
                 continue
 
+        self.last_answer_silent = self._consume_silence_tool()
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})
         self._note_context_usage()
         self.save_session()
         return fallback
 
+    def _reset_silence_tool(self) -> None:
+        tool = self.registry.get("silent")
+        reset = getattr(tool, "reset", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _consume_silence_tool(self) -> bool:
+        tool = self.registry.get("silent")
+        consume = getattr(tool, "consume", None)
+        if callable(consume):
+            try:
+                return bool(consume())
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    _SILENT_MARKER_RE = re.compile(
+        r"^\s*\[(?:silent|no[_ -]?voice|no[_ -]?speak)\]\s*",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_silent_marker(cls, text: str) -> tuple[str, bool]:
+        raw = str(text or "")
+        match = cls._SILENT_MARKER_RE.match(raw)
+        if match is None:
+            return raw.strip(), False
+        return raw[match.end() :].strip(), True
+
     def _finalize_answer(self, user_text: str, text: str, tools_used: list[str]) -> str:
+        tool_silent = self._consume_silence_tool()
+        text, marked_silent = self._strip_silent_marker(text)
+        silent = bool(tool_silent or marked_silent)
         if str(user_text or "").lstrip().startswith("[Child session report]") and is_silent_child_report_answer(
             text
         ):
             if text:
                 logger.info("child report answer treated as empty: %r", text)
             text = ""
+            silent = True
+        if silent:
+            self.last_answer_silent = True
         self.messages.append({"role": "assistant", "content": text})
         self._note_context_usage()
         self.save_session()

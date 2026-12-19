@@ -7,6 +7,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from .log_files import BoundedLogStream, DEFAULT_MAX_LOG_LINES
+
 APP_NAME = "MyDive"
 
 
@@ -52,7 +54,7 @@ def ensure_frozen_stdio() -> None:
         data_dir = user_data_dir()
         log_dir = data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        stream = open(log_dir / "desktop.log", "a", encoding="utf-8", buffering=1)
+        stream = BoundedLogStream(log_dir / "desktop.log", DEFAULT_MAX_LOG_LINES)
     except Exception:  # noqa: BLE001
         import io
 

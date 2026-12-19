@@ -281,6 +281,9 @@ def test_installer_resources_shows_download_progress(tmp_path: Path):
     assert "-ProgressPath" in iss
     assert "ResourcesProgressPage.SetProgress" in iss
     assert "install-resources.progress" in iss
+    assert "DonePath" in iss and ".done" in iss
+    assert "Write-DoneMarker" in ps
+    assert "WriteAllText($ProgressPath" in ps
 
 
 def test_agent_session_persists_and_restores(tmp_path: Path):

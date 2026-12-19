@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
+import time
 import traceback
 from collections import deque
 from dataclasses import dataclass, field
@@ -17,30 +19,92 @@ from .llm import create_llm
 from .memory import MemoryStore, SkillStore
 from .sync import resolve_store_paths
 from .tools import BUILTIN_TOOL_CLASSES, ToolRegistry, build_default_registry
+from .tools.parent_session import ParentSessionTool
 
-# Child sessions must never talk to or listen to the user directly.
+# Child sessions must never talk to, listen to or directly notify the user.
+# They work autonomously and report only back to the parent session.
 FORBIDDEN_CHILD_TOOLS = {
     "ask_user",
     "announce",
     "speak",
+    "notify",
+    "emergency",
+    "silent",
     "child_sessions",
 }
 
 CHILD_SYSTEM_PROMPT = """
 You are a background child worker session created by the main MyDive assistant.
 Rules for child sessions:
-- You cannot listen, speak, ask the user questions or send messages to the user. The tools
-  `ask_user`, `announce`, `speak` and `child_sessions` are unavailable to you.
+- You cannot listen, speak, ask the user questions or send messages/notifications to the user.
+  The tools `ask_user`, `announce`, `speak`, `notify`, `emergency`, `silent` and `child_sessions`
+  are unavailable to you and cannot be allocated; never try to call them.
+- You have no speech or text output visible to the user. Your only output is the final report
+  returned to the parent session when you finish; the parent decides what (if anything) to say.
+- You communicate with the main (parent) session in both directions using the `parent_session` tool:
+  * action='ask' sends a question or confirmation/permission request and WAITS for the parent's
+    reply (up to timeout_s). Use it when a decision, confirmation or clarification is needed,
+    instead of guessing, refusing silently or not waiting. If the request times out, continue with
+    the most reasonable assumption or finish with a clear blocker report.
+  * action='send' sends a concise progress update/status to the parent without waiting.
+  * Parent messages may arrive at any time while you work; follow them.
+  * If a tool needs confirmation, the runtime automatically asks the parent and waits for its
+    decision before running it.
 - Use only the tools allocated to you for this task. Work autonomously and efficiently.
 - You may be reused for similar follow-up tasks; use your earlier history when relevant, but focus on the current task.
-- If something is ambiguous, choose the most reasonable assumption and state it in your report.
-- When finished, reply with a concise factual report for the parent session: what you did,
-  concrete results (URLs, file paths, answers, numbers) and any errors or assumptions.
+- If something is ambiguous, choose the most reasonable assumption and state it in your report
+  (ask the parent first only when the choice matters or is risky).
+- When finished, reply with a concise factual report for the parent session: only what was
+  done, concrete results (URLs, file paths, answers, numbers) and real errors/assumptions/blockers.
+  Do not restate the task, obvious steps, tool descriptions, memory/skills entries or generic
+  instructions — the parent already knows them. No greetings, filler or user-facing chatter.
 - Do not address the user directly and do not produce a final conversational answer for the user;
   the parent session will decide how to report the result.
 """
 
+from .log_files import tail_lines, trim_log_file
+
 CHILD_LOG_MAX_LINES = 2000
+DEFAULT_PARENT_REQUEST_TIMEOUT_S = 300.0
+CHILD_ALLOWED_IMPLICIT_TOOLS = {"parent_session"}
+
+
+def _reply_confirms(text: str) -> bool:
+    """Interpret a parent session reply to a confirmation request."""
+    normalized = re.sub(r"[^\w\s]+", " ", str(text or "").lower(), flags=re.UNICODE)
+    tokens = [token for token in normalized.split() if token]
+    if not tokens:
+        return False
+    negatives = {
+        "no", "n", "nope", "not", "deny", "denied", "refuse", "refused", "cancel",
+        "cancelled", "canceled", "stop", "never",
+        "нет", "не", "нельзя", "запрещено", "запретил", "запретила", "запретить",
+        "отмена", "отмени", "отменено", "отклонил", "отклонила", "отклонено", "стоп",
+    }
+    positives = {
+        "yes", "y", "yeah", "yep", "ok", "okay", "sure", "allow", "allowed", "approve",
+        "approved", "confirm", "confirmed", "proceed", "go", "do",
+        "да", "ага", "угу", "ок", "окей", "можно", "разрешаю", "разрешил", "разрешила",
+        "разрешено", "подтверждаю", "подтвердил", "подтвердила", "подтверждено",
+        "согласен", "согласна", "давай", "конечно", "выполняй", "продолжай",
+    }
+    for token in tokens:
+        if token in negatives:
+            return False
+    return any(token in positives for token in tokens)
+
+
+@dataclass
+class _ParentRequest:
+    id: str
+    session_id: str
+    kind: str
+    message: str
+    event: threading.Event = field(default_factory=threading.Event)
+    reply: str = ""
+    answered: bool = False
+    cancelled: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
 
 def _now_iso() -> str:
@@ -90,6 +154,7 @@ class ChildSession:
     thread: threading.Thread | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: bool = False
+    pending_parent_messages: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.done_event.set()
@@ -189,6 +254,9 @@ class ChildSessionManager:
         self._sessions_dir = cfg.resolve_path(".mydive/child_sessions")
         self._logs_dir = cfg.resolve_path("logs/child_sessions")
         self._session_logs: dict[str, deque[str]] = {}
+        self._session_log_counts: dict[str, int] = {}
+        self._parent_requests: dict[str, _ParentRequest] = {}
+        self._parent_request_seq = 0
         self._log_lock = threading.RLock()
         self._metadata_lock = threading.Lock()
         self._load_metadata()
@@ -268,6 +336,18 @@ class ChildSessionManager:
     def _session_log_path(self, session_id: str) -> Path:
         return self._logs_dir / f"{session_id}.log"
 
+    def _ensure_log_count_locked(self, sid: str, path: Path) -> int:
+        count = self._session_log_counts.get(sid)
+        if count is not None:
+            return count
+        existing = tail_lines(path, CHILD_LOG_MAX_LINES + 1)
+        if len(existing) > CHILD_LOG_MAX_LINES:
+            count = len(trim_log_file(path, CHILD_LOG_MAX_LINES))
+        else:
+            count = len(existing)
+        self._session_log_counts[sid] = count
+        return count
+
     def _add_session_log(
         self,
         session_id: str,
@@ -287,6 +367,7 @@ class ChildSessionManager:
             if buf is None:
                 buf = deque(maxlen=CHILD_LOG_MAX_LINES)
                 self._session_logs[sid] = buf
+            count = self._ensure_log_count_locked(sid, path)
             for raw_line in text.splitlines():
                 line = raw_line.rstrip()
                 if not line.strip():
@@ -297,8 +378,15 @@ class ChildSessionManager:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with path.open("a", encoding="utf-8") as fh:
                         fh.write(stamped + "\n")
+                    count += 1
+                    if count > CHILD_LOG_MAX_LINES:
+                        kept = trim_log_file(path, CHILD_LOG_MAX_LINES)
+                        count = len(kept)
+                        buf.clear()
+                        buf.extend(kept[-CHILD_LOG_MAX_LINES:])
                 except OSError:
                     pass
+            self._session_log_counts[sid] = count
         if mirror_global:
             self.log(f"[{sid}] {text}")
 
@@ -314,13 +402,16 @@ class ChildSessionManager:
                 path = self._session_log_path(sid)
                 if path.is_file():
                     try:
-                        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[
-                            -CHILD_LOG_MAX_LINES:
-                        ]
+                        existing = tail_lines(path, CHILD_LOG_MAX_LINES + 1)
+                        if len(existing) > CHILD_LOG_MAX_LINES:
+                            lines = trim_log_file(path, CHILD_LOG_MAX_LINES)
+                        else:
+                            lines = existing[-CHILD_LOG_MAX_LINES:]
                     except OSError:
                         lines = []
                 buf = deque(lines, maxlen=CHILD_LOG_MAX_LINES)
                 self._session_logs[sid] = buf
+                self._session_log_counts[sid] = len(lines)
             return list(buf)
 
     def clear_session_log(self, session_id: str) -> None:
@@ -331,6 +422,7 @@ class ChildSessionManager:
             buf = self._session_logs.get(sid)
             if buf is not None:
                 buf.clear()
+            self._session_log_counts[sid] = 0
             try:
                 self._session_log_path(sid).write_text("", encoding="utf-8")
             except OSError:
@@ -342,6 +434,7 @@ class ChildSessionManager:
             return
         with self._log_lock:
             self._session_logs.pop(sid, None)
+            self._session_log_counts.pop(sid, None)
             if remove_file:
                 try:
                     self._session_log_path(sid).unlink(missing_ok=True)
@@ -379,7 +472,11 @@ class ChildSessionManager:
             raise ValueError(
                 "child sessions cannot use interactive/user-facing tools: " + ", ".join(forbidden)
             )
-        unknown = [name for name in tools if name not in BUILTIN_TOOL_CLASSES]
+        unknown = [
+            name
+            for name in tools
+            if name not in BUILTIN_TOOL_CLASSES and name not in CHILD_ALLOWED_IMPLICIT_TOOLS
+        ]
         if unknown:
             raise ValueError(
                 "unknown tool(s) for child session: "
@@ -394,11 +491,18 @@ class ChildSessionManager:
     def _build_agent(self, session: ChildSession) -> Agent:
         cfg = self.cfg
         llm = create_llm(cfg)
-        only = {name for name in session.allowed_tools if name not in FORBIDDEN_CHILD_TOOLS}
+        only = {
+            name
+            for name in session.allowed_tools
+            if name not in FORBIDDEN_CHILD_TOOLS and name not in CHILD_ALLOWED_IMPLICIT_TOOLS
+        }
         registry = build_default_registry(
             cfg,
             overlay=self.overlay,
             only=only,
+        )
+        registry.register(
+            ParentSessionTool({"_manager": self, "_session_id": session.id})
         )
         context_limit = int(cfg.get("llm.context_window_tokens", 1000000))
         compact_ratio = float(cfg.get("llm.compact_at_ratio", 0.7))
@@ -494,7 +598,7 @@ class ChildSessionManager:
             registry,
             max_steps=int(cfg.get("llm.max_steps", 200)),
             system_prompt=system_prompt,
-            confirm=lambda _reason: False,
+            confirm=lambda reason: self._confirm_child_action(session, reason),
             on_tool_call=on_tool_call,
             on_tool_result=on_tool_result,
             on_progress=on_progress,
@@ -547,11 +651,293 @@ class ChildSessionManager:
                 if final_state:
                     info["state"] = final_state
                     info["running"] = final_state == "running"
+                info["kind"] = "report"
                 self.on_report(text, info)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"[{session.id}] report callback failed: {type(exc).__name__}: {exc}")
         else:
             print(f"[child] {text}", flush=True)
+
+    # --- two-way parent <-> child communication ------------------------
+    def _next_parent_request_id_locked(self) -> str:
+        self._parent_request_seq += 1
+        return f"parent-req-{self._parent_request_seq}"
+
+    def _cancel_parent_requests_locked(self, session_id: str | None = None) -> None:
+        for request in list(self._parent_requests.values()):
+            if session_id is not None and request.session_id != session_id:
+                continue
+            if not request.answered:
+                request.cancelled = True
+            request.event.set()
+
+    def _format_parent_question(
+        self,
+        session: ChildSession,
+        request: _ParentRequest,
+        timeout_s: float,
+    ) -> str:
+        if request.kind == "confirmation_request":
+            header = "[Child session confirmation request]"
+            instruction = (
+                "The child is blocked waiting for your confirmation decision. Reply using "
+                f"child_sessions action=\"reply\" request_id=\"{request.id}\" "
+                f"(or session_id=\"{session.id}\") with message starting with yes/да to allow or "
+                "no/нет to refuse. If user confirmation is needed, ask the user with ask_user first, "
+                "then send their answer. Do not finish your turn without replying via child_sessions."
+            )
+        else:
+            header = "[Child session question]"
+            instruction = (
+                "The child is blocked waiting for your answer. Reply using "
+                f"child_sessions action=\"reply\" request_id=\"{request.id}\" "
+                f"(or session_id=\"{session.id}\") with message=\"...\". If the answer requires user "
+                "input/confirmation, ask the user with ask_user first, then reply to the child. "
+                "Do not finish your turn without replying via child_sessions."
+            )
+        lines = [
+            header,
+            f"Session: {session.name} ({session.id}); role: {session.role or 'general'}",
+            f"Request: {request.id}",
+            f"Task: {session.current_task or session.last_task}",
+            f"From child:\n{request.message}",
+            instruction,
+            f"The child waits up to {int(timeout_s)}s; if it times out, it continues without your reply.",
+        ]
+        return "\n".join(lines)
+
+    def _format_parent_update(self, session: ChildSession, message: str) -> str:
+        lines = [
+            "[Child session message]",
+            f"Session: {session.name} ({session.id}); role: {session.role or 'general'}",
+            f"Task: {session.current_task or session.last_task}",
+            f"From child:\n{message}",
+            (
+                "The child sent this update without waiting for a reply. If it needs new instructions "
+                f"or an answer, send them with child_sessions action=\"send\" session_id=\"{session.id}\" "
+                "message=\"...\". If no user-facing update is needed, do not voice anything (use `silent` "
+                "or finish with an empty answer)."
+            ),
+        ]
+        return "\n".join(lines)
+
+    def _deliver_parent_event(
+        self,
+        session: ChildSession,
+        text: str,
+        *,
+        kind: str,
+        request_id: str = "",
+    ) -> None:
+        preview = " ".join(text.split())[:200]
+        self.log(f"[{session.id}] {kind}: {preview}")
+        if kind == "message":
+            self._add_session_log(session.id, f"[parent] sent message to parent")
+        else:
+            self._add_session_log(session.id, f"[parent] {kind} ({request_id})")
+        if self.on_report is not None:
+            try:
+                info = session.info()
+                info["kind"] = kind
+                if request_id:
+                    info["request_id"] = request_id
+                self.on_report(text, info)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[{session.id}] parent event callback failed: {type(exc).__name__}: {exc}")
+        else:
+            print(f"[child] {text}", flush=True)
+
+    def request_parent(
+        self,
+        session_id: str,
+        message: str,
+        *,
+        kind: str = "question",
+        timeout_s: float = DEFAULT_PARENT_REQUEST_TIMEOUT_S,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Send a question/confirmation request to the parent session and wait for its reply."""
+        sid = str(session_id or "").strip()
+        text = str(message or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        if not text:
+            raise ValueError("message must not be empty")
+        timeout = max(1.0, float(timeout_s))
+        with self._lock:
+            if self._closed:
+                return {"status": "cancelled", "request_id": "", "session_id": sid, "reply": ""}
+            session = self._sessions.get(sid)
+            if session is None:
+                raise ValueError(f"child session '{sid}' not found")
+            request = _ParentRequest(
+                id=self._next_parent_request_id_locked(),
+                session_id=sid,
+                kind=str(kind or "question"),
+                message=text,
+            )
+            self._parent_requests[request.id] = request
+        try:
+            event_text = self._format_parent_question(session, request, timeout)
+            self._deliver_parent_event(
+                session,
+                event_text,
+                kind=request.kind,
+                request_id=request.id,
+            )
+            status = "timeout"
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    status = "cancelled"
+                    break
+                remaining = timeout - (time.monotonic() - request.created_at)
+                if remaining <= 0:
+                    status = "timeout"
+                    break
+                if request.event.wait(min(0.05, remaining)):
+                    with self._lock:
+                        if request.answered:
+                            status = "replied"
+                        elif request.cancelled:
+                            status = "cancelled"
+                        else:
+                            status = "timeout"
+                    break
+        finally:
+            with self._lock:
+                self._parent_requests.pop(request.id, None)
+        reply = request.reply if status == "replied" else ""
+        if status == "replied":
+            self._add_session_log(sid, f"[parent] reply ({request.id}): {reply[:500]}")
+        elif status == "timeout":
+            self._add_session_log(
+                sid, f"[parent] request {request.id} timed out after {int(timeout)}s"
+            )
+        elif status == "cancelled":
+            self._add_session_log(sid, f"[parent] request {request.id} cancelled")
+        return {
+            "status": status,
+            "request_id": request.id,
+            "session_id": sid,
+            "reply": reply,
+        }
+
+    def notify_parent(self, session_id: str, message: str) -> dict[str, Any]:
+        """Send a non-blocking update/message from a child session to the parent session."""
+        sid = str(session_id or "").strip()
+        text = str(message or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        if not text:
+            raise ValueError("message must not be empty")
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"child session '{sid}' not found")
+        self._deliver_parent_event(
+            session,
+            self._format_parent_update(session, text),
+            kind="message",
+        )
+        return {"status": "sent", "session_id": sid}
+
+    def send_to_child(
+        self,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+        message: str = "",
+        interrupt: bool = False,
+    ) -> dict[str, Any]:
+        """Answer a waiting parent request or send a message from the parent to a child session."""
+        sid = str(session_id or "").strip()
+        rid = str(request_id or "").strip()
+        text = str(message or "").strip()
+        if not text:
+            raise ValueError("message must not be empty")
+        if not sid and not rid:
+            raise ValueError("session_id or request_id is required")
+        fulfilled: _ParentRequest | None = None
+        mode = ""
+        state = ""
+        with self._lock:
+            request: _ParentRequest | None = None
+            if rid:
+                request = self._parent_requests.get(rid)
+                if request is None or request.answered or request.cancelled:
+                    raise ValueError(f"parent request '{rid}' not found or already answered")
+                if sid and sid != request.session_id:
+                    raise ValueError("session_id does not match request_id")
+                sid = request.session_id
+            else:
+                session = self._sessions.get(sid)
+                if session is None:
+                    raise ValueError(f"child session '{sid}' not found")
+                candidates = [
+                    pending
+                    for pending in self._parent_requests.values()
+                    if pending.session_id == sid and not pending.answered and not pending.cancelled
+                ]
+                if candidates:
+                    request = max(candidates, key=lambda item: item.created_at)
+            if request is not None:
+                session = self._sessions.get(request.session_id)
+                if session is None:
+                    raise ValueError(f"child session '{request.session_id}' not found")
+                request.reply = text
+                request.answered = True
+                request.event.set()
+                fulfilled = request
+            else:
+                session = self._sessions.get(sid)
+                if session is None:
+                    raise ValueError(f"child session '{sid}' not found")
+                agent = session.agent
+                if agent is not None and hasattr(agent, "inject_external_message"):
+                    agent.inject_external_message(text, source="parent", interrupt=bool(interrupt))
+                    mode = "delivered"
+                else:
+                    session.pending_parent_messages.append(text)
+                    mode = "queued"
+                state = session.state
+        if fulfilled is not None:
+            self._add_session_log(
+                fulfilled.session_id,
+                f"[parent] reply ({fulfilled.id}): {text[:500]}",
+            )
+            self.log(f"[{fulfilled.session_id}] reply sent to parent request {fulfilled.id}")
+            return {
+                "delivered": True,
+                "session_id": fulfilled.session_id,
+                "request_id": fulfilled.id,
+                "mode": "reply",
+            }
+        self._add_session_log(sid, f"[parent] message: {text[:500]}")
+        self.log(f"[{sid}] parent message {mode}")
+        return {
+            "delivered": True,
+            "session_id": sid,
+            "mode": mode,
+            "state": state,
+        }
+
+    def _confirm_child_action(self, session: ChildSession, reason: str) -> bool:
+        timeout = float(
+            self.cfg.get("child_sessions.confirm_timeout_s", DEFAULT_PARENT_REQUEST_TIMEOUT_S)
+            or DEFAULT_PARENT_REQUEST_TIMEOUT_S
+        )
+        result = self.request_parent(
+            session.id,
+            (
+                f"Confirmation required before proceeding: {reason}\n"
+                "Reply with yes/да to allow this action or no/нет to refuse it."
+            ),
+            kind="confirmation_request",
+            timeout_s=timeout,
+        )
+        if result.get("status") != "replied":
+            return False
+        return _reply_confirms(str(result.get("reply") or ""))
 
     # --- public API ----------------------------------------------------
     def start_task(
@@ -635,6 +1021,14 @@ class ChildSessionManager:
                     agent = self._build_agent(session)
                     with self._lock:
                         session.agent = agent
+                with self._lock:
+                    queued_parent = list(session.pending_parent_messages)
+                    session.pending_parent_messages.clear()
+                for queued_text in queued_parent:
+                    try:
+                        agent.inject_external_message(queued_text, source="parent")
+                    except Exception:  # noqa: BLE001
+                        pass
                 if session.cancel_requested:
                     raise TaskCancelled()
                 answer = agent.run(prompt)
@@ -690,6 +1084,7 @@ class ChildSessionManager:
                 with self._lock:
                     session.phase = ""
                     session.current_tool = ""
+                    self._cancel_parent_requests_locked(session.id)
                 if notify_parent:
                     report = self._format_parent_report(
                         session, status=status, result=result_text, error=error_text
@@ -861,6 +1256,7 @@ class ChildSessionManager:
             running = session.state == "running"
             if running:
                 session.cancel_requested = True
+                self._cancel_parent_requests_locked(sid)
             agent = session.agent if running else None
         if agent is not None and hasattr(agent, "request_cancel"):
             try:
@@ -953,6 +1349,7 @@ class ChildSessionManager:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._cancel_parent_requests_locked(None)
             agents = [s.agent for s in self._sessions.values() if s.agent is not None]
         for agent in agents:
             if hasattr(agent, "request_cancel"):

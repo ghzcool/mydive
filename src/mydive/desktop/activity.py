@@ -16,6 +16,8 @@ from pathlib import Path
 
 from typing import Any
 
+from ..log_files import tail_lines, trim_log_file
+
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -41,45 +43,85 @@ from .automation_ui import AutomationEditDialog
 from .state import display_text, state_info
 
 
+CRASH_LOG_MAX_LINES = 1000
 _CRASH_LOCK = threading.Lock()
 _CRASH_STREAM: object | None = None
 _CRASH_PATH: Path | None = None
+_CRASH_LINE_COUNT = 0
 
 
 def crash_log_path(log_dir: Path) -> Path:
     return Path(log_dir) / "crash.log"
 
 
+def _trim_crash_log_locked() -> None:
+    """Close, rewrite and reopen the crash log once it exceeds its line limit."""
+    global _CRASH_STREAM, _CRASH_LINE_COUNT
+    path = _CRASH_PATH
+    if path is None:
+        return
+    stream = _CRASH_STREAM
+    _CRASH_STREAM = None
+    if stream is not None:
+        try:
+            stream.close()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+    kept = trim_log_file(path, CRASH_LOG_MAX_LINES)
+    try:
+        stream = open(path, "a", encoding="utf-8", buffering=1)
+        _CRASH_STREAM = stream
+        _CRASH_LINE_COUNT = len(kept)
+        try:
+            faulthandler.enable(file=stream, all_threads=True)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        _CRASH_STREAM = None
+        _CRASH_LINE_COUNT = len(kept)
+
+
 def write_crash_log(text: str) -> None:
     """Append a diagnostic line to logs/crash.log (safe to call from any thread/signal handler)."""
-    global _CRASH_STREAM
+    global _CRASH_STREAM, _CRASH_LINE_COUNT
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = f"{stamp} {str(text).rstrip()}\n"
     with _CRASH_LOCK:
         stream = _CRASH_STREAM
+        wrote = False
         if stream is not None:
             try:
-                stream.write(f"{stamp} {text.rstrip()}\n")
-                stream.flush()
-                return
+                stream.write(entry)  # type: ignore[attr-defined]
+                stream.flush()  # type: ignore[attr-defined]
+                wrote = True
             except Exception:  # noqa: BLE001
                 pass
-        if _CRASH_PATH is not None:
+        if not wrote and _CRASH_PATH is not None:
             try:
                 _CRASH_PATH.parent.mkdir(parents=True, exist_ok=True)
                 with _CRASH_PATH.open("a", encoding="utf-8") as fh:
-                    fh.write(f"{stamp} {text.rstrip()}\n")
+                    fh.write(entry)
+                wrote = True
             except Exception:  # noqa: BLE001
                 pass
+        if wrote and _CRASH_PATH is not None:
+            _CRASH_LINE_COUNT += entry.count("\n")
+            if _CRASH_LINE_COUNT > CRASH_LOG_MAX_LINES:
+                _trim_crash_log_locked()
 
 
 def install_crash_logging(log_dir: Path) -> Path:
     """Enable faulthandler + global unhandled-exception hooks writing to logs/crash.log."""
-    global _CRASH_STREAM, _CRASH_PATH
+    global _CRASH_STREAM, _CRASH_PATH, _CRASH_LINE_COUNT
     path = crash_log_path(log_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing = tail_lines(path, CRASH_LOG_MAX_LINES + 1)
+    if len(existing) > CRASH_LOG_MAX_LINES:
+        existing = trim_log_file(path, CRASH_LOG_MAX_LINES)
     _CRASH_PATH = path
     stream = open(path, "a", encoding="utf-8", buffering=1)
     _CRASH_STREAM = stream
+    _CRASH_LINE_COUNT = len(existing)
     try:
         faulthandler.enable(file=stream, all_threads=True)
     except Exception:  # noqa: BLE001
@@ -144,15 +186,44 @@ class ActivityLog(QObject):
 
     def __init__(self, file_path: Path | None = None, max_lines: int = 3000, parent: QObject | None = None):
         super().__init__(parent)
-        self._lines: deque[str] = deque(maxlen=max_lines)
+        self._max_lines = max(1, int(max_lines))
+        self._lines: deque[str] = deque(maxlen=self._max_lines)
         self._lock = threading.Lock()
+        self._file_line_count = 0
         self._file_path = Path(file_path) if file_path else None
         if self._file_path is not None and self._file_path.is_file():
             try:
-                tail = self._file_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-                self._lines.extend(tail)
+                existing = self._file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(existing) > self._max_lines:
+                    # Keep the file bounded so startup/reload never has to parse an unbounded log.
+                    tail = existing[-self._max_lines :]
+                    self._write_lines_locked(tail)
+                    existing = tail
+                self._lines.extend(existing[-self._max_lines :])
+                self._file_line_count = len(existing)
             except OSError:
                 pass
+
+    def _write_lines_locked(self, lines: list[str]) -> None:
+        if self._file_path is None:
+            return
+        self._file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._file_path.with_name(self._file_path.name + ".tmp")
+        payload = "\n".join(lines)
+        if payload:
+            payload += "\n"
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, self._file_path)
+
+    def _trim_file_locked(self) -> None:
+        """Keep the on-disk log bounded; trim to half the limit to amortize rewrites."""
+        keep = max(1, self._max_lines // 2)
+        tail = list(self._lines)[-keep:]
+        try:
+            self._write_lines_locked(tail)
+            self._file_line_count = len(tail)
+        except OSError:
+            pass
 
     def add(self, text: str) -> None:
         line = str(text).rstrip("\r\n")
@@ -166,6 +237,9 @@ class ActivityLog(QObject):
                     self._file_path.parent.mkdir(parents=True, exist_ok=True)
                     with self._file_path.open("a", encoding="utf-8") as fh:
                         fh.write(stamped + "\n")
+                    self._file_line_count += 1
+                    if self._file_line_count > self._max_lines:
+                        self._trim_file_locked()
                 except OSError:
                     pass
         self.line_added.emit(stamped)
@@ -186,6 +260,7 @@ class ActivityLog(QObject):
                 try:
                     self._file_path.parent.mkdir(parents=True, exist_ok=True)
                     self._file_path.write_text("", encoding="utf-8")
+                    self._file_line_count = 0
                 except OSError:
                     pass
 

@@ -250,6 +250,11 @@ function Write-Log([string]$Message) {
     try {
         $dir = Split-Path -Parent $Log
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $file = Get-Item -LiteralPath $Log -ErrorAction SilentlyContinue
+        if ($file -and $file.Length -gt 65536) {
+            $tail = @(Get-Content -LiteralPath $Log -Tail 500 -ErrorAction SilentlyContinue)
+            Set-Content -LiteralPath $Log -Value $tail -Encoding UTF8 -ErrorAction SilentlyContinue
+        }
         Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message) -Encoding UTF8
     } catch { }
 }
@@ -280,8 +285,12 @@ try {
 Write-Log "running installer silently"
 try {
     $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=""' -PassThru
-    $p.WaitForExit()
-    Write-Log ("installer exited with code {0}" -f $p.ExitCode)
+    if (-not $p.WaitForExit(1800000)) {
+        Write-Log "installer did not exit within 30 minutes; terminating it"
+        try { $p.Kill() } catch { Write-Log ("installer kill failed: {0}" -f $_.Exception.Message) }
+    } else {
+        Write-Log ("installer exited with code {0}" -f $p.ExitCode)
+    }
 } catch {
     Write-Log ("installer launch failed: {0}" -f $_.Exception.Message)
 }

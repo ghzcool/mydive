@@ -5,7 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..log_files import tail_lines
 from .base import Tool, ToolResult
+
+LOG_TOOL_MAX_LINES = 5000
 
 _LOG_FILES = {
     "activity": "activity.log",
@@ -75,8 +78,11 @@ class LogsTool(Tool):
             target = self._root / "logs" / _LOG_FILES[key]
         if not target.is_file():
             raise FileNotFoundError(f"log file not found: {target}")
-        text = target.read_bytes().decode("utf-8", errors="replace")
-        lines = text.splitlines()
+        # Read only the bounded tail so very large/external logs cannot slow the app.
+        lines = tail_lines(target, LOG_TOOL_MAX_LINES + 1)
+        file_truncated = len(lines) > LOG_TOOL_MAX_LINES
+        if file_truncated:
+            lines = lines[-LOG_TOOL_MAX_LINES:]
         total = len(lines)
         if filter:
             needle = str(filter) if case_sensitive else str(filter).lower()
@@ -90,6 +96,7 @@ class LogsTool(Tool):
             f"Log: {target}",
             f"Lines: total={total}, matched={matched}, shown={len(shown)}"
             + (f", tail={tail_count}" if tail_count > 0 else ", tail=all")
+            + (f", file_truncated_to={LOG_TOOL_MAX_LINES}" if file_truncated else "")
             + (f", filter={filter!r}" if filter else ""),
         ]
         return ToolResult(text="\n".join(header + ["---"] + shown))

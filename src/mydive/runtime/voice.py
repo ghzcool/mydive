@@ -1613,10 +1613,12 @@ class VoiceAssistant:
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return True
+            answer_silent = bool(getattr(self.agent, "last_answer_silent", False))
             if is_parent_event and is_silent_child_report_answer(answer):
                 if answer:
                     print(f"[voice] ignoring placeholder child-report answer: {answer!r}", flush=True)
                 answer = ""
+                answer_silent = True
             if captured_text:
                 kind, captured_clean = self._handle_post_task_monitor_text(self.agent, captured_text)
                 if kind == "command" and captured_clean:
@@ -1631,7 +1633,12 @@ class VoiceAssistant:
                     return True
             if answer:
                 self._emit_answer(answer)
-                if self.speak_replies and self._continue():
+                if answer_silent:
+                    print(
+                        f"[voice] answer marked as not voiced (silent flag): {answer[:120]}",
+                        flush=True,
+                    )
+                elif self.speak_replies and self._continue():
                     self._set_state("speaking")
                     outcome, next_text = self._speak_interruptible(
                         answer, recent_window_s=15.0 if is_parent_event else None

@@ -29,14 +29,28 @@ class ChildSessionsTool(Tool):
         "domain role and consistent tool bundle for similar tasks: child sessions are REUSED when an "
         "idle session with the same role and tool set exists (its conversation history is kept), so "
         "similar follow-up tasks continue in the same worker; if matching session is busy or none "
-        "matches, a new child session is created. Children cannot listen to the user, ask questions, "
-        "speak to the user or create other child sessions; they work autonomously and report only back "
-        "to the parent session. After starting children, briefly tell the user work started and end "
-        "the turn; never wait or poll. Each child completion arrives later as its own "
-        "[Child session report] parent turn; decide whether it adds new user-facing "
-        "information. If the result is a duplicate or nothing needs to be voiced, finish with an "
-        "empty string (no text at all; never write words like 'пусто' or 'empty'), otherwise "
-        "briefly inform the user about the result in their language. Several children can run in "
+        "matches, a new child session is created. Keep `task` concise and task-specific; do NOT "
+        "copy memory/skills entries, tool descriptions or exact step-by-step instructions — the "
+        "child sees memory/skills, system prompt and its allocated tool descriptions itself. Put "
+        "only extra task-specific facts in `context`. Children cannot listen to the user, ask "
+        "the user questions, speak to or notify the user, or create other child sessions; instead "
+        "they can use their `parent_session` tool to ask you questions/confirmations and WAIT for "
+        "your reply, and to send you progress updates. They work autonomously and report only "
+        "back to the parent session with a concise factual report (no obvious/known details, no "
+        "user-facing chatter). After starting children, briefly tell the user work started and "
+        "end the turn; never wait or poll. Each child completion arrives later as its own "
+        "[Child session report] parent turn; decide whether it adds new user-facing information. "
+        "If the result is a duplicate or nothing needs to be voiced, call `silent` or prefix the "
+        "final answer with [silent] (or finish with an empty string; never write words like 'пусто' "
+        "or 'empty'), otherwise briefly inform the user about the result in their language. "
+        "When a child asks a question or requests confirmation, it arrives as a "
+        "[Child session question] / [Child session confirmation request] parent turn and the child "
+        "is BLOCKED waiting: reply immediately with action='reply' (request_id or session_id + "
+        "message); ask the user via ask_user first if the decision belongs to the user, then reply. "
+        "A [Child session message] event is a non-blocking update; answer/redirect it with "
+        "action='send' session_id=... message=... when needed (otherwise use `silent`/empty answer). "
+        "Use action='send' to push instructions or clarifications to a running/idle child; it is "
+        "delivered to the child's conversation automatically. Several children can run in "
         "parallel with action='batch' and tasks=[...]; batch starts all tasks immediately and "
         "returns without waiting (reports arrive later as parent events). There is no blocking "
         "wait action. Use action='list' to inspect sessions, 'status' for one session (includes "
@@ -49,12 +63,36 @@ class ChildSessionsTool(Tool):
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "batch", "list", "list_active", "status", "cancel", "cancel_all", "delete", "clear"],
-                "description": "Operation (default 'start').",
+                "enum": [
+                    "start",
+                    "batch",
+                    "list",
+                    "list_active",
+                    "status",
+                    "send",
+                    "reply",
+                    "cancel",
+                    "cancel_all",
+                    "delete",
+                    "clear",
+                ],
+                "description": "Operation (default 'start'). 'send' messages a child or answers its pending question; 'reply' answers a child question/confirmation request.",
+            },
+            "message": {
+                "type": "string",
+                "description": "For action='send'/'reply': message/answer to deliver to the child session.",
+            },
+            "request_id": {
+                "type": "string",
+                "description": "For action='reply'/'send': request id from a [Child session question]/[Child session confirmation request] event.",
+            },
+            "interrupt": {
+                "type": "boolean",
+                "description": "For action='send': also interrupt the child's current attempt before delivering the message (default false).",
             },
             "task": {
                 "type": "string",
-                "description": "Task description for the child session (required for action='start').",
+                "description": "Concise task-specific goal and essential constraints/desired result for the child (required for action='start'). Do NOT include memory/skills entries, tool descriptions, or exact step-by-step instructions — the child sees the system prompt, memory, skills and allocated tool descriptions itself.",
             },
             "tasks": {
                 "type": "array",
@@ -72,7 +110,7 @@ class ChildSessionsTool(Tool):
             "tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Tool names allocated to the child (required for start; e.g. ['browser'], ['imagegen','overlay'], ['shell']). Interactive tools ask_user/announce/speak/child_sessions are not allowed.",
+                "description": "Tool names allocated to the child (required for start; e.g. ['browser'], ['imagegen','overlay'], ['shell']). Interactive/user-facing tools ask_user/announce/speak/notify/emergency/silent/child_sessions are not allowed; every child also gets the child-only parent_session tool automatically.",
             },
             "role": {
                 "type": "string",
@@ -84,7 +122,7 @@ class ChildSessionsTool(Tool):
             },
             "context": {
                 "type": "string",
-                "description": "Optional extra context from the parent session included in the child task prompt.",
+                "description": "Optional extra task-specific facts from the parent not already in memory/prompt; do not duplicate memory/skills or tool descriptions.",
             },
             "reuse": {
                 "type": "boolean",
@@ -245,6 +283,21 @@ class ChildSessionsTool(Tool):
                     ]
             summaries = [self._session_summary(item) for item in sessions]
             return ToolResult(text=json.dumps(summaries, ensure_ascii=False, indent=2))
+        if op in {"send", "reply", "answer", "message"}:
+            message = str(kwargs.get("message") or kwargs.get("text") or "").strip()
+            if not message:
+                raise ValueError(f"message is required for action='{op}'")
+            sid = str(kwargs.get("session_id") or kwargs.get("id") or "").strip()
+            rid = str(kwargs.get("request_id") or "").strip()
+            if op in {"reply", "answer"} and not (sid or rid):
+                raise ValueError("session_id or request_id is required for action='reply'")
+            result = manager.send_to_child(
+                session_id=sid,
+                request_id=rid,
+                message=message,
+                interrupt=bool(kwargs.get("interrupt", False)),
+            )
+            return ToolResult(text=json.dumps(result, ensure_ascii=False))
         if op == "cancel_all":
             result = manager.cancel_all()
             return ToolResult(text=json.dumps(result, ensure_ascii=False))
