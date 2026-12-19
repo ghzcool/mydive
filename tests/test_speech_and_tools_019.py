@@ -226,7 +226,6 @@ def test_registry_exposes_new_tools(tmp_path):
         "batch_files",
         "screenshot_batch",
         "screenshot_burst",
-        "record_audio",
         "processes",
         "notify",
         "window_input",

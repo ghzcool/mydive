@@ -25,7 +25,7 @@ def error_hint(exc: BaseException | str, tool_name: str = "") -> str:
         return "Check permissions/close the app using the file; some actions may need running as administrator."
     if isinstance(exc, TimeoutError) or "timed out" in lower or "timeout" in lower:
         return "Increase timeout_s, use background=true/job status, or verify the target service/command is responding."
-    if "soundcard" in lower or "sounddevice" in lower or "portaudio" in lower:
+    if "sounddevice" in lower or "portaudio" in lower:
         return "Check audio dependencies/installation and the selected input/output device; try device='' or another device name."
     if "playwright" in lower or "browser" in lower and "not installed" in lower:
         return "Install browser dependencies (uv sync --extra browser) or use target='user' with the Browser Bridge extension."
@@ -44,7 +44,7 @@ def error_hint(exc: BaseException | str, tool_name: str = "") -> str:
     if "window" in lower and ("no " in lower or "could not" in lower or "not contain" in lower):
         return "Use windows action='list' to find the exact title substring, make the window visible and retry."
     if "audio device" in lower or "no audio" in lower:
-        return "Use system action='audio_devices' or record_audio with a valid device name/index."
+        return "Use system action='audio_devices' to inspect available audio devices."
     if "windows only" in lower or "implemented for windows only" in lower:
         return "This action is available on Windows only."
     if "no open tabs" in lower:

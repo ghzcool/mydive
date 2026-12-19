@@ -1753,19 +1753,6 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        mic_row = QWidget(tab)
-        mic_layout = QHBoxLayout(mic_row)
-        mic_layout.setContentsMargins(0, 0, 0, 0)
-        self._input_device = QComboBox(mic_row)
-        self._input_device.setToolTip(
-            "Системный по умолчанию автоматически подхватывает смену микрофона в Windows и подключение нового микрофона."
-        )
-        self._input_device_refresh = QPushButton("Обновить список", mic_row)
-        self._input_device_refresh.clicked.connect(lambda: self._populate_input_devices())
-        mic_layout.addWidget(self._input_device, 1)
-        mic_layout.addWidget(self._input_device_refresh)
-        self._populate_input_devices(str(self.cfg.get("audio.input_device", "") or ""))
-        form.addRow("Микрофон:", mic_row)
         self._wake_phrase = self._line(self._val("wake", "vosk", "phrase"))
         self._wake_phrase.setPlaceholderText("например: алиса")
         aliases = self._val("wake", "vosk", "aliases")
@@ -1839,14 +1826,6 @@ class SettingsDialog(QDialog):
         self._rms_threshold.setValue(float(self.cfg.get("audio.rms_threshold", 0.02)))
         form.addRow("Порог громкости микрофона:", self._rms_threshold)
         layout.addLayout(form)
-        hint = QLabel(
-            "Ассистент постоянно слушает микрофон и ждёт кодовое слово; после него записывает команду до паузы. "
-            "При выборе «Системный по умолчанию» смена микрофона в Windows и подключение нового микрофона подхватываются автоматически.",
-            tab,
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #666;")
-        layout.addWidget(hint)
         layout.addStretch(1)
         self._add_tab(tab, "Пробуждение и голос")
 
@@ -1876,6 +1855,30 @@ class SettingsDialog(QDialog):
         language_note.setWordWrap(True)
         language_note.setStyleSheet("color: #666;")
         layout.addWidget(language_note)
+
+        mic_form = QFormLayout()
+        mic_row = QWidget(tab)
+        mic_layout = QHBoxLayout(mic_row)
+        mic_layout.setContentsMargins(0, 0, 0, 0)
+        self._input_device = QComboBox(mic_row)
+        self._input_device.setToolTip(
+            "Системный по умолчанию автоматически подхватывает смену микрофона в Windows и подключение нового микрофона."
+        )
+        self._input_device_refresh = QPushButton("Обновить список", mic_row)
+        self._input_device_refresh.clicked.connect(lambda: self._populate_input_devices())
+        mic_layout.addWidget(self._input_device, 1)
+        mic_layout.addWidget(self._input_device_refresh)
+        self._populate_input_devices(str(self.cfg.get("audio.input_device", "") or ""))
+        mic_form.addRow("Микрофон:", mic_row)
+        layout.addLayout(mic_form)
+        mic_note = QLabel(
+            "Ассистент постоянно слушает выбранный микрофон и ждёт кодовое слово; после него записывает команду до паузы. "
+            "При выборе «Системный по умолчанию» смена микрофона в Windows и подключение нового микрофона подхватываются автоматически.",
+            tab,
+        )
+        mic_note.setWordWrap(True)
+        mic_note.setStyleSheet("color: #666;")
+        layout.addWidget(mic_note)
         self._autostart = QCheckBox("Запускать MyDive при входе в Windows", tab)
         try:
             self._autostart.setChecked(is_autostart_enabled())

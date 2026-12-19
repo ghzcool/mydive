@@ -12,7 +12,6 @@ from .base import ImageAttachment, Tool, ToolRegistry, ToolResult
 from .browser import BrowserTool
 from .child_sessions import ChildSessionsTool
 from .emergency import EmergencyTool
-from .audio_record import RecordAudioTool
 from .file_tools import (
     BatchFilesTool,
     EditFileTool,
@@ -80,7 +79,6 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "search_files": SearchFilesTool,
     "batch_files": BatchFilesTool,
     "logs": LogsTool,
-    "record_audio": RecordAudioTool,
     "processes": ProcessesTool,
     "notify": NotifyTool,
     "window_input": WindowInputTool,

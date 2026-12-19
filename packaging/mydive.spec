@@ -31,7 +31,6 @@ collect_packages = [
     "comtypes",
     "sounddevice",
     "_sounddevice_data",
-    "soundcard",
     "pyautogui",
     "pyscreeze",
     "pytweening",

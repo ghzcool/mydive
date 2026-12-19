@@ -142,12 +142,6 @@ Read MyDive application logs without shell commands.
 - Args: `name` (`activity` default, `desktop`, `crash`, `selfcheck`, `update`), `tail` (last N lines after filtering, default 100; `0` = all), `filter` (case-insensitive substring), `case_sensitive` (bool default false), `path` (optional explicit log path relative to root or absolute).
 - Reads from `<root>/logs/`; returns log path, totals (`lines_total`/`matched`/`shown` semantics: `Lines: total=..., matched=..., shown=...`) and selected lines.
 
-### `record_audio`
-Record audio from a microphone/input device or from speaker/output playback via loopback to a WAV file.
-
-- Args: `source` (`input` default = microphone; `output` = loopback capture of a speaker device), `duration_s` (default 5, max 300), `device` (optional name substring or index; speaker name for output, mic name for input), `sample_rate` (default 44100), `channels` (1/2, default 1), `output_path` (optional WAV path; omitted -> temporary file under system temp `MyDive` folder).
-- Uses `soundcard` (WASAPI loopback on Windows) and writes 16-bit PCM WAV, returning device name, duration, sample rate, channels, file size and saved path.
-
 ### `processes`
 List running processes and close hung applications without Task Manager.
 

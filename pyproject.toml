@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mydive"
-version = "0.1.24"
+version = "0.1.25"
 description = "Voice-first desktop assistant with swappable local/cloud LLM, STT and TTS modules"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -20,7 +20,6 @@ dependencies = [
   "pycaw>=20240210; sys_platform == 'win32'",
   "sounddevice>=0.4.6",
   "tomlkit>=0.12",
-  "soundcard>=0.4.6",
   "psutil>=7.2.2",
 ]
 
