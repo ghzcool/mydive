@@ -133,8 +133,12 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         assert {s["session_id"] for s in listed} == {one["session_id"], two["session_id"]}
         status = json.loads(tool.run(action="status", session_id=one["session_id"]).text)
         assert status["last_result"] == "Результат фоновой задачи"
-        wait = json.loads(tool.run(action="wait", session_id=two["session_id"], timeout_s=1).text)
-        assert wait["timed_out"] is False
+        # Blocking wait action was removed (it hung the app); reports arrive automatically.
+        with pytest.raises(ValueError):
+            tool.run(action="wait", session_id=two["session_id"], timeout_s=1)
+        props = ChildSessionsTool.parameters["properties"]
+        assert "wait" not in props and "timeout_s" not in props
+        assert "wait" not in props["action"]["enum"]
         deleted = json.loads(tool.run(action="delete", session_id=one["session_id"]).text)
         assert deleted["deleted"] == one["session_id"]
         cleared = json.loads(tool.run(action="clear").text)
@@ -186,7 +190,9 @@ def test_child_session_metadata_and_log_window_sessions_tab(qapp, tmp_path: Path
             assert "Сделай что-то" in dialog._prompt_view.toPlainText()
             assert sid in dialog._summary_label.text()
             assert "helper" in dialog._summary_label.text()
-            assert "Готово" in dialog._activity_view.toPlainText()
+            # Current-activity / recent-messages block was removed; the session log is enough.
+            assert not hasattr(dialog, "_activity_view")
+            assert "Готово" in dialog._log_view.toPlainText()
             dialog.close()
             # Double-click on a session row also opens the details dialog.
             window._details_dialog = None
@@ -393,7 +399,7 @@ def test_child_sessions_tool_responses_are_compact(tmp_path: Path, monkeypatch):
 
 
 
-def test_child_sessions_batch_start_and_collect_reports(tmp_path: Path, monkeypatch):
+def test_child_sessions_batch_starts_immediately_and_reports(tmp_path: Path, monkeypatch):
     llm = EchoLLM()
     monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
     reports: list[str] = []
@@ -407,18 +413,20 @@ def test_child_sessions_batch_start_and_collect_reports(tmp_path: Path, monkeypa
                 {"task": "Вторая задача", "role": "worker-b"},
                 {"task": "Третья задача", "role": "worker-c"},
             ],
-            wait=True,
-            timeout_s=5,
         )
         assert not result.is_error
         data = json.loads(result.text)
-        assert data["count"] == 3 and data["errors"] == 0 and data["all_completed"] is True
-        assert len(data["reports"]) == 3
-        assert all("Готово" in report["result"] for report in data["reports"])
-        assert all(report["state"] == "idle" for report in data["reports"])
-        # Batch waits and returns reports itself; no duplicate parent reports are queued.
-        assert reports == []
-        started = json.loads(tool.run(action="batch", tasks=[{"task": "Без ожидания"}], wait=False).text)
+        assert set(data) == {"started", "count"}
+        assert data["count"] == 3
+        assert len(data["started"]) == 3
+        assert all("session_id" in item for item in data["started"])
+        assert "reports" not in data
+        for item in data["started"]:
+            _wait_idle(manager, item["session_id"])
+        # Results arrive asynchronously as separate reports instead of blocking start.
+        assert len(reports) == 3
+        assert all("Готово" in report for report in reports)
+        started = json.loads(tool.run(action="batch", tasks=[{"task": "Без ожидания"}]).text)
         assert started["count"] == 1 and "session_id" in started["started"][0]
         _wait_idle(manager, started["started"][0]["session_id"])
     finally:

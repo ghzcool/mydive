@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
-from pathlib import Path
 from typing import Any
 
 from .base import Tool, ToolResult
@@ -34,23 +32,24 @@ class ChildSessionsTool(Tool):
         "matches, a new child session is created. Children cannot listen to the user, ask questions, "
         "speak to the user or create other child sessions; they work autonomously and report only back "
         "to the parent session. After starting children, briefly tell the user work started and end "
-        "the turn; do not wait/poll in the parent. Each child completion arrives later as its own "
+        "the turn; never wait or poll. Each child completion arrives later as its own "
         "[Child session report] parent turn; decide whether it adds new user-facing "
         "information. If the result is a duplicate or nothing needs to be voiced, finish with an "
         "empty string (no text at all; never write words like 'пусто' or 'empty'), otherwise "
         "briefly inform the user about the result in their language. Several children can run in "
-        "parallel with action='batch', tasks=[...], wait=false and notify_parent=true. Use "
-        "action='list' to inspect sessions, 'status' for one session (includes context usage), "
-        "'list_active' for running sessions, 'cancel'/'stop' to interrupt one running task, "
-        "'cancel_all' to stop every running child session, 'delete' to remove an idle session and "
-        "'clear' to remove all idle sessions; 'status'/'wait' also work when explicitly needed."
+        "parallel with action='batch' and tasks=[...]; batch starts all tasks immediately and "
+        "returns without waiting (reports arrive later as parent events). There is no blocking "
+        "wait action. Use action='list' to inspect sessions, 'status' for one session (includes "
+        "context usage), 'list_active' for running sessions, 'cancel'/'stop' to interrupt one "
+        "running task, 'cancel_all' to stop every running child session, 'delete' to remove an "
+        "idle session and 'clear' to remove all idle sessions."
     )
     parameters = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "batch", "list", "list_active", "status", "wait", "cancel", "cancel_all", "delete", "clear"],
+                "enum": ["start", "batch", "list", "list_active", "status", "cancel", "cancel_all", "delete", "clear"],
                 "description": "Operation (default 'start').",
             },
             "task": {
@@ -59,12 +58,8 @@ class ChildSessionsTool(Tool):
             },
             "tasks": {
                 "type": "array",
-                "description": "For action='batch': list of task objects {task, tools?, role?, name?, context?} started in parallel; returns all reports when wait=true.",
+                "description": "For action='batch': list of task objects {task, tools?, role?, name?, context?} started in parallel immediately; returns started sessions without waiting.",
                 "items": {"type": "object"},
-            },
-            "wait": {
-                "type": "boolean",
-                "description": "For action='batch': wait until all started child sessions finish and return their reports (default true).",
             },
             "filter": {
                 "type": "string",
@@ -101,11 +96,7 @@ class ChildSessionsTool(Tool):
             },
             "session_id": {
                 "type": "string",
-                "description": "Child session id for status/wait/cancel/delete.",
-            },
-            "timeout_s": {
-                "type": "number",
-                "description": "Timeout in seconds for action='wait' (default 60, max 300).",
+                "description": "Child session id for status/cancel/delete.",
             },
         },
         "required": ["action"],
@@ -197,9 +188,7 @@ class ChildSessionsTool(Tool):
             if len(raw_tasks) > 50:
                 raise ValueError("too many tasks in batch (max 50)")
             shared_tools = kwargs.get("tools")
-            should_wait = bool(kwargs.get("wait", True))
-            default_notify_parent = bool(kwargs.get("notify_parent", not should_wait))
-            timeout_s = float(kwargs.get("timeout_s") or 60.0)
+            default_notify_parent = bool(kwargs.get("notify_parent", True))
             started: list[dict[str, Any]] = []
             for index, item in enumerate(raw_tasks, start=1):
                 if not isinstance(item, dict):
@@ -232,57 +221,10 @@ class ChildSessionsTool(Tool):
                     )
                 except Exception as exc:  # noqa: BLE001
                     started.append({"index": index, "error": f"{type(exc).__name__}: {exc}"})
-            if not should_wait:
-                return ToolResult(
-                    text=json.dumps({"started": started, "count": len(started)}, ensure_ascii=False),
-                    is_error=bool(all("error" in s for s in started)),
-                )
-            deadline = time.monotonic() + max(0.1, min(3600.0, timeout_s))
-            reports: list[dict[str, Any]] = []
-            for item in started:
-                if "error" in item:
-                    reports.append(item)
-                    continue
-                sid = str(item["session_id"])
-                remaining = max(0.1, deadline - time.monotonic())
-                try:
-                    info = manager.wait_session(sid, timeout_s=remaining)
-                    reports.append(
-                        {
-                            "index": item.get("index"),
-                            "session_id": sid,
-                            "name": info.get("name"),
-                            "role": info.get("role"),
-                            "state": info.get("state"),
-                            "timed_out": bool(info.get("timed_out", False)),
-                            "result": info.get("last_result") or "",
-                            "error": info.get("last_error") or "",
-                            "task_count": info.get("task_count"),
-                        }
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    reports.append(
-                        {
-                            "index": item.get("index"),
-                            "session_id": sid,
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "timed_out": True,
-                        }
-                    )
-            errors = sum(1 for r in reports if r.get("error") or r.get("timed_out"))
+            # Never block: all tasks were started immediately; results arrive via parent reports.
             return ToolResult(
-                text=json.dumps(
-                    {
-                        "count": len(reports),
-                        "errors": errors,
-                        "all_completed": all(
-                            not r.get("timed_out") and r.get("state") != "running" for r in reports
-                        ),
-                        "reports": reports,
-                    },
-                    ensure_ascii=False,
-                ),
-                is_error=bool(errors and all(r.get("error") or r.get("timed_out") for r in reports)),
+                text=json.dumps({"started": started, "count": len(started)}, ensure_ascii=False),
+                is_error=bool(all("error" in s for s in started)),
             )
         if op in {"list", "list_active"}:
             active_only = op == "list_active" or bool(kwargs.get("active_only", False))
@@ -309,12 +251,11 @@ class ChildSessionsTool(Tool):
         if op in {"status", "get"}:
             info = manager.get_session(str(kwargs.get("session_id") or kwargs.get("id") or ""))
             return ToolResult(text=json.dumps(info, ensure_ascii=False, indent=2))
-        if op == "wait":
-            info = manager.wait_session(
-                str(kwargs.get("session_id") or kwargs.get("id") or ""),
-                timeout_s=float(kwargs.get("timeout_s", 60) or 60),
+        if op in {"wait", "poll"}:
+            raise ValueError(
+                "blocking wait was removed from child_sessions; child results arrive as "
+                "[Child session report] parent events automatically"
             )
-            return ToolResult(text=json.dumps(info, ensure_ascii=False, indent=2))
         if op in {"cancel", "stop"}:
             info = manager.cancel_session(
                 str(kwargs.get("session_id") or kwargs.get("id") or "")

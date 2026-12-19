@@ -262,7 +262,6 @@ class ChildSessionDetailsDialog(QDialog):
         self.session_id = str(session_id or "").strip()
         self._last_summary = ""
         self._last_prompt = ""
-        self._last_activity = ""
         self._last_log = ""
         self._context_action_busy = False
         self._context_action_result: dict[str, str] | None = None
@@ -293,12 +292,6 @@ class ChildSessionDetailsDialog(QDialog):
         self._prompt_view.setReadOnly(True)
         self._prompt_view.setMinimumHeight(100)
         layout.addWidget(self._prompt_view, 1)
-
-        layout.addWidget(QLabel("Что делает сейчас / последние сообщения:", self))
-        self._activity_view = QPlainTextEdit(self)
-        self._activity_view.setReadOnly(True)
-        self._activity_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        layout.addWidget(self._activity_view, 2)
 
         layout.addWidget(QLabel("Журнал сессии:", self))
         self._log_view = QPlainTextEdit(self)
@@ -466,37 +459,6 @@ class ChildSessionDetailsDialog(QDialog):
         if prompt != self._last_prompt:
             self._prompt_view.setPlainText(prompt)
             self._last_prompt = prompt
-
-        current_task = str(info.get("current_task") or "").strip()
-        lines: list[str] = []
-        if state == "running":
-            lines.append(
-                tr("Выполняется задача: {}").format(current_task or tr("(подготовка)"))
-            )
-            if current_tool and current_tool != "—":
-                lines.append(tr("Текущий инструмент: {}").format(current_tool))
-        else:
-            lines.append(tr("Состояние: {}").format(state))
-        recent = info.get("recent_messages") or []
-        if recent:
-            lines.append("")
-            lines.append(tr("Последние сообщения:"))
-            for message in recent:
-                if not isinstance(message, dict):
-                    continue
-                role_label = str(message.get("role") or "?")
-                content = str(message.get("content") or "").strip()
-                if content:
-                    lines.append(f"[{role_label}] {content}")
-                for call in message.get("tool_calls") or []:
-                    lines.append(f"[{role_label} tool] {call}")
-        else:
-            lines.append("")
-            lines.append(tr("Сообщений пока нет."))
-        activity = "\n".join(lines)
-        if activity != self._last_activity:
-            self._activity_view.setPlainText(activity)
-            self._last_activity = activity
 
         log_lines = info.get("log")
         if not isinstance(log_lines, list):

@@ -892,19 +892,6 @@ class ChildSessionManager:
                 pass
         return {"cancelled": len(ids), "ids": sorted(ids)}
 
-    def wait_session(self, session_id: str, timeout_s: float = 60.0) -> dict[str, Any]:
-        sid = str(session_id or "").strip()
-        with self._lock:
-            session = self._sessions.get(sid)
-        if session is None:
-            raise ValueError(f"child session '{sid}' not found")
-        timeout = max(0.1, min(300.0, float(timeout_s or 60.0)))
-        finished = session.done_event.wait(timeout)
-        info = self.get_session(sid)
-        info["waited"] = bool(finished)
-        info["timed_out"] = not bool(finished)
-        return info
-
     def delete_session(self, session_id: str, *, cancel_running: bool = False) -> dict[str, Any]:
         sid = str(session_id or "").strip()
         with self._lock:

@@ -125,6 +125,8 @@ def test_main_session_prompt_catalogs_all_tools_and_unavailable_ones():
     assert "Immediate delegation" in default
     assert "multi-step or time-consuming tasks" in default
     assert "FIRST tool call" in default
+    assert "actually store it" in default
+    assert "You have no action-count cap" in prompt
 
 
 def test_build_agent_filters_main_registry_but_keeps_full_automation_registry(tmp_path: Path, monkeypatch):
