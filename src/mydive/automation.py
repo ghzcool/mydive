@@ -311,6 +311,7 @@ def compact_automation_session(cfg: Any, task_id: str) -> str:
         persist_session=False,
         session_path=path,
         compact_at_ratio=ratio,
+        main_session=False,
     )
     try:
         return str(agent.compact_context() or "Сессия сжата.")

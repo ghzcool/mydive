@@ -165,6 +165,124 @@ def test_update_helper_script_and_detached_launch(tmp_path: Path, monkeypatch):
     assert str(tmp_path / "MyDive.exe") in calls["args"]
 
 
+def test_stop_sd_server_processes_kills_runtime_and_ignores_unrelated(monkeypatch):
+    import psutil
+
+    from mydive import updater
+
+    calls: dict[int, list[str]] = {}
+
+    class FakeProc:
+        def __init__(self, pid: int, name: str, *, hang: bool = False):
+            self.info = {"pid": pid, "name": name, "exe": rf"C:\MyDive\sdcpp\{name}"}
+            self.hang = hang
+            calls[pid] = []
+
+        def terminate(self):
+            calls[self.info["pid"]].append("terminate")
+
+        def kill(self):
+            calls[self.info["pid"]].append("kill")
+
+        def wait(self, timeout=None):
+            calls[self.info["pid"]].append("wait")
+            if self.hang and "kill" not in calls[self.info["pid"]]:
+                raise psutil.TimeoutExpired(timeout)
+
+    procs = [
+        FakeProc(101, "sd-server.exe", hang=True),
+        FakeProc(102, "sd-server.exe"),
+        FakeProc(103, "sd-cli.exe"),
+        FakeProc(104, "notepad.exe"),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: procs)
+    stopped = updater.stop_sd_server_processes(timeout_s=0.2)
+    assert {(item["pid"], item["status"]) for item in stopped} == {
+        (101, "killed"),
+        (102, "stopped"),
+        (103, "stopped"),
+    }
+    assert 104 not in {item["pid"] for item in stopped}
+    assert "terminate" in calls[101] and "kill" in calls[101]
+    assert "terminate" in calls[102] and "kill" not in calls[102]
+
+
+def test_update_helper_and_installer_kill_sd_server_before_install(tmp_path: Path):
+    from mydive import updater
+
+    helper = updater.write_update_helper(tmp_path / "helper.ps1")
+    text = helper.read_text(encoding="utf-8-sig")
+    assert 'Get-Process -Name "sd-server","sd-cli"' in text
+    assert "Stop-Process -Force" in text
+    assert text.index("sd-server") < text.index("running installer silently")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    iss = (repo_root / "installer" / "mydive.iss").read_text(encoding="utf-8")
+    assert "function PrepareToInstall" in iss
+    assert "taskkill.exe" in iss and "sd-server.exe" in iss
+
+
+def test_update_flow_stops_sd_server_before_launching_installer(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mydive.desktop import app as desktop_app
+
+    installer = tmp_path / "MyDiveSetup-9.9.9.exe"
+    installer.write_bytes(b"MZ")
+    events: list[str] = []
+    activity: list[str] = []
+    order: list[str] = []
+
+    def fake_stop_sd():
+        order.append("stop_sd")
+        return [{"pid": 42, "name": "sd-server.exe", "status": "stopped"}]
+
+    def fake_launch(*args, **kwargs):
+        order.append("launch")
+        return tmp_path / "helper.ps1"
+
+    monkeypatch.setattr(desktop_app, "stop_sd_server_processes", fake_stop_sd)
+    monkeypatch.setattr(desktop_app, "launch_detached_installer", fake_launch)
+    monkeypatch.setattr(desktop_app, "write_crash_log", lambda *a, **k: None)
+    monkeypatch.setattr(desktop_app, "installed_exe_path", lambda: tmp_path / "MyDive.exe")
+    controller = SimpleNamespace(
+        _update_busy=True,
+        update_action=SimpleNamespace(setEnabled=lambda _v: None, setText=lambda _t: None),
+        activity=SimpleNamespace(add=activity.append),
+        service=SimpleNamespace(stop=lambda timeout=0: events.append("service_stop") or True),
+        cfg=SimpleNamespace(root=tmp_path),
+        quit=lambda: events.append("quit"),
+    )
+    info = desktop_app.UpdateInfo(
+        version="9.9.9",
+        tag="v9.9.9",
+        asset_name=installer.name,
+        asset_url="https://example/x.exe",
+        html_url="",
+    )
+    desktop_app.DesktopController._on_update_downloaded(
+        controller, {"path": str(installer), "error": "", "info": info}
+    )
+    assert order == ["stop_sd", "launch"]
+    assert events and events[0] == "service_stop"
+    assert any("stopped sd-server" in line for line in activity)
+
+
+def test_installer_resources_shows_download_progress(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    ps = (repo_root / "installer" / "install_resources.ps1").read_text(encoding="utf-8")
+    assert "[string]$ProgressPath" in ps
+    assert "Write-InstallProgress" in ps
+    assert "GetResponseStream" in ps
+    iss = (repo_root / "installer" / "mydive.iss").read_text(encoding="utf-8")
+    assert "CreateOutputProgressPage" in iss
+    assert "ResourcesProgressPage" in iss
+    assert "ewNoWait" in iss
+    assert "-ProgressPath" in iss
+    assert "ResourcesProgressPage.SetProgress" in iss
+    assert "install-resources.progress" in iss
+
+
 def test_agent_session_persists_and_restores(tmp_path: Path):
     class OneLLM(LLMClient):
         def __init__(self, text):

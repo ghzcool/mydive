@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .agent import Agent, MAIN_SESSION_MAX_ACTIONS, default_system_prompt
+from .agent import (
+    Agent,
+    MAIN_SESSION_TOOLS,
+    default_system_prompt,
+    main_session_tool_prompt,
+)
 from .config import Config
 from .llm import create_llm
 
@@ -36,9 +41,13 @@ def build_agent(
     session_path: str | Path | None = None,
     emergency_callback: Any = None,
     state_provider: Callable[[], dict[str, Any]] | None = None,
-    max_actions_per_run: int | None = MAIN_SESSION_MAX_ACTIONS,
+    main_session: bool = True,
 ) -> Agent:
-    """Create an Agent using the active LLM provider and built-in tools."""
+    """Create an Agent using the active LLM provider and built-in tools.
+
+    The main session gets only standalone one-step tools plus child_sessions (see
+    MAIN_SESSION_TOOLS); automations pass main_session=False for the full toolset.
+    """
     llm = llm or create_llm(cfg)
     registry = registry or build_default_registry(
         cfg,
@@ -51,9 +60,12 @@ def build_agent(
         webui_server=webui_server,
         emergency_callback=emergency_callback,
         state_provider=state_provider,
+        only=set(MAIN_SESSION_TOOLS) if main_session else None,
     )
     images_enabled = bool(cfg.get("images.enabled", True))
     system_prompt = default_system_prompt(images_enabled=images_enabled)
+    if main_session:
+        system_prompt = system_prompt.rstrip() + "\n\n" + main_session_tool_prompt() + "\n"
     extra_prompt = str(cfg.get("agent.system_prompt_extra", "") or "").strip()
     if extra_prompt:
         system_prompt = system_prompt + "\nAdditional user instructions:\n" + extra_prompt + "\n"
@@ -79,7 +91,6 @@ def build_agent(
         llm,
         registry,
         max_steps=int(cfg.get("llm.max_steps", 200)),
-        max_actions_per_run=max_actions_per_run,
         system_prompt=system_prompt,
         confirm=confirm,
         on_tool_call=on_tool_call,

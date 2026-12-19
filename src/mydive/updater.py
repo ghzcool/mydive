@@ -183,6 +183,62 @@ def launch_installed(exe_path: str | Path | None = None) -> None:
     subprocess.Popen([str(exe)], close_fds=True)
 
 
+def stop_sd_server_processes(timeout_s: float = 3.0) -> list[dict[str, Any]]:
+    """Force-stop stable-diffusion.cpp runtime processes (sd-server/sd-cli).
+
+    Called by the still-running app before launching the update installer so the
+    server cannot keep runtime files or GPU/RAM locked during installation.
+    Returns details for any processes that were found.
+    """
+    try:
+        import psutil
+    except Exception:  # noqa: BLE001
+        return []
+    targets = {"sd-server.exe", "sd-server", "sd-cli.exe", "sd-cli"}
+    results: list[dict[str, Any]] = []
+    own_pid = os.getpid()
+    try:
+        iterator = psutil.process_iter(["pid", "name", "exe"])
+    except Exception:  # noqa: BLE001
+        return []
+    for proc in iterator:
+        try:
+            info = proc.info or {}
+            name = os.path.basename(str(info.get("name") or "").strip()).lower()
+            if name not in targets:
+                continue
+            pid = int(info.get("pid") or 0)
+            if pid <= 0 or pid == own_pid:
+                continue
+            exe = str(info.get("exe") or "")
+            status = "stopped"
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=max(0.1, float(timeout_s)))
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except psutil.TimeoutExpired:
+                        pass
+                    status = "killed"
+            except psutil.NoSuchProcess:
+                status = "already_exited"
+            except psutil.AccessDenied:
+                status = "access_denied"
+            except Exception as exc:  # noqa: BLE001
+                status = f"error: {type(exc).__name__}: {exc}"
+            results.append({"pid": pid, "name": name, "exe": exe, "status": status})
+        except Exception:  # noqa: BLE001 - process may exit while enumerating
+            continue
+    return results
+
+
+# Backwards-friendly alias for callers/tests using the alternate verb.
+terminate_sd_server_processes = stop_sd_server_processes
+
+
 UPDATE_HELPER_SCRIPT = r'''param(
     [Parameter(Mandatory=$true)][string]$Installer,
     [Parameter(Mandatory=$true)][string]$Log,
@@ -210,6 +266,17 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 400
 }
 Start-Sleep -Milliseconds 700
+# Stop stable-diffusion.cpp server/CLI processes left over so they cannot lock runtime files during install.
+try {
+    $sd = @(Get-Process -Name "sd-server","sd-cli" -ErrorAction SilentlyContinue)
+    if ($sd.Count -gt 0) {
+        Write-Log ("stopping sd-server/sd-cli processes: " + (($sd | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ", "))
+        $sd | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
+} catch {
+    Write-Log ("sd-server cleanup failed: {0}" -f $_.Exception.Message)
+}
 Write-Log "running installer silently"
 try {
     $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=russian','/TASKS=""' -PassThru

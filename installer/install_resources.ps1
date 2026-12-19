@@ -2,11 +2,15 @@ param(
     [Parameter(Mandatory=$true)][string]$DataDir,
     [Parameter(Mandatory=$true)][string]$ManifestUrl,
     [string]$Log = "",
-    [string]$Skip = "0"
+    [string]$Skip = "0",
+    [string]$ProgressPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+$script:DownloadedBytes = [int64]0
+$script:TotalBytes = [int64]0
+
 function Write-Log([string]$Message) {
     try {
         if ($Log) {
@@ -16,14 +20,111 @@ function Write-Log([string]$Message) {
         }
     } catch { }
 }
+
+function Write-InstallProgress {
+    param(
+        [int]$Percent = -1,
+        [string]$Label = "",
+        [int]$Done = 0,
+        [string]$ErrorText = ""
+    )
+    if (-not $ProgressPath) { return }
+    try {
+        $dir = Split-Path -Parent $ProgressPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $safeLabel = ([string]$Label -replace '[^\x20-\x7E]', '?')
+        $safeError = (([string]$ErrorText -replace '[\r\n]+', ' ') -replace '[^\x20-\x7E]', '?')
+        $downMb = [int64][Math]::Floor($script:DownloadedBytes / 1MB)
+        $totalMb = [int64][Math]::Floor([Math]::Max($script:TotalBytes, $script:DownloadedBytes) / 1MB)
+        $text = "{0}`n{1}`n{2}`n{3}`n{4}`n{5}`n" -f $Percent, $downMb, $totalMb, $safeLabel, $Done, $safeError
+        $tmp = "$ProgressPath.tmp"
+        [System.IO.File]::WriteAllText($tmp, $text, [System.Text.Encoding]::ASCII)
+        if (Test-Path -LiteralPath $ProgressPath) { [System.IO.File]::Delete($ProgressPath) }
+        [System.IO.File]::Move($tmp, $ProgressPath)
+    } catch { }
+}
+
+function Download-UrlToFile {
+    param(
+        [Parameter(Mandatory=$true)][string]$Url,
+        [Parameter(Mandatory=$true)][string]$OutFile,
+        [string]$Label = "",
+        [bool]$AddToTotal = $true
+    )
+    $script:ProgressLabel = $Label
+    Write-InstallProgress -Percent -1 -Label ("connecting: " + $Label)
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.UserAgent = "mydive-installer-resources/1.0"
+    $request.Timeout = 60000
+    $request.ReadWriteTimeout = 300000
+    $response = $null
+    $stream = $null
+    $out = $null
+    try {
+        $response = $request.GetResponse()
+        $length = [int64]$response.ContentLength
+        if ($AddToTotal -and $length -gt 0) { $script:TotalBytes += $length }
+        $stream = $response.GetResponseStream()
+        $out = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 262144
+        $last = [DateTime]::UtcNow
+        while ($true) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $out.Write($buffer, 0, $read)
+            $script:DownloadedBytes += $read
+            $now = [DateTime]::UtcNow
+            if (($now - $last).TotalMilliseconds -ge 180) {
+                if ($script:TotalBytes -gt 0) {
+                    $pct = [int][Math]::Min(99, [Math]::Floor($script:DownloadedBytes * 100.0 / $script:TotalBytes))
+                } else {
+                    $pct = -1
+                }
+                Write-InstallProgress -Percent $pct -Label $Label
+                $last = $now
+            }
+        }
+        $out.Flush()
+    } finally {
+        if ($out -ne $null) { try { $out.Close() } catch { } }
+        if ($stream -ne $null) { try { $stream.Close() } catch { } }
+        if ($response -ne $null) { try { $response.Close() } catch { } }
+    }
+    if ($script:TotalBytes -gt 0) {
+        $pct = [int][Math]::Min(99, [Math]::Floor($script:DownloadedBytes * 100.0 / $script:TotalBytes))
+    } else {
+        $pct = 100
+    }
+    Write-InstallProgress -Percent $pct -Label $Label
+}
+
+function Add-EstimatedRemoteSize {
+    param([string]$Url)
+    try {
+        $request = [System.Net.HttpWebRequest]::Create($Url)
+        $request.Method = "HEAD"
+        $request.UserAgent = "mydive-installer-resources/1.0"
+        $request.Timeout = 15000
+        $response = $request.GetResponse()
+        try {
+            $length = [int64]$response.ContentLength
+            if ($length -gt 0) { $script:TotalBytes += $length }
+        } finally {
+            try { $response.Close() } catch { }
+        }
+    } catch { }
+}
+
 try {
     if ($Skip -eq "1") {
         Write-Log "resource download skipped by request"
+        Write-InstallProgress -Percent 100 -Label "skipped" -Done 1
         exit 0
     }
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     Write-Log "resource install started (manifest=$ManifestUrl, data=$DataDir)"
+    Write-InstallProgress -Percent -1 -Label "manifest"
     $manifestPath = Join-Path $env:TEMP ("mydive-resources-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".json")
     Invoke-WebRequest -Uri $ManifestUrl -OutFile $manifestPath -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache"; "User-Agent" = "mydive-installer-resources/1.0" }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -34,6 +135,9 @@ try {
     $downloaded = 0
     $skipped = 0
     $downloadedBytes = 0
+    $plan = @()
+    $plannedBytes = [int64]0
+    Write-InstallProgress -Percent -1 -Label "checking resources"
     foreach ($item in @($manifest.files)) {
         $rel = ([string]$item.path).Replace("\", "/").TrimStart("/")
         if ($rel -match "(^|/)\.\.(/|$)") { throw "unsafe resource path: $rel" }
@@ -55,11 +159,25 @@ try {
             } catch { $ok = $false }
         }
         if ($ok) { $skipped++; continue }
-        $url = "$baseUrl/$([uri]::EscapeDataString($asset))"
+        $plan += [pscustomobject]@{ Rel = $rel; Asset = $asset; Target = $target; ExpectedSize = $expectedSize; ExpectedHash = $expectedHash }
+        if ($expectedSize -gt 0) { $plannedBytes += $expectedSize }
+    }
+    $script:TotalBytes = $plannedBytes
+    $script:DownloadedBytes = [int64]0
+    $script:ProgressLabel = "resources"
+    Write-InstallProgress -Percent 0 -Label "downloading resources"
+    foreach ($entry in $plan) {
+        $rel = $entry.Rel
+        $target = $entry.Target
+        $expectedSize = $entry.ExpectedSize
+        $expectedHash = $entry.ExpectedHash
+        $url = "$baseUrl/$([uri]::EscapeDataString($entry.Asset))"
         $tmp = "$target.part"
         Write-Log "downloading $rel ($expectedSize bytes)"
+        Write-InstallProgress -Percent ([int][Math]::Min(99, [Math]::Floor($script:DownloadedBytes * 100.0 / [Math]::Max([int64]1, $script:TotalBytes)))) -Label $rel
         try {
-            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-resources/1.0" }
+            Download-UrlToFile -Url $url -OutFile $tmp -Label $rel -AddToTotal:$false
+            Write-InstallProgress -Percent -1 -Label ("verifying " + $rel)
             $actual = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($expectedHash -and ($actual -ne $expectedHash)) { throw "sha256 mismatch for $rel" }
             Move-Item -LiteralPath $tmp -Destination $target -Force
@@ -83,9 +201,11 @@ try {
         $imArchive = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".7z")
         $imExtract = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
-            Invoke-WebRequest -Uri $imUrl -OutFile $imArchive -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-imagemagick/1.0" }
+            Download-UrlToFile -Url $imUrl -OutFile $imArchive -Label "ImageMagick portable" -AddToTotal:$true
+            Write-InstallProgress -Percent -1 -Label "verifying ImageMagick portable"
             $actualImSha = (Get-FileHash -LiteralPath $imArchive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualImSha -ne $imSha256) { throw "sha256 mismatch for ImageMagick portable: $actualImSha" }
+            Write-InstallProgress -Percent -1 -Label "extracting ImageMagick portable"
             New-Item -ItemType Directory -Path $imExtract -Force | Out-Null
             & tar.exe -xf $imArchive -C $imExtract
             if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract ImageMagick portable (exit $LASTEXITCODE)" }
@@ -118,6 +238,7 @@ try {
         Write-Log "FFmpeg portable already present at $ffExe"
     } else {
         try {
+            Write-InstallProgress -Percent -1 -Label "FFmpeg metadata"
             $ffApi = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest" -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-ffmpeg/1.0"; "Accept" = "application/vnd.github+json" }
             $ffReleaseAsset = @($ffApi.assets) | Where-Object { $_.name -eq $ffAssetName } | Select-Object -First 1
             if ($ffReleaseAsset) {
@@ -133,11 +254,13 @@ try {
         $ffArchive = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
         $ffExtract = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
-            Invoke-WebRequest -Uri $ffUrl -OutFile $ffArchive -UseBasicParsing -Headers @{ "User-Agent" = "mydive-installer-ffmpeg/1.0" }
+            Download-UrlToFile -Url $ffUrl -OutFile $ffArchive -Label "FFmpeg portable" -AddToTotal:$true
+            Write-InstallProgress -Percent -1 -Label "verifying FFmpeg portable"
             if ($ffSha256) {
                 $actualFfSha = (Get-FileHash -LiteralPath $ffArchive -Algorithm SHA256).Hash.ToLowerInvariant()
                 if ($actualFfSha -ne $ffSha256) { throw "sha256 mismatch for FFmpeg portable: $actualFfSha" }
             }
+            Write-InstallProgress -Percent -1 -Label "extracting FFmpeg portable"
             New-Item -ItemType Directory -Path $ffExtract -Force | Out-Null
             & tar.exe -xf $ffArchive -C $ffExtract
             if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract FFmpeg portable (exit $LASTEXITCODE)" }
@@ -164,8 +287,10 @@ try {
     $state = @{ version = [string]$manifest.version; updated_at = (Get-Date).ToString("o") } | ConvertTo-Json -Compress
     Set-Content -LiteralPath (Join-Path $tmpStateDir "resources-state.json") -Value $state -Encoding UTF8
     Write-Log ("resource install finished: downloaded={0} skipped={1} bytes={2}" -f $downloaded, $skipped, $downloadedBytes)
+    Write-InstallProgress -Percent 100 -Label "done" -Done 1 -ErrorText ""
     exit 0
 } catch {
     Write-Log ("resource install failed: {0}" -f $_.Exception.Message)
+    Write-InstallProgress -Percent -1 -Label "failed" -Done 1 -ErrorText ("resource install failed: " + $_.Exception.Message)
     exit 1
 }

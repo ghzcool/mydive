@@ -43,6 +43,7 @@ from ..updater import (
     download_update,
     installed_exe_path,
     launch_detached_installer,
+    stop_sd_server_processes,
 )
 from .activity import (
     ActivityLog,
@@ -66,6 +67,16 @@ from .service import AssistantService
 from .settings_dialog import SettingsDialog
 from .settings_store import save_settings
 from .state import display_text, state_info
+
+
+def _controller_has_active_child_sessions(controller: Any) -> bool:
+    manager = getattr(controller, "child_manager", None)
+    if manager is None or not hasattr(manager, "list_active_sessions"):
+        return False
+    try:
+        return bool(manager.list_active_sessions())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _guard_slot(fn):
@@ -424,9 +435,17 @@ class DesktopController(QObject):
             except Exception:  # noqa: BLE001
                 write_crash_log("[child-session] enqueue parent report failed: " + traceback.format_exc())
 
+    def _has_active_child_sessions(self) -> bool:
+        return _controller_has_active_child_sessions(self)
+
     @_guard_slot
     def _on_child_state_changed(self) -> None:
         self._refresh_child_dots()
+        try:
+            state = self.indicator.state() if getattr(self, "indicator", None) is not None else "waiting_wake"
+            self._sync_indicator(state, initial=False)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _refresh_child_dots(self) -> None:
         manager = getattr(self, "child_manager", None)
@@ -643,7 +662,7 @@ class DesktopController(QObject):
                     overlay=getattr(self, "overlay", None),
                     child_manager=getattr(self, "child_manager", None),
                     webui_server=getattr(self, "web_server", None),
-                    max_actions_per_run=None,
+                    main_session=False,
                 )
                 run.agent = agent
                 if run.cancelled:
@@ -856,6 +875,21 @@ class DesktopController(QObject):
             self.service.stop(timeout=3.0)
         except Exception:  # noqa: BLE001
             pass
+        # The app is still open here: stop sd-server/sd-cli before handing off to the
+        # detached installer so no runtime process blocks the update installation.
+        try:
+            stopped_sd = stop_sd_server_processes()
+            if stopped_sd:
+                detail = ", ".join(
+                    f"{item.get('name')}(pid {item.get('pid')}): {item.get('status')}"
+                    for item in stopped_sd
+                )
+                self.activity.add(f"[update] stopped sd-server before update: {detail}")
+            else:
+                self.activity.add("[update] sd-server not running before update")
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[update] failed to stop sd-server: {exc}")
+            write_crash_log("[update] sd-server stop failed: " + traceback.format_exc())
         log_path = self.cfg.root / "logs" / "update.log"
         exe = installed_exe_path()
         write_crash_log(f"[update] launching detached installer helper for v{getattr(info, 'version', '?')}")
@@ -1124,13 +1158,15 @@ class DesktopController(QObject):
         if not self._indicator_enabled:
             self.indicator.hide_now()
             return
-        if self._indicator_auto_hide and state == "waiting_wake":
+        active_children = _controller_has_active_child_sessions(self)
+        if self._indicator_auto_hide and state == "waiting_wake" and not active_children:
             if initial:
                 # Wait until the assistant is actually ready to listen (on_ready) before showing.
                 self.indicator.hide_now()
             elif self.indicator.isVisible() or self.indicator.is_fading_out():
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
+            # Keep the indicator visible while any child session is still active.
             self.indicator.cancel_fade()
             self.indicator.show_with_fade()
 
@@ -1143,7 +1179,7 @@ class DesktopController(QObject):
         self.indicator.set_notice(tr("Готов слушать"))
         self.indicator.cancel_fade()
         self.indicator.show_with_fade(180)
-        if self._indicator_auto_hide:
+        if self._indicator_auto_hide and not _controller_has_active_child_sessions(self):
             self.indicator.fade_out(delay, self._indicator_fade_ms)
             hold_ms = delay + self._indicator_fade_ms + 120
         else:
@@ -1511,7 +1547,11 @@ class DesktopController(QObject):
         if self._indicator_enabled:
             self.indicator.cancel_fade()
             self.indicator.show_with_fade()
-            if self._indicator_auto_hide and self.indicator.state() == "waiting_wake":
+            if (
+                self._indicator_auto_hide
+                and self.indicator.state() == "waiting_wake"
+                and not _controller_has_active_child_sessions(self)
+            ):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             self.indicator.hide_now()

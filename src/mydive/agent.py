@@ -20,9 +20,80 @@ from .tools.base import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
 
-# Hard per-turn action cap for the main (parent) assistant: one tool action,
-# then a short optional report and close; multi-action work goes to child sessions.
-MAIN_SESSION_MAX_ACTIONS = 1
+# The main coordinator session intentionally receives only standalone one-step
+# tools plus child_sessions. Multi-step/computer-use tools stay available to child
+# sessions, and the main prompt lists them so the model knows what to delegate.
+MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
+    "child_sessions",
+    "system",
+    "overlay",
+    "notify",
+    "memory",
+    "skills",
+    "settings",
+    "automations",
+    "sync",
+    "speak",
+    "announce",
+    "ask_user",
+    "state",
+    "emergency",
+})
+
+MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS: dict[str, str] = {
+    "shell": "run terminal commands (PowerShell/cmd, foreground or background jobs)",
+    "read_file": "read a text file (encoding, line ranges)",
+    "write_file": "write a text file atomically",
+    "edit_file": "replace exact text in a file",
+    "search_files": "search files by name mask or content/regex",
+    "batch_files": "batch file operations, listings and file info",
+    "opencode": "delegate coding work to the OpenCode CLI",
+    "browser": "browse/automate websites (hidden browser or user's Chrome bridge), tabs, PDF, batch URLs",
+    "screenshot": "capture the screen with a screen-coordinate grid",
+    "screenshot_area": "capture a native-resolution screen area/window",
+    "screenshot_batch": "capture several screen areas/windows in one call",
+    "screenshot_burst": "capture a timed series of screenshots",
+    "mouse": "move/click/drag/scroll the mouse",
+    "keyboard": "type text and press keys/hotkeys",
+    "input_queue": "run ordered mouse/keyboard action sequences",
+    "windows": "list/focus/open/move/resize/close windows",
+    "window_input": "send keyboard/mouse input to a window in the background",
+    "processes": "list or close hung processes",
+    "logs": "read MyDive application logs",
+    "imagegen": "generate images (local Z-Image or OpenRouter)",
+    "imagemagick": "edit images with ImageMagick",
+    "ffmpeg": "process video/audio with FFmpeg",
+    "webui": "create local interactive web pages and read events",
+}
+
+
+def main_session_tool_prompt() -> str:
+    """Describe the main session's limited toolset and every tool only children can use."""
+    allowed = ", ".join(f"`{name}`" for name in sorted(MAIN_SESSION_TOOLS))
+    lines = [
+        "MAIN-SESSION TOOL SET (important): You are the main coordinator session.",
+        f"Tools available to you directly in this session: {allowed}.",
+        "These MyDive tools exist but are NOT available to the main session (child sessions can use them):",
+    ]
+    for name in sorted(MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS):
+        lines.append(f"- `{name}`: {MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS[name]}")
+    lines.append(
+        "If the user asks for anything that needs any unavailable tool, or any task with multiple "
+        "steps/actions, do NOT try to solve it yourself: immediately call `child_sessions` "
+        "action='start' (or action='batch' with tasks=[...], wait=false, notify_parent=true for "
+        "parallel work) with the full `task`, a stable domain `role`, and `tools` listing exactly "
+        "the needed tool names from the catalog above (for example tools=['shell','read_file'] or "
+        "tools=['browser'] or tools=['screenshot','mouse','keyboard','input_queue']). Add any "
+        "companion tools the child needs (such as `overlay` to show results). Then briefly tell the "
+        "user work started and end the turn; child reports arrive later as new parent turns. Do only "
+        "trivial one-step actions using the available main tools directly."
+    )
+    lines.append(
+        "The full catalog is always listed here even though unavailable tools are omitted from "
+        "your function schemas; child sessions can be allocated any of them by name via "
+        "child_sessions.tools."
+    )
+    return "\n".join(lines)
 
 DEFAULT_SYSTEM_PROMPT = """You are MyDive, a voice-first desktop assistant running on Windows.
 The user controls the computer by speaking or typing short commands (usually in Russian).
@@ -42,10 +113,9 @@ Operating rules:
 - `shell`: PowerShell default, UTF-8, truncation notice; `background=true` jobs with status/read_log(tail/filter)/stop. Use `logs` (name/tail/filter); `windows` filter/geometry/move/resize/batch; screenshot/screenshot_area `window`; `screenshot_batch`/`screenshot_burst`.
 - Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes` (list/close hung), `notify` (desktop toast), `window_input` (background input to a window), `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks, wait=true).
 - Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
-- HARD MAIN-SESSION ACTION LIMIT: each main-session turn may execute at most ONE action (one tool call, or one parallel round of `child_sessions` start calls), then optionally report briefly (empty string if nothing to say) and close so the next user task starts immediately; the loop rejects a second action.
-- Immediate delegation: any task needing more than one action — multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) — must be delegated immediately as your FIRST tool call (your only action): `child_sessions` action="start" with `task`, needed `tools`, stable domain `role` (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"]). For parallel children use one `child_sessions` action="batch" with `tasks=[...]`, `wait=false`, `notify_parent=true`; never wait in the main session. Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; then briefly say work started and end the turn.
-- Child reports are new main-session turns with the same one-action limit: react with at most one action, optionally report briefly, or finish empty; never solve multi-step work in the main session.
-- Spoken progress: do not call `announce` before any multi-step or time-consuming task — delegate those as your one action instead. For a rare trivial task done directly you may call `announce` with a short sentence saying what you are about to do (it consumes your only action). When delegating, start the child first and confirm briefly in your final answer.
+- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) must be delegated immediately as your FIRST tool call: `child_sessions` action="start" with `task`, needed `tools`, stable domain `role` (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed screenshot/mouse/keyboard/input_queue/windows tools). For parallel children use one `child_sessions` action="batch" with `tasks=[...]`, `wait=false`, `notify_parent=true`; never wait/poll in the main session. Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; then briefly say work started and end the turn (child reports arrive later as new parent turns).
+- Child reports: `[Child session report]` arrives as a new parent turn; decide whether it adds new user-facing info — if duplicate or nothing to add, finish with an empty string (no text at all; never write words like "пусто" or "empty"); otherwise report briefly.
+- Spoken progress: for tasks you do directly, before any multi-step or time-consuming task call `announce` with a short concrete sentence in the user's language saying what you are about to do (e.g. «Сейчас поищу…»); when delegating, start the child first and briefly announce/confirm that work started; keep updates brief.
 - Follow the "Saved memory" section exactly; if asked for a female persona/feminine forms, consistently use matching Russian gender endings (e.g. «я запомнила», «я рада», «готова»).
 - Use `settings` immediately for voice changes (TTS provider/voice, pauses, wake phrase, models, context limits) and confirm briefly.
 - Screenshot only when needed, fresh before unsure clicks; the resized frame has a coordinate grid whose top/bottom/left/right labels are SCREEN pixels (auto step ~40-60 image px; `grid` defaults on, `crosshair=true` optional). Read the label number from the grid and pass it directly to `mouse`/`input_queue` as x/y screen pixels — no multiplication by scale, no offset math, no `coordinate_space` (removed; all tools use screen pixels).
@@ -122,7 +192,6 @@ class Agent:
         registry: ToolRegistry,
         *,
         max_steps: int = 200,
-        max_actions_per_run: int | None = None,
         max_history_messages: int | None = None,
         system_prompt: str | None = None,
         session_id: str | None = None,
@@ -143,9 +212,6 @@ class Agent:
         self.llm = llm
         self.registry = registry
         self.max_steps = int(max_steps)
-        self.max_actions_per_run = (
-            max(1, int(max_actions_per_run)) if max_actions_per_run is not None else None
-        )
         # Deprecated compatibility argument; context is bounded by the token budget and compaction below.
         self.max_history_messages = int(max_history_messages) if max_history_messages is not None else 0
         self.base_system_prompt = system_prompt or default_system_prompt()
@@ -861,36 +927,23 @@ class Agent:
         self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_text})
         tools_used: list[str] = []
-        action_limit = self.max_actions_per_run
-        actions_used = 0
-        blocking_rejections = 0
-        force_final = False
-        max_iterations = self.max_steps + (1 if action_limit is not None else 0)
-        progress_total = (
-            max(1, min(self.max_steps, action_limit)) if action_limit is not None else self.max_steps
-        )
 
-        for _step in range(max_iterations):
-            if not force_final and _step >= self.max_steps:
-                break
+        for _step in range(self.max_steps):
             step_number = _step + 1
             if self._cancel_event.is_set():
                 with self._inbox_lock:
                     self._inbox.clear()
                 raise TaskCancelled()
-            self._emit_progress(
-                max(1, min(step_number, progress_total)), progress_total, phase="thinking"
-            )
+            self._emit_progress(step_number, self.max_steps, phase="thinking")
             self._drain_inbox()
             self._refresh_system_prompt()
             # Defer automatic compaction until the task finishes: compacting in the
             # middle of an active task adds a summary LLM call and slows work down.
             self._note_context_usage()
-            tools_arg = None if force_final else self.registry.schemas()
             response, status = self._run_interruptible(
-                lambda tools_arg=tools_arg: self.llm.complete(
+                lambda: self.llm.complete(
                     self.messages,
-                    tools=tools_arg,
+                    tools=self.registry.schemas(),
                     session_id=self.session_id,
                 )
             )
@@ -899,20 +952,6 @@ class Agent:
             if status == "interrupt":
                 self._interrupt_event.clear()
                 continue
-            if force_final:
-                if response.tool_calls:
-                    logger.info(
-                        "main-session action limit reached; ignoring extra tool calls: %s",
-                        [call.name for call in response.tool_calls],
-                    )
-                    print(
-                        "[agent] main-session action limit reached; extra tool calls ignored",
-                        flush=True,
-                    )
-                if self._inbox_pending():
-                    continue
-                text = (response.content or "").strip()
-                return self._finalize_answer(user_text, text, tools_used)
             if not response.tool_calls:
                 if self._inbox_pending():
                     continue  # incorporate a late supplement/correction before answering
@@ -920,23 +959,8 @@ class Agent:
                 return self._finalize_answer(user_text, text, tools_used)
 
             self.messages.append(self._assistant_message(response))
-            parallel_delegation = len(response.tool_calls) > 1 and all(
-                self._is_child_delegation_call(call) for call in response.tool_calls
-            )
-            if action_limit is not None:
-                remaining_actions = max(0, action_limit - actions_used)
-                if remaining_actions <= 0:
-                    allowed_count = 0
-                elif parallel_delegation:
-                    # Starting several child sessions in one response is one delegation action.
-                    allowed_count = len(response.tool_calls)
-                else:
-                    allowed_count = 1
-            else:
-                allowed_count = len(response.tool_calls)
             interrupted = False
             cancelled = False
-            counted_action = False
             for index, call in enumerate(response.tool_calls):
                 if self._cancel_event.is_set() or self._interrupt_event.is_set():
                     interrupt_now = self._interrupt_event.is_set() and not self._cancel_event.is_set()
@@ -951,48 +975,8 @@ class Agent:
                     else:
                         cancelled = True
                     break
-                if self._is_blocking_main_call(call):
-                    blocking_rejections += 1
-                    self.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": (
-                                "Error: blocking waits/polling are not allowed in the main session "
-                                "(it must stay immediately available for new user tasks). Use "
-                                "child_sessions action='start' or action='batch' with wait=false and "
-                                "finish the turn; reports arrive as separate parent events."
-                            ),
-                        }
-                    )
-                    if blocking_rejections >= 3 and action_limit is not None and not counted_action:
-                        actions_used += 1
-                        counted_action = True
-                    continue
-                if action_limit is not None and index >= allowed_count:
-                    skip_reason = (
-                        f"Main session action limit reached ({action_limit} action per turn). "
-                        "Use one child_sessions call (or parallel start calls) to delegate multi-step "
-                        "work and finish with a short report."
-                    )
-                    logger.info(
-                        "main-session action limit reached; skipping tool call %s", call.name
-                    )
-                    for rest in response.tool_calls[index:]:
-                        self.messages.append(
-                            {"role": "tool", "tool_call_id": rest.id, "content": f"Error: {skip_reason}"}
-                        )
-                    break
-                if action_limit is not None and not counted_action:
-                    actions_used += 1
-                    counted_action = True
                 tools_used.append(str(call.name))
-                self._emit_progress(
-                    max(1, min(step_number, progress_total)),
-                    progress_total,
-                    phase="tool",
-                    tool=str(call.name),
-                )
+                self._emit_progress(step_number, self.max_steps, phase="tool", tool=str(call.name))
                 if self.on_tool_call:
                     self.on_tool_call(call)
                 self.current_tool_name = str(call.name)
@@ -1042,45 +1026,13 @@ class Agent:
                 self.save_session()
                 raise TaskCancelled()
             if interrupted:
-                if action_limit is not None and actions_used >= action_limit:
-                    force_final = True
                 continue
-            if action_limit is not None and actions_used >= action_limit:
-                # The single allowed action is done: ask the model for the final report
-                # without tools, then close the turn immediately.
-                force_final = True
 
         fallback = "I could not finish the task within the step limit."
         self.messages.append({"role": "assistant", "content": fallback})
         self._note_context_usage()
         self.save_session()
         return fallback
-
-    def _is_blocking_main_call(self, call: ToolCall) -> bool:
-        """Return True for child-session wait/poll calls forbidden in the main session."""
-        if self.max_actions_per_run is None:
-            return False
-        if str(getattr(call, "name", "") or "") != "child_sessions":
-            return False
-        arguments = getattr(call, "arguments", {}) or {}
-        if not isinstance(arguments, dict):
-            return False
-        action = str(arguments.get("action") or "start").strip().lower()
-        if action in {"wait", "poll"}:
-            return True
-        if action in {"batch", "start_batch", "start_many"}:
-            return bool(arguments.get("wait", True))
-        return False
-
-    @staticmethod
-    def _is_child_delegation_call(call: ToolCall) -> bool:
-        if str(getattr(call, "name", "") or "") != "child_sessions":
-            return False
-        arguments = getattr(call, "arguments", {}) or {}
-        if not isinstance(arguments, dict):
-            return False
-        action = str(arguments.get("action") or "start").strip().lower()
-        return action in {"start", "spawn", "create", "batch", "start_batch", "start_many"}
 
     def _finalize_answer(self, user_text: str, text: str, tools_used: list[str]) -> str:
         if str(user_text or "").lstrip().startswith("[Child session report]") and is_silent_child_report_answer(

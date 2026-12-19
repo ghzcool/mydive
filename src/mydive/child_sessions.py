@@ -532,8 +532,7 @@ class ChildSessionManager:
             "answer or announcement already spoken, or no user-facing voice output is needed, finish with an "
             "empty string (no text at all; never write words like 'пусто' or 'empty') so nothing is voiced. "
             "Otherwise briefly inform the user about the outcome in their language without repeating the task, "
-            "and never start a second narration while another speech is active. The parent main session may "
-            "execute at most one action per turn, so this report is its own brief parent turn."
+            "and never start a second narration while another speech is active."
         )
         return "\n".join(lines)
 

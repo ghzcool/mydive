@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from ..agent import MAIN_SESSION_MAX_ACTIONS
 from ..app import build_agent
 from ..config import Config
 from ..llm.base import ToolCall
@@ -64,7 +63,6 @@ def run_ask(cfg: Config, text: str) -> str:
         on_tool_call=on_call,
         on_tool_result=on_result,
         notify=console_notify,
-        max_actions_per_run=MAIN_SESSION_MAX_ACTIONS,
     )
     return agent.run(text)
 
@@ -79,7 +77,6 @@ def run_chat(cfg: Config) -> int:
         on_tool_call=on_call,
         on_tool_result=on_result,
         notify=console_notify,
-        max_actions_per_run=MAIN_SESSION_MAX_ACTIONS,
     )
     print("MyDive text chat. Type a command, or 'exit' / Ctrl+C to quit.")
     while True:

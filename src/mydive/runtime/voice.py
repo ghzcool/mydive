@@ -10,7 +10,6 @@ import time
 from typing import Any, Callable
 
 from ..agent import TaskCancelled, is_silent_child_report_answer
-from ..agent import MAIN_SESSION_MAX_ACTIONS
 from ..app import build_agent
 from ..audio.capture import Microphone
 from ..audio.player import AudioPlayer
@@ -1837,7 +1836,6 @@ def build_voice_assistant(
         webui_server=webui_server,
         emergency_callback=emergency_callback,
         state_provider=state_provider,
-        max_actions_per_run=MAIN_SESSION_MAX_ACTIONS,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),

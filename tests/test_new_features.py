@@ -1401,6 +1401,101 @@ def test_desktop_ready_notice_shows_and_auto_hide_waits_for_ready(monkeypatch, t
     app.processEvents()
 
 
+def test_indicator_stays_visible_while_child_sessions_active(monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    import mydive.desktop.app as app_mod
+    from mydive.desktop.app import DesktopController
+
+    scheduled: list[tuple[int, Any]] = []
+
+    class FakeTimer:
+        @staticmethod
+        def singleShot(ms, cb):
+            scheduled.append((ms, cb))
+
+    monkeypatch.setattr(app_mod, "QTimer", FakeTimer)
+
+    class FakeIndicator:
+        def __init__(self):
+            self.calls: list[tuple[Any, ...]] = []
+            self._state = "waiting_wake"
+
+        def state(self):
+            return self._state
+
+        def set_notice(self, text):
+            self.calls.append(("notice", text))
+
+        def cancel_fade(self):
+            self.calls.append(("cancel_fade",))
+
+        def show_with_fade(self, duration=180):
+            self.calls.append(("show", duration))
+
+        def fade_out(self, delay=0, duration=450):
+            self.calls.append(("fade_out", delay, duration))
+
+        def hide_now(self):
+            self.calls.append(("hide_now",))
+
+        def isVisible(self):
+            return True
+
+        def is_fading_out(self):
+            return False
+
+    class FakeManager:
+        def __init__(self):
+            self.active = [{"session_id": "child-1", "state": "running"}]
+
+        def list_active_sessions(self):
+            return list(self.active)
+
+    class FakeActivity:
+        def __init__(self):
+            self.lines: list[str] = []
+
+        def add(self, line):
+            self.lines.append(line)
+
+    class FakeController:
+        def __init__(self):
+            self.activity = FakeActivity()
+            self.indicator = FakeIndicator()
+            self.child_manager = FakeManager()
+            self._indicator_enabled = True
+            self._indicator_auto_hide = True
+            self._indicator_ready_delay_ms = 1800
+            self._indicator_fade_ms = 450
+            self._indicator_hide_delay_ms = 1200
+
+        def _clear_ready_notice(self):
+            DesktopController._clear_ready_notice(self)
+
+    controller = FakeController()
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("cancel_fade",) in controller.indicator.calls
+    assert ("show", 180) in controller.indicator.calls
+    assert not any(call[0] in {"fade_out", "hide_now"} for call in controller.indicator.calls)
+
+    # Ready notice must not schedule auto-hide while a child session is active.
+    controller.indicator.calls.clear()
+    DesktopController._on_ready_to_listen(controller)
+    assert not any(call[0] == "fade_out" for call in controller.indicator.calls)
+    assert scheduled and scheduled[-1][0] == 1800
+
+    # Once all child sessions finished, waiting_wake may fade out again.
+    controller.indicator.calls.clear()
+    controller.child_manager.active.clear()
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("fade_out", 1200, 450) in controller.indicator.calls
+    app.processEvents()
+
+
 def test_screen_lock_detection_and_voice_ignores_wake_word_when_locked(monkeypatch):
     from mydive.desktop import screen_lock
 

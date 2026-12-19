@@ -103,6 +103,7 @@ var
   WakePhraseEdit, StartTimeoutEdit, SilenceMsEdit: TNewEdit;
   LastProviderIndex: Integer;
   ConfigExistedBefore: Boolean;
+  ResourcesProgressPage: TOutputProgressWizardPage;
 
 function LanguageCodeAt(Index: Integer): String;
 begin
@@ -313,6 +314,9 @@ begin
   SilenceMsEdit := TNewEdit.Create(VoicePage);
   PlaceEdit(VoicePage, SilenceMsEdit, 162, False);
   SilenceMsEdit.Text := '1200';
+
+  ResourcesProgressPage := CreateOutputProgressPage('Скачивание ресурсов',
+    'Загрузка моделей и компонентов MyDive…');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -518,9 +522,10 @@ const
 
 procedure InstallResources;
 var
-  ResultCode: Integer;
-  ScriptPath, DataDir, LogPath, Params: String;
-  Skip: String;
+  ResultCode, Attempts, Percent, Downloaded, Total, Done: Integer;
+  ScriptPath, DataDir, LogPath, Params, Skip, Detail, LabelText, ErrorText, LastDetail: String;
+  ProgressPath: String;
+  ProgressLines: TArrayOfString;
 begin
   Skip := ExpandConstant('{param:SKIPRESOURCES|0}');
   if Skip = '1' then
@@ -530,17 +535,82 @@ begin
   ScriptPath := ExpandConstant('{tmp}\mydive-install-resources.ps1');
   if not FileExists(ScriptPath) then
     Exit;
-  Params := '/NoProfile /ExecutionPolicy Bypass -File "' + ScriptPath + '" -DataDir "' + DataDir + '" -ManifestUrl "' + ResourceManifestUrl + '" -Log "' + LogPath + '"';
-  if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    if not WizardSilent then
-      MsgBox('Не удалось запустить загрузку ресурсов. Подробности: ' + LogPath, mbError, MB_OK);
-  end
-  else if ResultCode <> 0 then
-  begin
-    if not WizardSilent then
-      MsgBox('Ресурсы не загружены (код ' + IntToStr(ResultCode) + '). Приложение попробует догрузить их при запуске. Лог: ' + LogPath, mbError, MB_OK);
+  ProgressPath := AddBackslash(DataDir) + 'logs\install-resources.progress';
+  DeleteFile(ProgressPath);
+  Params := '/NoProfile /ExecutionPolicy Bypass -File "' + ScriptPath + '" -DataDir "' + DataDir + '" -ManifestUrl "' + ResourceManifestUrl + '" -Log "' + LogPath + '" -ProgressPath "' + ProgressPath + '"';
+  ResourcesProgressPage.SetText('Скачивание ресурсов', 'Подготовка к загрузке…');
+  ResourcesProgressPage.SetProgress(0, 0);
+  ResourcesProgressPage.Show;
+  LastDetail := '';
+  ErrorText := '';
+  Done := 0;
+  try
+    if not Exec('powershell.exe', Params, '', SW_HIDE, ewNoWait, ResultCode) then
+    begin
+      ErrorText := 'не удалось запустить загрузку ресурсов';
+      Done := 1;
+    end;
+    Attempts := 0;
+    while (Done = 0) and (Attempts < 80000) do
+    begin
+      if FileExists(ProgressPath) then
+      begin
+        if LoadStringsFromFile(ProgressPath, ProgressLines) then
+        begin
+          if GetArrayLength(ProgressLines) >= 5 then
+          begin
+            Percent := StrToIntDef(Trim(ProgressLines[0]), -1);
+            Downloaded := StrToIntDef(Trim(ProgressLines[1]), 0);
+            Total := StrToIntDef(Trim(ProgressLines[2]), 0);
+            LabelText := Trim(ProgressLines[3]);
+            Done := StrToIntDef(Trim(ProgressLines[4]), 0);
+            if GetArrayLength(ProgressLines) >= 6 then
+              ErrorText := Trim(ProgressLines[5])
+            else
+              ErrorText := '';
+            if (Percent >= 0) and (Total > 0) then
+              ResourcesProgressPage.SetProgress(Percent, 100)
+            else
+              ResourcesProgressPage.SetProgress(0, 0);
+            Detail := 'Загрузка моделей и компонентов MyDive';
+            if Total > 0 then
+              Detail := Format('%s: %d / %d МБ', [Detail, Downloaded, Total]);
+            if Percent >= 0 then
+              Detail := Format('%s (%d%%)', [Detail, Percent]);
+            if LabelText <> '' then
+              Detail := Detail + ' — ' + LabelText;
+            if Detail <> LastDetail then
+            begin
+              ResourcesProgressPage.SetText('Скачивание ресурсов', Detail);
+              LastDetail := Detail;
+            end;
+          end;
+        end;
+      end;
+      if Done = 0 then
+      begin
+        Sleep(200);
+        Attempts := Attempts + 1;
+      end;
+    end;
+    if Done = 0 then
+      ErrorText := 'превышено время ожидания загрузки ресурсов (лог: ' + LogPath + ')';
+  finally
+    ResourcesProgressPage.Hide;
   end;
+  if (ErrorText <> '') and (not WizardSilent) then
+    MsgBox('Ресурсы не загружены: ' + ErrorText + #13#10 + 'Приложение попробует догрузить их при запуске. Лог: ' + LogPath, mbError, MB_OK);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // Stop any stable-diffusion.cpp runtime process before copying files (older app
+  // versions may not have killed it yet).
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM sd-server.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM sd-cli.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
