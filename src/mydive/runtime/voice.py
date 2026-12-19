@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable
 
 from ..agent import TaskCancelled, is_silent_child_report_answer
+from ..agent import MAIN_SESSION_MAX_ACTIONS
 from ..app import build_agent
 from ..audio.capture import Microphone
 from ..audio.player import AudioPlayer
@@ -464,13 +465,15 @@ class VoiceAssistant:
         with self._parent_events_lock:
             return len(self._parent_events)
 
-    def _take_parent_events(self) -> str | None:
+    def _take_parent_event(self) -> str | None:
+        """Pop one queued child-session report so each completion gets its own parent turn."""
         with self._parent_events_lock:
             if not self._parent_events:
                 return None
-            messages = list(self._parent_events)
-            self._parent_events.clear()
-        return "\n\n".join(messages)
+            return self._parent_events.pop(0)
+
+    def _take_parent_events(self) -> str | None:
+        return self._take_parent_event()
 
     def _speech_chunks(self, text: str) -> list[str]:
         normalized = " ".join(str(text or "").split())
@@ -1510,7 +1513,7 @@ class VoiceAssistant:
                     parent_pending_since = time.monotonic()
                 quiet_since = max(parent_pending_since, self._last_mic_activity_at)
                 if time.monotonic() - quiet_since >= self._parent_event_quiet_s:
-                    event = self._take_parent_events()
+                    event = self._take_parent_event()
                     if event is not None:
                         return PARENT_EVENT_MARK + event
                     parent_pending_since = None
@@ -1768,6 +1771,9 @@ def build_voice_assistant(
                         "role": item.get("role"),
                         "state": item.get("state"),
                         "current_tool": item.get("current_tool"),
+                        "phase": item.get("phase"),
+                        "context_percent": item.get("context_percent"),
+                        "context_ratio": item.get("context_ratio"),
                     }
                     for item in child_manager.list_active_sessions()
                     if isinstance(item, dict)
@@ -1831,6 +1837,7 @@ def build_voice_assistant(
         webui_server=webui_server,
         emergency_callback=emergency_callback,
         state_provider=state_provider,
+        max_actions_per_run=MAIN_SESSION_MAX_ACTIONS,
     )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .agent import Agent, default_system_prompt
+from .agent import Agent, MAIN_SESSION_MAX_ACTIONS, default_system_prompt
 from .config import Config
 from .llm import create_llm
 
@@ -36,6 +36,7 @@ def build_agent(
     session_path: str | Path | None = None,
     emergency_callback: Any = None,
     state_provider: Callable[[], dict[str, Any]] | None = None,
+    max_actions_per_run: int | None = MAIN_SESSION_MAX_ACTIONS,
 ) -> Agent:
     """Create an Agent using the active LLM provider and built-in tools."""
     llm = llm or create_llm(cfg)
@@ -78,6 +79,7 @@ def build_agent(
         llm,
         registry,
         max_steps=int(cfg.get("llm.max_steps", 200)),
+        max_actions_per_run=max_actions_per_run,
         system_prompt=system_prompt,
         confirm=confirm,
         on_tool_call=on_tool_call,

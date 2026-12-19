@@ -6,10 +6,10 @@ import math
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from ..i18n import tr
-from .state import display_text, state_info
+from .state import child_activity_info, display_text, state_info
 
 DEFAULT_INDICATOR_WIDTH = 240
 MIN_INDICATOR_WIDTH = 180
@@ -21,6 +21,7 @@ class IndicatorWindow(QWidget):
     """Pill-shaped overlay showing what the assistant is doing right now."""
 
     moved = Signal(int, int)
+    geometry_changed = Signal()
     settings_requested = Signal()
     stop_requested = Signal()
     log_requested = Signal()
@@ -417,6 +418,20 @@ class IndicatorWindow(QWidget):
             return
         super().mousePressEvent(event)
 
+    def moveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().moveEvent(event)
+        try:
+            self.geometry_changed.emit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        try:
+            self.geometry_changed.emit()
+        except Exception:  # noqa: BLE001
+            pass
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             new_pos = event.globalPosition().toPoint() - self._drag_offset
@@ -448,3 +463,144 @@ class IndicatorWindow(QWidget):
             return
         geo = screen.availableGeometry()
         self.move(geo.left() + (geo.width() - self.width()) // 2, geo.bottom() - self.height() - 64)
+
+
+class ChildSessionDotsWindow(QWidget):
+    """Small always-on-top row of colored circles above the indicator for active child sessions."""
+
+    session_selected = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resize(24, 26)
+        self._sessions: list[dict] = []
+        self._circles: list[tuple[QRectF, dict]] = []
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(90)
+        self._timer.timeout.connect(self._tick)
+
+    def sessions(self) -> list[dict]:
+        return [dict(item) for item in self._sessions]
+
+    def set_sessions(self, sessions: list[dict] | None) -> None:
+        active = [dict(item) for item in (sessions or []) if isinstance(item, dict)]
+        active = [item for item in active if str(item.get("state") or "running") == "running"]
+        self._sessions = active
+        width = max(26, 10 + len(active) * 22) if active else 24
+        self.setFixedSize(width, 26)
+        self._rebuild_circles()
+        if active:
+            if not self.isVisible():
+                self.show()
+            self.raise_()
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self.hide()
+        self.update()
+
+    def _rebuild_circles(self) -> None:
+        count = len(self._sessions)
+        diameter = 14.0
+        gap = 8.0
+        total = count * diameter + max(0, count - 1) * gap
+        start_x = max(5.0, (self.width() - total) / 2.0)
+        y = (self.height() - diameter) / 2.0
+        self._circles = [
+            (QRectF(start_x + index * (diameter + gap), y, diameter, diameter), session)
+            for index, session in enumerate(self._sessions)
+        ]
+
+    def circle_rects(self) -> list[QRectF]:
+        return [rect for rect, _session in self._circles]
+
+    def session_at(self, pos: QPointF) -> str:
+        for rect, session in self._circles:
+            probe = rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+            if probe.contains(pos):
+                return str(session.get("session_id") or session.get("id") or "")
+        return ""
+
+    def _tick(self) -> None:
+        if not self._sessions:
+            self._timer.stop()
+            return
+        self._phase = (self._phase + 0.08) % 1.0
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        try:
+            self._paint_dots()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _paint_dots(self) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        wave = 0.5 + 0.5 * math.sin(self._phase * 2.0 * math.pi)
+        for rect, session in self._circles:
+            activity = child_activity_info(session)
+            color = QColor(str(activity.get("color") or "#9b59b6"))
+            center = rect.center()
+            halo = QColor(color)
+            halo.setAlpha(int(45 + 65 * wave))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(center, rect.width() / 2.0 + 3.0 + 1.5 * wave, rect.height() / 2.0 + 3.0 + 1.5 * wave)
+            painter.setBrush(color)
+            painter.setPen(QPen(QColor(255, 255, 255, 190), 1.2))
+            painter.drawEllipse(rect)
+        painter.end()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        sid = self.session_at(event.position())
+        if sid:
+            session = next(
+                (
+                    item
+                    for item in self._sessions
+                    if str(item.get("session_id") or item.get("id") or "") == sid
+                ),
+                {},
+            )
+            activity = child_activity_info(session)
+            name = str(session.get("name") or sid)
+            role = tr(str(session.get("role") or "общая"))
+            percent = session.get("context_percent")
+            context = (
+                " | " + tr("Контекст: {}%").format(int(round(float(percent or 0))))
+                if percent is not None
+                else ""
+            )
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                f"{name} ({role}): {activity['label']}{context}",
+                self,
+            )
+        else:
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.button() == Qt.MouseButton.LeftButton:
+            sid = self.session_at(event.position())
+            if sid:
+                self.session_selected.emit(sid)
+                event.accept()
+                return
+        super().mousePressEvent(event)

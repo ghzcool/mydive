@@ -218,4 +218,8 @@ MORE: dict[str, str] = {
     "сохранён в {} (пусто — не менять)": "saved in {} (empty = keep unchanged)",
     "задано в {} (пусто — не менять)": "set in {} (empty = keep unchanged)",
     "Не удалось сжать сессию: {}": "Failed to compact session: {}",
+    "Журнал сессии:": "Session log:",
+    "Действие недоступно.": "Action unavailable.",
+    "Контекст": "Context",
+    "Контекст: {}%": "Context: {}%",
 }

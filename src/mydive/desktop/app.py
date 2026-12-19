@@ -46,6 +46,7 @@ from ..updater import (
 )
 from .activity import (
     ActivityLog,
+    ChildSessionDetailsDialog,
     LogWindow,
     install_activity_capture,
     install_crash_logging,
@@ -57,6 +58,7 @@ from .hotkey import GlobalHotkeyMonitor
 from .indicator import (
     DEFAULT_INDICATOR_OPACITY,
     DEFAULT_INDICATOR_WIDTH,
+    ChildSessionDotsWindow,
     IndicatorWindow,
 )
 from .overlay import OverlayManager
@@ -127,6 +129,7 @@ class _Bridge(QObject):
     progress_changed = Signal(object)
     wait_progress_changed = Signal(object)
     context_action = Signal(str)
+    child_state_changed = Signal()
     ready = Signal()
     update_result = Signal(object)
     update_downloaded = Signal(object)
@@ -146,6 +149,7 @@ class DesktopController(QObject):
         self._icons: dict[str, QIcon] = {}
         self._dialog: SettingsDialog | None = None
         self._log_window: LogWindow | None = None
+        self._child_detail_dialogs: dict[str, ChildSessionDetailsDialog] = {}
         self._context_percent = 0
         self._context_used = 0
         self._context_limit = 0
@@ -203,6 +207,7 @@ class DesktopController(QObject):
         except Exception as exc:  # noqa: BLE001 - web pages are optional
             self.activity.add(f"[webui] server not started: {exc}")
         self.indicator = IndicatorWindow()
+        self.child_dots = ChildSessionDotsWindow()
         self.tray = QSystemTrayIcon(self)
         self._build_actions()
         self._build_menu()
@@ -214,6 +219,8 @@ class DesktopController(QObject):
         self.indicator.settings_requested.connect(self.open_settings)
         self.indicator.stop_requested.connect(self.stop_current_task)
         self.indicator.log_requested.connect(self.open_log)
+        self.indicator.geometry_changed.connect(self._position_child_dots)
+        self.child_dots.session_selected.connect(self.open_child_session_details)
 
         self.bridge.state_changed.connect(self._on_state)
         self.bridge.transcript.connect(self._on_transcript)
@@ -225,6 +232,7 @@ class DesktopController(QObject):
         self.bridge.progress_changed.connect(self._on_progress)
         self.bridge.wait_progress_changed.connect(self._on_wait_progress)
         self.bridge.context_action.connect(self._on_context_action)
+        self.bridge.child_state_changed.connect(self._on_child_state_changed)
         self.bridge.ready.connect(self._on_ready_to_listen)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
@@ -236,6 +244,7 @@ class DesktopController(QObject):
             overlay=self.overlay,
             on_report=self._on_child_session_report,
             on_log=self.activity.add,
+            on_state_changed=lambda: self.bridge.child_state_changed.emit(),
         )
         self._clipboard_monitor = None
         try:
@@ -415,6 +424,76 @@ class DesktopController(QObject):
             except Exception:  # noqa: BLE001
                 write_crash_log("[child-session] enqueue parent report failed: " + traceback.format_exc())
 
+    @_guard_slot
+    def _on_child_state_changed(self) -> None:
+        self._refresh_child_dots()
+
+    def _refresh_child_dots(self) -> None:
+        manager = getattr(self, "child_manager", None)
+        sessions: list[dict[str, Any]] = []
+        if manager is not None and getattr(self, "_indicator_enabled", True):
+            try:
+                sessions = [
+                    item
+                    for item in manager.list_active_sessions()
+                    if isinstance(item, dict) and item.get("state") == "running"
+                ]
+            except Exception:  # noqa: BLE001
+                sessions = []
+        try:
+            self.child_dots.set_sessions(sessions)
+            if sessions:
+                self._position_child_dots()
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] child dots update failed: {exc}")
+
+    @_guard_slot
+    def _position_child_dots(self) -> None:
+        dots = getattr(self, "child_dots", None)
+        indicator = getattr(self, "indicator", None)
+        if dots is None or indicator is None or not dots.isVisible():
+            return
+        width = dots.width()
+        height = dots.height()
+        x = indicator.x() + max(0, (indicator.width() - width) // 2)
+        y = indicator.y() - height - 2
+        screen = self.app.screenAt(indicator.geometry().center()) or self.app.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            if y < geo.top():
+                y = indicator.y() + indicator.height() + 2
+            x = max(geo.left(), min(x, geo.right() - width + 1))
+            y = max(geo.top(), min(y, geo.bottom() - height + 1))
+        dots.move(int(x), int(y))
+
+    @_guard_slot
+    def open_child_session_details(self, session_id: str) -> None:
+        sid = str(session_id or "").strip()
+        manager = getattr(self, "child_manager", None)
+        if not sid or manager is None:
+            return
+        existing = self._child_detail_dialogs.get(sid)
+        if existing is not None:
+            try:
+                existing.refresh()
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            except Exception:  # noqa: BLE001
+                self._child_detail_dialogs.pop(sid, None)
+                try:
+                    existing.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        dialog = ChildSessionDetailsDialog(manager, sid, None)
+        dialog.setWindowIcon(self._icon(self.indicator.state()))
+        dialog.finished.connect(lambda *_args, key=sid: self._child_detail_dialogs.pop(key, None))
+        self._child_detail_dialogs[sid] = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     # --- resources (models) update, separate from app updates ----------
     @_guard_slot
     def update_resources(self, manual: bool = True) -> None:
@@ -564,6 +643,7 @@ class DesktopController(QObject):
                     overlay=getattr(self, "overlay", None),
                     child_manager=getattr(self, "child_manager", None),
                     webui_server=getattr(self, "web_server", None),
+                    max_actions_per_run=None,
                 )
                 run.agent = agent
                 if run.cancelled:
@@ -1308,6 +1388,7 @@ class DesktopController(QObject):
             )
         )
         self._apply_state(self.indicator.state(), self.indicator.detail())
+        self._refresh_child_dots()
 
     @_guard_slot
     def _apply_settings_saved(self) -> None:
@@ -1421,6 +1502,7 @@ class DesktopController(QObject):
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
         if hasattr(self, "bound_indicator"):
             self._apply_state(self.indicator.state(), self.indicator.detail())
+        self._position_child_dots()
 
     @_guard_slot
     def _set_indicator_visible(self, visible: bool) -> None:
@@ -1433,6 +1515,7 @@ class DesktopController(QObject):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             self.indicator.hide_now()
+        self._refresh_child_dots()
 
     def _restore_indicator(self) -> None:
         raw_visible = self.qsettings.value("indicator_visible", True)
@@ -1477,12 +1560,22 @@ class DesktopController(QObject):
             self.tray.hide()
             if self._log_window is not None:
                 self._log_window.close()
+            for child_dialog in list(self._child_detail_dialogs.values()):
+                try:
+                    child_dialog.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._child_detail_dialogs.clear()
             try:
                 self.overlay.close_all()
             except Exception:  # noqa: BLE001
                 pass
             try:
                 self.child_manager.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.child_dots.close()
             except Exception:  # noqa: BLE001
                 pass
             try:

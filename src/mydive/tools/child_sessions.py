@@ -14,27 +14,36 @@ class ChildSessionsTool(Tool):
     name = "child_sessions"
     description = (
         "Delegate background work to reusable child sessions so the main session stays free. "
-        "REQUIRED ROUTING: any task with multiple steps or noticeable duration (browser/web research, "
-        "weather, image/video/media work, file processing, shell/OpenCode/coding, multi-step GUI automation) "
-        "MUST be delegated immediately by calling action='start' as your FIRST tool call, before announce "
-        "or doing steps in the parent. Do only trivial one-step actions locally. The parent allocates ONLY "
-        "the tools a child needs via the required `tools` list (e.g. research: tools=['browser'] with "
-        "role='research'; images: tools=['imagegen','overlay'] with role='imagegen'; media: "
-        "tools=['ffmpeg','imagemagick'] with role='media'; coding: tools=['opencode'] with role='coding'; GUI: needed screenshot/mouse/keyboard/input_queue/windows tools with role='gui'). "
-        "Use a stable domain role and consistent tool bundle for similar tasks: child sessions are REUSED "
-        "when an idle session with the same role and tool set exists (its conversation history is kept), "
-        "so similar follow-up tasks continue in the same worker; if matching session is busy or none "
+        "HARD MAIN-SESSION LIMIT: the main session may execute at most ONE action (one tool call) "
+        "per invocation/turn, then it must report briefly (or answer empty) and close so the next "
+        "user task can start immediately. Any task needing more than one action must be delegated "
+        "as that single action. REQUIRED ROUTING: any multi-step or time-consuming task (browser/web "
+        "research, weather, image/video/media work, file processing, shell/OpenCode/coding, "
+        "multi-step GUI automation) MUST be delegated immediately by calling action='start' as your "
+        "FIRST tool call, before announce or doing steps in the parent. Do only trivial one-step "
+        "actions locally. To launch several children in parallel with your one action use "
+        "action='batch' with tasks=[...], wait=false and notify_parent=true (a parallel round of "
+        "start calls in one response also counts as that one action); never call wait or "
+        "batch wait=true in the main session. The parent allocates ONLY the tools a child needs via "
+        "the required `tools` list (e.g. research: tools=['browser'] with role='research'; images: "
+        "tools=['imagegen','overlay'] with role='imagegen'; media: tools=['ffmpeg','imagemagick'] "
+        "with role='media'; coding: tools=['opencode'] with role='coding'; GUI: needed "
+        "screenshot/mouse/keyboard/input_queue/windows tools with role='gui'). Use a stable domain "
+        "role and consistent tool bundle for similar tasks: child sessions are REUSED when an idle "
+        "session with the same role and tool set exists (its conversation history is kept), so "
+        "similar follow-up tasks continue in the same worker; if matching session is busy or none "
         "matches, a new child session is created. Children cannot listen to the user, ask questions, "
         "speak to the user or create other child sessions; they work autonomously and report only back "
-        "to the parent session. After action='start', briefly tell the user work started (announce or "
-        "short answer) and end the turn; do not wait/poll in the parent. When the child finishes, a "
-        "[Child session report] arrives later as a new parent event; decide whether it adds new user-facing "
-        "information. If the result is a duplicate or nothing needs to be voiced, finish with an empty string "
-        "(no text at all; never write words like 'пусто' or 'empty'), otherwise briefly inform the user about "
-        "the result in their language. Several children can run in parallel. Use action='list' to inspect sessions, "
-        "'status' for one session, 'wait' to wait for a result (blocks up to timeout_s), 'list_active' "
-        "for running sessions, 'cancel'/'stop' to interrupt one running task, 'cancel_all' to stop every "
-        "running child session, 'delete' to remove an idle session and 'clear' to remove all idle sessions."
+        "to the parent session. After starting children, briefly confirm in your final answer and end "
+        "the turn; do not wait/poll in the parent. Each child completion arrives later as its own "
+        "[Child session report] parent turn (also limited to one action): react with at most one "
+        "action, decide whether it adds new user-facing information, and finish with an empty string "
+        "(no text at all; never write words like 'пусто' or 'empty') when nothing should be voiced. "
+        "Use action='list' to inspect sessions, 'status' for one session (includes context usage), "
+        "'list_active' for running sessions, 'cancel'/'stop' to interrupt one running task, "
+        "'cancel_all' to stop every running child session, 'delete' to remove an idle session and "
+        "'clear' to remove all idle sessions; 'status'/'wait' also work when explicitly needed outside "
+        "the main session."
     )
     parameters = {
         "type": "object",
@@ -119,6 +128,12 @@ class ChildSessionsTool(Tool):
             "allowed_tools",
             "task_count",
             "current_tool",
+            "phase",
+            "used_tokens",
+            "limit_tokens",
+            "context_ratio",
+            "context_percent",
+            "compaction_pending",
             "last_error",
             "last_used_at",
             "messages",
@@ -183,6 +198,7 @@ class ChildSessionsTool(Tool):
                 raise ValueError("too many tasks in batch (max 50)")
             shared_tools = kwargs.get("tools")
             should_wait = bool(kwargs.get("wait", True))
+            default_notify_parent = bool(kwargs.get("notify_parent", not should_wait))
             timeout_s = float(kwargs.get("timeout_s") or 60.0)
             started: list[dict[str, Any]] = []
             for index, item in enumerate(raw_tasks, start=1):
@@ -201,7 +217,7 @@ class ChildSessionsTool(Tool):
                         role=role,
                         name=name,
                         context=context,
-                        notify_parent=bool(item.get("notify_parent", kwargs.get("notify_parent", False))),
+                        notify_parent=bool(item.get("notify_parent", default_notify_parent)),
                         reuse=bool(item.get("reuse", kwargs.get("reuse", True))),
                     )
                     started.append(

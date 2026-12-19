@@ -254,7 +254,7 @@ def install_activity_capture(log: ActivityLog) -> None:
 
 
 class ChildSessionDetailsDialog(QDialog):
-    """Live details dialog for one background child session."""
+    """Live details dialog for one background child session (limited to that child's own log)."""
 
     def __init__(self, child_manager: Any, session_id: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -263,13 +263,16 @@ class ChildSessionDetailsDialog(QDialog):
         self._last_summary = ""
         self._last_prompt = ""
         self._last_activity = ""
+        self._last_log = ""
+        self._context_action_busy = False
+        self._context_action_result: dict[str, str] | None = None
         self.setWindowTitle(tr("MyDive — сессия {}").format(self.session_id))
         self.setWindowFlags(
             self.windowFlags()
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowSystemMenuHint
         )
-        self.resize(760, 620)
+        self.resize(840, 700)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self._summary_label = QLabel(self)
@@ -277,10 +280,18 @@ class ChildSessionDetailsDialog(QDialog):
         self._summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self._summary_label)
 
+        self._context_label = QLabel(self)
+        self._context_label.setWordWrap(True)
+        layout.addWidget(self._context_label)
+        self._context_bar = QProgressBar(self)
+        self._context_bar.setRange(0, 100)
+        self._context_bar.setTextVisible(False)
+        layout.addWidget(self._context_bar)
+
         layout.addWidget(QLabel("Промпт сессии:", self))
         self._prompt_view = QPlainTextEdit(self)
         self._prompt_view.setReadOnly(True)
-        self._prompt_view.setMinimumHeight(120)
+        self._prompt_view.setMinimumHeight(100)
         layout.addWidget(self._prompt_view, 1)
 
         layout.addWidget(QLabel("Что делает сейчас / последние сообщения:", self))
@@ -289,11 +300,36 @@ class ChildSessionDetailsDialog(QDialog):
         self._activity_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         layout.addWidget(self._activity_view, 2)
 
+        layout.addWidget(QLabel("Журнал сессии:", self))
+        self._log_view = QPlainTextEdit(self)
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(2000)
+        self._log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._log_view.setFont(QFont("Consolas", 9))
+        layout.addWidget(self._log_view, 2)
+
+        self._context_status_label = QLabel("", self)
+        self._context_status_label.setWordWrap(True)
+        self._context_status_label.setStyleSheet("color: #555;")
+        layout.addWidget(self._context_status_label)
+
         buttons = QHBoxLayout()
+        self._compact_button = QPushButton("Сжать контекст", self)
+        self._clear_button = QPushButton("Очистить контекст", self)
         refresh_button = QPushButton("Обновить", self)
         close_button = QPushButton("Закрыть", self)
+        self._compact_button.setToolTip(
+            "Суммировать историю этой дочерней сессии независимо от основной сессии."
+        )
+        self._clear_button.setToolTip(
+            "Очистить историю и контекст этой дочерней сессии независимо от основной сессии."
+        )
+        self._compact_button.clicked.connect(lambda: self._guarded_context_action("compact"))
+        self._clear_button.clicked.connect(lambda: self._guarded_context_action("clear"))
         refresh_button.clicked.connect(lambda: self._guarded_refresh())
         close_button.clicked.connect(self.close)
+        buttons.addWidget(self._compact_button)
+        buttons.addWidget(self._clear_button)
         buttons.addWidget(refresh_button)
         buttons.addStretch(1)
         buttons.addWidget(close_button)
@@ -322,7 +358,49 @@ class ChildSessionDetailsDialog(QDialog):
         except Exception:  # noqa: BLE001 - Qt slots must never raise
             write_crash_log("[child details] " + traceback.format_exc())
 
+    def _guarded_context_action(self, action: str) -> None:
+        try:
+            self._request_context_action(action)
+        except Exception:  # noqa: BLE001 - Qt slots must never raise
+            write_crash_log("[child details] " + traceback.format_exc())
+
+    def _request_context_action(self, action: str) -> None:
+        if self.child_manager is None or self._context_action_busy:
+            return
+        method_name = "compact_session_context" if action == "compact" else "clear_session_context"
+        method = getattr(self.child_manager, method_name, None)
+        if not callable(method):
+            self._context_status_label.setText(tr("Действие недоступно."))
+            return
+        self._context_action_busy = True
+        self._compact_button.setEnabled(False)
+        self._clear_button.setEnabled(False)
+        self._context_status_label.setText(tr("Выполняю…"))
+
+        def worker() -> None:
+            try:
+                message = str(method(self.session_id) or "")
+                self._context_action_result = {"message": message, "error": ""}
+            except Exception as exc:  # noqa: BLE001
+                self._context_action_result = {
+                    "message": "",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
+        threading.Thread(
+            target=worker, daemon=True, name="mydive-child-context-action"
+        ).start()
+
     def refresh(self) -> None:
+        payload = self._context_action_result
+        if payload is not None:
+            self._context_action_result = None
+            self._context_action_busy = False
+            self._compact_button.setEnabled(True)
+            self._clear_button.setEnabled(True)
+            text = str(payload.get("message") or payload.get("error") or "")
+            if text:
+                self._context_status_label.setText(text)
         if self.child_manager is None:
             self._summary_label.setText(tr("Менеджер дочерних сессий недоступен."))
             return
@@ -343,6 +421,21 @@ class ChildSessionDetailsDialog(QDialog):
         current_tool = str(info.get("current_tool") or "").strip() or "—"
         messages = info.get("messages")
         task_count = info.get("task_count")
+        context = info.get("context") if isinstance(info.get("context"), dict) else {}
+        used_tokens = int(info.get("used_tokens", context.get("used_tokens", 0)) or 0)
+        limit_tokens = int(info.get("limit_tokens", context.get("limit_tokens", 0)) or 0)
+        ratio = float(info.get("context_ratio", context.get("ratio", 0.0)) or 0.0)
+        percent = info.get("context_percent", context.get("percent"))
+        if percent is None:
+            percent = round(max(0.0, min(1.0, ratio)) * 100.0, 1)
+        compacted = bool(info.get("compacted", context.get("compacted", False)))
+        self._context_label.setText(
+            tr("Контекст сессии: {}% ({} / {} токенов)").format(
+                round(float(percent)), used_tokens, limit_tokens
+            )
+            + (tr(" (сжата)") if compacted else "")
+        )
+        self._context_bar.setValue(int(round(max(0.0, min(1.0, ratio)) * 100.0)))
         summary_lines = [
             tr("ID: {}   Имя: {}   Роль: {}").format(self.session_id, name, role),
             tr("Состояние: {}   Сейчас: {}   Задач выполнено: {}   Сообщений: {}").format(
@@ -404,6 +497,18 @@ class ChildSessionDetailsDialog(QDialog):
         if activity != self._last_activity:
             self._activity_view.setPlainText(activity)
             self._last_activity = activity
+
+        log_lines = info.get("log")
+        if not isinstance(log_lines, list):
+            get_log = getattr(self.child_manager, "get_session_log", None)
+            log_lines = get_log(self.session_id) if callable(get_log) else []
+        log_text = "\n".join(str(x) for x in log_lines)
+        if log_text != self._last_log:
+            self._log_view.setPlainText(log_text)
+            self._last_log = log_text
+            bar = self._log_view.verticalScrollBar()
+            if bar is not None:
+                bar.setValue(bar.maximum())
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         try:
@@ -547,9 +652,9 @@ class LogWindow(QDialog):
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #555;")
         layout.addWidget(hint)
-        self._sessions_table = QTableWidget(0, 7, sessions_tab)
+        self._sessions_table = QTableWidget(0, 8, sessions_tab)
         self._sessions_table.setHorizontalHeaderLabels(
-            ["ID", "Имя", "Роль", "Статус", "Инструменты", "Задача", "Результат"]
+            ["ID", "Имя", "Роль", "Статус", "Контекст", "Инструменты", "Задача", "Результат"]
         )
         self._sessions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._sessions_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -562,6 +667,7 @@ class LogWindow(QDialog):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self._sessions_table, 1)
         buttons = QHBoxLayout()
         self._sessions_refresh_button = QPushButton("Обновить", sessions_tab)
@@ -1010,11 +1116,21 @@ class LogWindow(QDialog):
         table.setRowCount(len(sessions))
         selected_row = -1
         for row, info in enumerate(sessions):
+            context = info.get("context") if isinstance(info.get("context"), dict) else {}
+            used_tokens = int(info.get("used_tokens", context.get("used_tokens", 0)) or 0)
+            limit_tokens = int(info.get("limit_tokens", context.get("limit_tokens", 0)) or 0)
+            percent = info.get("context_percent", context.get("percent", 0.0)) or 0.0
+            context_text = f"{round(float(percent))}%"
+            if limit_tokens:
+                context_text += f" ({used_tokens}/{limit_tokens})"
+            if bool(info.get("compacted", context.get("compacted", False))):
+                context_text += tr(" (сжата)")
             values = [
                 str(info.get("id") or ""),
                 str(info.get("name") or ""),
                 tr(str(info.get("role") or "общая")),
                 str(info.get("state") or ""),
+                context_text,
                 ", ".join(info.get("allowed_tools") or []),
                 str(info.get("current_task") or info.get("last_task") or ""),
                 str(info.get("last_result") or info.get("last_error") or ""),

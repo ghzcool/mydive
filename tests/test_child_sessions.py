@@ -461,3 +461,151 @@ def test_child_sessions_list_filter_is_optional(tmp_path: Path, monkeypatch):
     finally:
         gate.set()
         manager.close()
+
+
+def test_child_session_log_context_usage_and_independent_compaction(tmp_path: Path, monkeypatch):
+    class CompactionLLM(LLMClient):
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, messages, tools=None, session_id=None):
+            self.calls += 1
+            joined = "\n".join(str(m.get("content") or "") for m in messages)
+            if "Compress the conversation above" in joined:
+                return LLMResponse(content="- compacted child summary")
+            return LLMResponse(content="короткий ответ ребёнка")
+
+    llm = CompactionLLM()
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    cfg = _cfg(tmp_path)
+    manager = ChildSessionManager(cfg)
+    try:
+        first = manager.start_task(task="LONG_CHILD_TASK", tools=[], role="long-child")
+        sid1 = first["session_id"]
+        info1 = _wait_idle(manager, sid1)
+        second = manager.start_task(task="SHORT_CHILD_TASK", tools=[], role="short-child")
+        sid2 = second["session_id"]
+        info2 = _wait_idle(manager, sid2)
+        assert sid1 != sid2
+        # Child sessions expose their own context usage information.
+        assert info1["limit_tokens"] == 100000
+        assert info1["used_tokens"] > 0 and info1["context_ratio"] > 0
+        assert info1["context"]["limit_tokens"] == 100000
+        assert info1["context"]["used_tokens"] == info1["used_tokens"]
+
+        # Each child has its own log/context state; records are not mixed.
+        log1 = manager.get_session_log(sid1)
+        log2 = manager.get_session_log(sid2)
+        assert any("LONG_CHILD_TASK" in line for line in log1)
+        assert not any("SHORT_CHILD_TASK" in line for line in log1)
+        assert any("SHORT_CHILD_TASK" in line for line in log2)
+        assert not any("LONG_CHILD_TASK" in line for line in log2)
+        assert any("[result]" in line for line in log1)
+        details1 = manager.get_session_details(sid1)
+        assert details1["log"] == log1
+        assert details1["context"]["limit_tokens"] == 100000
+
+        # Compaction of one child works independently with the same logic as the main
+        # session (idle background summary, saved session updated, context info refreshed).
+        agent1 = manager._sessions[sid1].agent
+        agent2 = manager._sessions[sid2].agent
+        assert agent1 is not None and agent2 is not None and agent1 is not agent2
+        agent1.context_window_tokens = 1000
+        agent1.compact_at_ratio = 0.5
+        agent1.messages.append({"role": "user", "content": "подробности " * 400})
+        agent1.messages.append({"role": "assistant", "content": "ответ " * 300})
+        agent1._note_context_usage()
+        assert agent1._pending_compaction is True
+        assert agent1._schedule_idle_compaction() is True
+        assert agent1.wait_for_idle_compaction(5.0)
+        assert agent1._compacted_summary == "- compacted child summary"
+        compacted_info = manager.get_session(sid1)
+        assert compacted_info["compacted"] is True
+        assert any("compacted" in line or "Context compacted" in line for line in manager.get_session_log(sid1))
+        # The other child session and its context/log are untouched.
+        assert agent2._compacted_summary == ""
+        untouched = manager.get_session(sid2)
+        assert untouched["compacted"] is False
+        assert any("SHORT_CHILD_TASK" in line for line in manager.get_session_log(sid2))
+        assert not any("LONG_CHILD_TASK" in line for line in manager.get_session_log(sid2))
+    finally:
+        manager.close()
+
+
+def test_child_details_dialog_shows_context_and_only_own_log(qapp, tmp_path: Path, monkeypatch):
+    from mydive.desktop.activity import ActivityLog, ChildSessionDetailsDialog
+    from mydive.desktop.indicator import ChildSessionDotsWindow
+    from mydive.desktop.state import child_activity_info
+
+    llm = EchoLLM()
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    manager = ChildSessionManager(_cfg(tmp_path))
+    try:
+        one = manager.start_task(task="ONLY_MARKER_ONE", tools=[], role="one-worker")
+        two = manager.start_task(task="ONLY_MARKER_TWO", tools=[], role="two-worker")
+        _wait_idle(manager, one["session_id"])
+        _wait_idle(manager, two["session_id"])
+        dialog = ChildSessionDetailsDialog(manager, one["session_id"])
+        try:
+            assert "ONLY_MARKER_ONE" in dialog._log_view.toPlainText()
+            assert "ONLY_MARKER_TWO" not in dialog._log_view.toPlainText()
+            assert "ONLY_MARKER_ONE" in dialog._prompt_view.toPlainText()
+            assert "100000" in dialog._context_label.text()
+            assert dialog._context_bar.value() >= 0
+        finally:
+            dialog.close()
+
+        # Active-child circles use activity-dependent colors and report the clicked child id.
+        from PySide6.QtCore import QPointF, Qt
+
+        dots = ChildSessionDotsWindow()
+        active_browser = {
+            "session_id": "child-browser",
+            "name": "research",
+            "role": "research",
+            "state": "running",
+            "current_tool": "browser",
+            "phase": "tool",
+            "context_percent": 12,
+        }
+        active_memory = {
+            "session_id": "child-memory",
+            "name": "memory",
+            "role": "memory",
+            "state": "running",
+            "current_tool": "memory",
+            "phase": "tool",
+            "context_percent": 3,
+        }
+        dots.set_sessions([active_browser, active_memory])
+        assert len(dots.circle_rects()) == 2
+        assert child_activity_info(active_browser)["color"] != child_activity_info(active_memory)["color"]
+        rects = dots.circle_rects()
+        assert dots.session_at(rects[0].center()) == "child-browser"
+        assert dots.session_at(rects[1].center()) == "child-memory"
+        picked: list[str] = []
+        dots.session_selected.connect(picked.append)
+
+        class FakeMouseEvent:
+            def __init__(self, pos):
+                self._pos = pos
+                self.accepted = False
+
+            def button(self):
+                return Qt.MouseButton.LeftButton
+
+            def position(self):
+                return self._pos
+
+            def accept(self):
+                self.accepted = True
+
+        event = FakeMouseEvent(QPointF(rects[1].center()))
+        dots.mousePressEvent(event)
+        assert picked == ["child-memory"] and event.accepted is True
+        assert not dots.grab().isNull()
+        dots.set_sessions([])
+        assert dots.isVisible() is False
+        dots.close()
+    finally:
+        manager.close()

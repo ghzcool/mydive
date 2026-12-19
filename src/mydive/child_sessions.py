@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import traceback
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,8 @@ Rules for child sessions:
 - Do not address the user directly and do not produce a final conversational answer for the user;
   the parent session will decide how to report the result.
 """
+
+CHILD_LOG_MAX_LINES = 2000
 
 
 def _now_iso() -> str:
@@ -76,6 +79,13 @@ class ChildSession:
     last_result: str = ""
     last_error: str = ""
     task_count: int = 0
+    phase: str = ""
+    context_used_tokens: int = 0
+    context_limit_tokens: int = 0
+    context_ratio: float = 0.0
+    context_percent: float = 0.0
+    compaction_pending: bool = False
+    compacted: bool = False
     agent: Any = None
     thread: threading.Thread | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -98,9 +108,33 @@ class ChildSession:
             "last_result": self.last_result,
             "last_error": self.last_error,
             "task_count": int(self.task_count),
+            "phase": self.phase,
+            "context": {
+                "used_tokens": int(self.context_used_tokens),
+                "limit_tokens": int(self.context_limit_tokens),
+                "ratio": float(self.context_ratio),
+                "percent": float(self.context_percent),
+                "compaction_pending": bool(self.compaction_pending),
+                "compacted": bool(self.compacted),
+            },
         }
 
     def info(self) -> dict[str, Any]:
+        messages_count = len(getattr(self.agent, "messages", []) or []) if self.agent is not None else 0
+        pending = bool(self.compaction_pending)
+        compacted = bool(self.compacted)
+        if self.agent is not None:
+            pending = bool(getattr(self.agent, "_pending_compaction", pending))
+            compacted = compacted or bool(getattr(self.agent, "_compacted_summary", ""))
+        context = {
+            "used_tokens": int(self.context_used_tokens),
+            "limit_tokens": int(self.context_limit_tokens),
+            "ratio": float(self.context_ratio),
+            "percent": float(self.context_percent),
+            "messages": messages_count,
+            "compaction_pending": pending,
+            "compacted": compacted,
+        }
         return {
             "session_id": self.id,
             "id": self.id,
@@ -113,11 +147,19 @@ class ChildSession:
             "last_used_at": self.last_used_at,
             "current_task": self.current_task,
             "current_tool": self.current_tool,
+            "phase": self.phase,
             "last_task": self.last_task,
             "last_result": self.last_result,
             "last_error": self.last_error,
             "task_count": int(self.task_count),
-            "messages": len(getattr(self.agent, "messages", []) or []) if self.agent is not None else 0,
+            "messages": messages_count,
+            "used_tokens": int(self.context_used_tokens),
+            "limit_tokens": int(self.context_limit_tokens),
+            "context_ratio": float(self.context_ratio),
+            "context_percent": float(self.context_percent),
+            "compaction_pending": pending,
+            "compacted": compacted,
+            "context": context,
         }
 
 
@@ -145,6 +187,10 @@ class ChildSessionManager:
         self._closed = False
         self._state_path = cfg.resolve_path(state_path or ".mydive/child_sessions.json")
         self._sessions_dir = cfg.resolve_path(".mydive/child_sessions")
+        self._logs_dir = cfg.resolve_path("logs/child_sessions")
+        self._session_logs: dict[str, deque[str]] = {}
+        self._log_lock = threading.RLock()
+        self._metadata_lock = threading.Lock()
         self._load_metadata()
 
     # --- metadata ------------------------------------------------------
@@ -167,6 +213,7 @@ class ChildSessionManager:
             tools = _normalize_tools(raw.get("allowed_tools", []))
             role = str(raw.get("role") or "").strip()
             profile_key = str(raw.get("profile_key") or "").strip() or self._make_profile_key(role, tools)
+            ctx = raw.get("context") if isinstance(raw.get("context"), dict) else {}
             session = ChildSession(
                 id=sid,
                 name=str(raw.get("name") or sid),
@@ -180,6 +227,13 @@ class ChildSessionManager:
                 last_result=str(raw.get("last_result") or ""),
                 last_error=str(raw.get("last_error") or ""),
                 task_count=int(raw.get("task_count") or 0),
+                phase=str(raw.get("phase") or ""),
+                context_used_tokens=int(ctx.get("used_tokens") or 0),
+                context_limit_tokens=int(ctx.get("limit_tokens") or 0),
+                context_ratio=float(ctx.get("ratio") or 0.0),
+                context_percent=float(ctx.get("percent") or 0.0),
+                compaction_pending=bool(ctx.get("compaction_pending", False)),
+                compacted=bool(ctx.get("compacted", False)),
             )
             self._sessions[sid] = session
 
@@ -194,10 +248,11 @@ class ChildSessionManager:
                 ],
             }
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self._state_path)
+            with self._metadata_lock:
+                self._state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(self._state_path)
         except Exception:  # noqa: BLE001
             pass
 
@@ -208,6 +263,90 @@ class ChildSessionManager:
                 self.on_log(message)
             except Exception:  # noqa: BLE001
                 pass
+
+    # --- per-child logs ------------------------------------------------
+    def _session_log_path(self, session_id: str) -> Path:
+        return self._logs_dir / f"{session_id}.log"
+
+    def _add_session_log(
+        self,
+        session_id: str,
+        message: str,
+        *,
+        mirror_global: bool = False,
+    ) -> None:
+        """Append a timestamped line to one child session's own journal log."""
+        sid = str(session_id or "").strip()
+        text = str(message or "").rstrip()
+        if not sid or not text:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        path = self._session_log_path(sid)
+        with self._log_lock:
+            buf = self._session_logs.get(sid)
+            if buf is None:
+                buf = deque(maxlen=CHILD_LOG_MAX_LINES)
+                self._session_logs[sid] = buf
+            for raw_line in text.splitlines():
+                line = raw_line.rstrip()
+                if not line.strip():
+                    continue
+                stamped = f"{stamp} {line}"
+                buf.append(stamped)
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(stamped + "\n")
+                except OSError:
+                    pass
+        if mirror_global:
+            self.log(f"[{sid}] {text}")
+
+    def get_session_log(self, session_id: str) -> list[str]:
+        """Return the timestamped log lines recorded for one child session only."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return []
+        with self._log_lock:
+            buf = self._session_logs.get(sid)
+            if buf is None:
+                lines: list[str] = []
+                path = self._session_log_path(sid)
+                if path.is_file():
+                    try:
+                        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+                            -CHILD_LOG_MAX_LINES:
+                        ]
+                    except OSError:
+                        lines = []
+                buf = deque(lines, maxlen=CHILD_LOG_MAX_LINES)
+                self._session_logs[sid] = buf
+            return list(buf)
+
+    def clear_session_log(self, session_id: str) -> None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        with self._log_lock:
+            buf = self._session_logs.get(sid)
+            if buf is not None:
+                buf.clear()
+            try:
+                self._session_log_path(sid).write_text("", encoding="utf-8")
+            except OSError:
+                pass
+
+    def _forget_session_log(self, session_id: str, *, remove_file: bool = True) -> None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        with self._log_lock:
+            self._session_logs.pop(sid, None)
+            if remove_file:
+                try:
+                    self._session_log_path(sid).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _emit_state_changed(self) -> None:
         if self.on_state_changed is not None:
@@ -261,17 +400,82 @@ class ChildSessionManager:
             overlay=self.overlay,
             only=only,
         )
+        context_limit = int(cfg.get("llm.context_window_tokens", 1000000))
+        compact_ratio = float(cfg.get("llm.compact_at_ratio", 0.7))
+        compact_keep = int(cfg.get("llm.compact_keep_turns", 2))
+
+        def on_progress(info: dict[str, Any]) -> None:
+            phase_name = str(info.get("phase") or "thinking").strip() or "thinking"
+            tool = str(info.get("tool") or "").strip()
+            with self._lock:
+                session.phase = "tool" if tool else ("thinking" if phase_name == "thinking" else phase_name)
+                if tool:
+                    session.current_tool = tool
+                elif phase_name != "tool":
+                    session.current_tool = ""
+            self._emit_state_changed()
 
         def on_tool_call(call: Any) -> None:
+            name = str(getattr(call, "name", "") or "")
+            arguments = getattr(call, "arguments", {}) or {}
             with self._lock:
-                session.current_tool = str(getattr(call, "name", "") or "")
-            self.log(f"[{session.id}] tool {session.current_tool}")
+                session.current_tool = name
+                session.phase = "tool"
+            self.log(f"[{session.id}] tool {name}")
+            self._add_session_log(
+                session.id,
+                f"[tool] {name} {repr(arguments)[:300]}",
+            )
+            self._emit_state_changed()
 
         def on_tool_result(call: Any, result: Any) -> None:
+            name = str(getattr(call, "name", "tool") or "tool")
             with self._lock:
                 session.current_tool = ""
+                session.phase = "thinking"
             note = "error" if getattr(result, "is_error", False) else "ok"
-            self.log(f"[{session.id}] {getattr(call, 'name', 'tool')} -> {note}")
+            self.log(f"[{session.id}] {name} -> {note}")
+            preview = str(getattr(result, "text", "") or "").replace("\n", " | ")[:300]
+            self._add_session_log(
+                session.id,
+                f"[{note}] {name}: {preview}" if preview else f"[{note}] {name}",
+            )
+            self._emit_state_changed()
+
+        def on_context(info: dict[str, Any]) -> None:
+            used = int(info.get("used_tokens", 0) or 0)
+            limit = int(info.get("limit_tokens", context_limit) or context_limit)
+            ratio = float(info.get("ratio", 0.0) or 0.0)
+            percent = info.get("percent")
+            if percent is None:
+                percent = round(max(0.0, min(ratio, 1.0)) * 100.0, 1)
+            pending = bool(info.get("compaction_pending", False))
+            with self._lock:
+                changed = (
+                    used != session.context_used_tokens
+                    or limit != session.context_limit_tokens
+                    or abs(ratio - session.context_ratio) > 1e-9
+                    or pending != session.compaction_pending
+                )
+                session.context_used_tokens = used
+                session.context_limit_tokens = limit
+                session.context_ratio = ratio
+                session.context_percent = float(percent)
+                session.compaction_pending = pending
+            if changed:
+                self._add_session_log(
+                    session.id,
+                    f"[context] {float(percent):.1f}% ({used}/{limit} tokens)",
+                )
+            self._emit_state_changed()
+
+        def on_compaction(message: str) -> None:
+            with self._lock:
+                session.compacted = True
+                session.compaction_pending = False
+            self._add_session_log(session.id, f"[context] {message}")
+            self._save_metadata()
+            self._emit_state_changed()
 
         paths = resolve_store_paths(cfg)
         memory_store = MemoryStore(paths["memory"])
@@ -282,6 +486,9 @@ class ChildSessionManager:
             + CHILD_SYSTEM_PROMPT
         )
         session_file = self._sessions_dir / f"{session.id}.json"
+        with self._lock:
+            if session.context_limit_tokens <= 0:
+                session.context_limit_tokens = context_limit
         return Agent(
             llm,
             registry,
@@ -290,12 +497,15 @@ class ChildSessionManager:
             confirm=lambda _reason: False,
             on_tool_call=on_tool_call,
             on_tool_result=on_tool_result,
+            on_progress=on_progress,
+            on_context=on_context,
+            on_compaction=on_compaction,
             memory_store=memory_store,
             skill_store=skill_store,
             auto_learn_skills=False,
-            context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
-            compact_at_ratio=float(cfg.get("llm.compact_at_ratio", 0.7)),
-            compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
+            context_window_tokens=context_limit,
+            compact_at_ratio=compact_ratio,
+            compact_keep_turns=compact_keep,
             session_path=session_file,
         )
 
@@ -322,12 +532,16 @@ class ChildSessionManager:
             "answer or announcement already spoken, or no user-facing voice output is needed, finish with an "
             "empty string (no text at all; never write words like 'пусто' or 'empty') so nothing is voiced. "
             "Otherwise briefly inform the user about the outcome in their language without repeating the task, "
-            "and never start a second narration while another speech is active."
+            "and never start a second narration while another speech is active. The parent main session may "
+            "execute at most one action per turn, so this report is its own brief parent turn."
         )
         return "\n".join(lines)
 
     def _deliver_report(self, session: ChildSession, text: str, final_state: str = "") -> None:
-        self.log(f"[{session.id}] report: {text.splitlines()[3][:160] if len(text.splitlines()) > 3 else text[:160]}")
+        lines = text.splitlines()
+        preview = lines[3][:160] if len(lines) > 3 else text[:160]
+        self.log(f"[{session.id}] report: {preview}")
+        self._add_session_log(session.id, f"[report] {preview}")
         if self.on_report is not None:
             try:
                 info = session.info()
@@ -396,6 +610,7 @@ class ChildSessionManager:
             chosen.state = "running"
             chosen.current_task = task_text
             chosen.current_tool = ""
+            chosen.phase = "thinking"
             chosen.last_task = task_text
             chosen.last_result = ""
             chosen.last_error = ""
@@ -433,7 +648,12 @@ class ChildSessionManager:
                     session.last_result = result_text
                     session.last_error = ""
                     session.current_tool = ""
+                    session.phase = ""
                     session.current_task = ""
+                self._add_session_log(
+                    session.id,
+                    f"[result] {result_text[:500]}",
+                )
             except TaskCancelled:
                 status = "cancelled"
                 result_text = ""
@@ -442,7 +662,9 @@ class ChildSessionManager:
                     session.last_error = "cancelled"
                     session.last_result = ""
                     session.current_tool = ""
+                    session.phase = ""
                     session.current_task = ""
+                self._add_session_log(session.id, "[session] cancelled")
             except Exception as exc:  # noqa: BLE001
                 status = "error"
                 final_state = "error"
@@ -452,8 +674,12 @@ class ChildSessionManager:
                     session.last_error = error_text
                     session.last_result = ""
                     session.current_tool = ""
+                    session.phase = ""
                     session.current_task = ""
                 self.log(f"[{session.id}] failed: {error_text}\n{traceback.format_exc()}")
+                self._add_session_log(session.id, f"[error] {error_text}")
+                for line in traceback.format_exc().splitlines():
+                    self._add_session_log(session.id, f"[traceback] {line}")
             finally:
                 try:
                     with self._lock:
@@ -462,11 +688,18 @@ class ChildSessionManager:
                         agent.save_session()
                 except Exception:  # noqa: BLE001
                     pass
+                with self._lock:
+                    session.phase = ""
+                    session.current_tool = ""
                 if notify_parent:
                     report = self._format_parent_report(
                         session, status=status, result=result_text, error=error_text
                     )
                     self._deliver_report(session, report, final_state=final_state)
+                self._add_session_log(
+                    session.id,
+                    f"[session] {status}",
+                )
                 with self._lock:
                     session.state = final_state
                     session.done_event.set()
@@ -478,6 +711,10 @@ class ChildSessionManager:
             target=worker,
             daemon=True,
             name=f"mydive-child-{session.id}",
+        )
+        self._add_session_log(
+            session.id,
+            f"[session] started task ({session.role or 'general'}; tools={', '.join(session.allowed_tools) or 'none'}): {task_text[:500]}",
         )
         with self._lock:
             session.thread = worker_thread
@@ -570,7 +807,51 @@ class ChildSessionManager:
             if text or calls:
                 recent.append({"role": role, "content": text, "tool_calls": calls})
         info["recent_messages"] = recent
+        info["log"] = self.get_session_log(sid)
         return info
+
+    def _ensure_session_agent(self, session: ChildSession) -> Any:
+        with self._lock:
+            agent = session.agent
+        if agent is None:
+            agent = self._build_agent(session)
+            with self._lock:
+                if session.agent is None:
+                    session.agent = agent
+                else:
+                    agent = session.agent
+        return agent
+
+    def compact_session_context(self, session_id: str) -> str:
+        """Manually compact one child session's own context (independent of the main session)."""
+        sid = str(session_id or "").strip()
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"child session '{sid}' not found")
+        agent = self._ensure_session_agent(session)
+        message = str(agent.compact_context() or "")
+        self._add_session_log(sid, f"[context] {message}")
+        self._save_metadata()
+        self._emit_state_changed()
+        return message
+
+    def clear_session_context(self, session_id: str) -> str:
+        """Clear one child session's context/history independently of other sessions."""
+        sid = str(session_id or "").strip()
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"child session '{sid}' not found")
+        agent = self._ensure_session_agent(session)
+        message = str(agent.clear_context() or "")
+        with self._lock:
+            session.compacted = False
+            session.compaction_pending = False
+        self._add_session_log(sid, f"[context] {message}")
+        self._save_metadata()
+        self._emit_state_changed()
+        return message
 
     def cancel_session(self, session_id: str) -> dict[str, Any]:
         sid = str(session_id or "").strip()
@@ -589,6 +870,7 @@ class ChildSessionManager:
                 pass
         if running:
             self.log(f"[{sid}] cancel requested")
+            self._add_session_log(sid, "[session] cancel requested")
         info = self.get_session(sid)
         info["cancelled"] = bool(running)
         return info
@@ -658,6 +940,7 @@ class ChildSessionManager:
         self._save_metadata()
         self._emit_state_changed()
         self.log(f"[{sid}] deleted")
+        self._forget_session_log(sid)
         return {"deleted": sid}
 
     def clear_idle(self) -> dict[str, Any]:
@@ -674,6 +957,7 @@ class ChildSessionManager:
                     f.unlink()
             except Exception:  # noqa: BLE001
                 pass
+            self._forget_session_log(sid)
         if removed:
             self._save_metadata()
             self._emit_state_changed()
