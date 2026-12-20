@@ -12,13 +12,12 @@ from .base import Tool, ToolResult
 class MemoryTool(Tool):
     name = "memory"
     description = (
-        "Persistent memory that survives sessions and context compaction. Use action='save' whenever "
-        "the user asks to remember something: their name, preferences, persona/role-play style, "
-        "how to address them, grammar/gender preferences, etc. Use action='list' to review (stable [id] shown), "
-        "action='search' with query to find entries, action='delete' by index/id/content (or batch ids/contents/indices), "
-        "action='replace' to update an entry by id/index/content with new_content, and action='clear' to erase all. "
-        "Duplicates and near-duplicates are merged into one entry on save. Saved entries are included in the system "
-        "prompt at the start of a session and after compaction; later changes are appended as cache-safe context updates."
+        "Persistent main memory (small core facts/preferences) that survives sessions and compaction. "
+        "Use action='save' whenever the user asks to remember something (name, preferences, persona/style, "
+        "grammar/gender); only durable future-useful facts, not transient task state. Keep large thematic "
+        "sections that are rarely needed in memory pages (`pages` tool) instead of main memory. "
+        "Actions: save, list, search(query), delete(id/index/content or batch ids/contents/indices), "
+        "replace(id/index/content + new_content), clear, batch. Duplicates/near-duplicates merge."
     )
     parameters = {
         "type": "object",
@@ -90,6 +89,15 @@ class MemoryTool(Tool):
                     pass
 
         self.store = MemoryStore(path, on_change=on_change if cfg is not None else None)
+        self._page_store = None
+        pages_dir_value = str(self.options.get("_pages_dir") or "").strip()
+        if pages_dir_value:
+            from ..memory_pages import MemoryPageStore
+
+            pages_dir = Path(pages_dir_value).expanduser()
+            if not pages_dir.is_absolute():
+                pages_dir = root / pages_dir
+            self._page_store = MemoryPageStore(pages_dir)
 
     @staticmethod
     def _normalize(text: Any) -> str:
@@ -181,7 +189,12 @@ class MemoryTool(Tool):
             idx = self.store.save(str(content))
             items = self.store.load()
             stored = items[idx - 1] if 0 < idx <= len(items) else self._normalize(content)
-            return ToolResult(text=f"Saved to persistent memory (#{idx}): {stored}")
+            note = ""
+            if self._page_store is not None:
+                dedup = self._page_store.remove_entries_from_pages([stored])
+                if dedup.get("removed_entries"):
+                    note = " (removed duplicate from page(s): " + ", ".join(dedup.get("pages") or []) + ")"
+            return ToolResult(text=f"Saved to persistent memory (#{idx}): {stored}{note}")
         items = self.store.load()
         if action == "list":
             if not items:
@@ -232,6 +245,8 @@ class MemoryTool(Tool):
             old_text = items[target_index]
             items[target_index] = updated_text
             self.store.replace(items)
+            if self._page_store is not None:
+                self._page_store.remove_entries_from_pages([old_text, updated_text])
             return ToolResult(
                 text=(
                     f"Replaced memory entry #{target_index + 1} [id: {entry_id(old_text)}] "

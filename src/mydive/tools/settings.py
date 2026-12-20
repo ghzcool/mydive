@@ -227,6 +227,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "skills.auto_learn": _bool,
     "automation.compact_at_ratio": _float_range(0.3, 0.95),
     "memory.path": _nonempty_str,
+    "memory.pages_dir": _nonempty_str,
     "skills.path": _nonempty_str,
     "sync.active": _nonempty_str,
     "sync.on_startup": _bool,
@@ -327,7 +328,7 @@ class SettingsTool(Tool):
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
         "images.zimage.device (auto|cuda|cuda:N|cpu); images.zimage.dtype (auto|bfloat16|float16|float32); "
         "images.zimage.width/height/steps/cfg_scale/strength/offload_to_cpu; "
-        "skills.auto_learn (bool); memory.path; skills.path; "
+        "skills.auto_learn (bool); memory.path; memory.pages_dir (memory pages folder); skills.path; "
         "sync.active (local|folder|webdav|s3|git or custom module); sync.on_startup (bool); sync.on_change (bool); "
         "sync.interval_minutes (1-1440); sync.files (list of memory/skills); sync.folder.folder_path (direct folder storage, "
         "e.g. a Google Drive/OneDrive/Dropbox folder); sync.webdav.base_url/remote_dir/username/password_env/timeout_s; "
@@ -468,6 +469,7 @@ class SettingsTool(Tool):
             },
             "memory": {
                 "path": cfg.get("memory.path", ".mydive/memory.md"),
+                "pages_dir": cfg.get("memory.pages_dir", ".mydive/memory_pages"),
                 "skills_path": cfg.get("skills.path", ".mydive/skills.md"),
             },
             "automation": {

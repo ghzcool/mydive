@@ -30,6 +30,7 @@ from .keyboard import KeyboardTool
 from .logs import LogsTool
 from .mcp import MCPTool
 from .memory import MemoryTool
+from .pages import PagesTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
 from .overlay import OverlayTool
@@ -65,6 +66,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "speak": SpeakTool,
     "state": StateTool,
     "memory": MemoryTool,
+    "pages": PagesTool,
     "skills": SkillsTool,
     "settings": SettingsTool,
     "automations": AutomationTool,
@@ -126,11 +128,20 @@ def build_default_registry(
             options["_notify"] = notify
         if name == "opencode" and notify is not None:
             options["_notify"] = notify
-        if name == "memory":
+        if name in {"memory", "pages"}:
+            from ..memory_pages import DEFAULT_PAGES_DIR
             from ..sync import resolve_store_paths
 
-            options["path"] = str(resolve_store_paths(cfg)["memory"])
+            store_paths = resolve_store_paths(cfg)
+            pages_dir = cfg.resolve_path(
+                str(cfg.get("memory.pages_dir", DEFAULT_PAGES_DIR) or DEFAULT_PAGES_DIR)
+            )
             options["_cfg"] = cfg
+            options["_pages_dir"] = str(pages_dir)
+            if name == "memory":
+                options["path"] = str(store_paths["memory"])
+            else:
+                options["_memory_path"] = str(store_paths["memory"])
         if name == "skills":
             from ..sync import resolve_store_paths
 

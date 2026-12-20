@@ -15,6 +15,7 @@ from .config import Config
 from .llm import create_llm
 
 from .memory import MemoryStore, SkillStore
+from .memory_pages import DEFAULT_PAGES_DIR, MemoryPageStore
 from .tools import ToolRegistry, build_default_registry
 
 
@@ -84,6 +85,11 @@ def build_agent(
         schedule_startup_sync(cfg)
     skill_store = SkillStore(paths["skills"])
     skill_store.set_on_change(lambda: _sync_callback("skills"))
+    memory_store = MemoryStore(paths["memory"], on_change=lambda: _sync_callback("memory"))
+    pages_dir = cfg.resolve_path(
+        str(cfg.get("memory.pages_dir", DEFAULT_PAGES_DIR) or DEFAULT_PAGES_DIR)
+    )
+    pages_store = MemoryPageStore(pages_dir, memory_store=memory_store)
     if session_path is not None:
         resolved_session = Path(session_path).expanduser()
         if not resolved_session.is_absolute():
@@ -99,8 +105,9 @@ def build_agent(
         on_tool_call=on_tool_call,
         on_tool_result=on_tool_result,
         on_progress=on_progress,
-        memory_store=MemoryStore(paths["memory"], on_change=lambda: _sync_callback("memory")),
+        memory_store=memory_store,
         skill_store=skill_store,
+        pages_store=pages_store,
         auto_learn_skills=bool(cfg.get("skills.auto_learn", True)),
         context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
         compact_at_ratio=float(compact_at_ratio if compact_at_ratio is not None else cfg.get("llm.compact_at_ratio", 0.7)),

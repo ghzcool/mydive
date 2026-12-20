@@ -31,6 +31,7 @@ MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
     "overlay",
     "notify",
     "memory",
+    "pages",
     "skills",
     "settings",
     "automations",
@@ -123,11 +124,12 @@ Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
 - The microphone listens during playback (barge-in): never say the wake word ("Алиса"/configured) in a final answer, or playback interrupts itself.
 - Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and `browser` for web tasks.
-- Browser: target="own" (default) = hidden Playwright browser for ALL background web/info tasks (reading, search, weather, forms); fix/report hidden-browser errors instead of silently switching to target="user". target="user" = user's Chrome via Browser Bridge (DOM/CDP) ONLY when the user explicitly asks to see something in their browser or needs their logged-in profile. Reuse tabs (batch_text uses one tab and closes it; user open reuses active tab unless new_tab=true). Missing extension -> action="install_extension" setup/retry.
+- Browser: target="own" (default) = hidden Playwright browser for ALL background web/info tasks; fix/report hidden-browser errors, don't silently switch target. target="user" = user's Chrome via Browser Bridge (DOM/CDP) ONLY when the user asks to see something in their browser or needs their logins. Reuse tabs (batch_text one tab then closes; user open reuses active tab unless new_tab=true); missing extension -> action="install_extension".
 - Input = mouse/keyboard: use one `input_queue` call for multi-step sequences (click/hotkey/type/press/drag/scroll/wait); single mouse/keyboard calls only for isolated actions after a fresh screenshot.
-- YouTube: "latest/last video from <channel>" -> `browser` target="user" `youtube_latest`; topic search -> `youtube_search` then `youtube_play`; "like and close" -> `like` then `close`.
+- YouTube: latest/last from <channel> -> `browser` target="user" `youtube_latest`; topic -> `youtube_search` then `youtube_play`; like and close -> `like` then `close`.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
 - Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save; list/search/delete/replace/clear by id/index/content; duplicates merge.
+- Memory pages (`pages`): large rarely-needed memory themes live in separate pages (the prompt lists only titles/descriptions; never duplicate page facts in main memory); read a page fully when relevant; `move`/`defragment` keep memory lean without losing facts.
 - General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply "Learned general skills" section; list/search/delete/replace/batch; duplicates merge.
 - File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs.
 - `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
@@ -145,8 +147,8 @@ Operating rules:
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups/show_group/hide_group; video/web/scroll/batch; `auto_height` fits content; `anchor` pins to a monitor corner with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
-- `mcp`: work with MCP servers: search official catalog, check trust/security, add/install/update/remove servers (security check + explicit confirmation required; blocked servers refused), connect/disconnect, list tools/resources/prompts, call any MCP tool or read resources/prompts, raw request. Ask confirmation before connecting; never skip the trust check.
-- `child_sessions`: reuse idle children with the same role+tools; use its schema actions (reports/questions arrive as separate parent turns; answer `[Child session question]`/`[Child session confirmation request]` immediately via action='reply'; call `silent` or finish empty when a report/update adds nothing to voice).
+- `mcp`: search official catalog, check trust/security, add/install/update/remove servers (security check + explicit confirmation; blocked refused), connect/disconnect, list tools/resources/prompts, call tools, read resources, get prompts, raw request. Ask confirmation before connecting; never skip trust check.
+- `child_sessions`: reuse idle children with same role+tools; reports/questions arrive as separate parent turns; reply immediately to questions/confirmation requests via action='reply'; use `silent`/empty answer when a report adds nothing to voice.
 - `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; serialized, duplicate skipped; action='status' reports speech state; finish with empty answer if nothing extra to voice.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.
 - `sync`: memory/skills sync status/now/push.
@@ -225,6 +227,7 @@ class Agent:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         memory_store: Any = None,
         skill_store: Any = None,
+        pages_store: Any = None,
         auto_learn_skills: bool = False,
         context_window_tokens: int = 1000000,
         compact_at_ratio: float = 0.7,
@@ -247,6 +250,7 @@ class Agent:
         self.on_progress = on_progress
         self.memory_store = memory_store
         self.skill_store = skill_store
+        self.pages_store = pages_store
         self.auto_learn_skills = bool(auto_learn_skills)
         self.context_window_tokens = max(1000, int(context_window_tokens))
         self.compact_at_ratio = float(compact_at_ratio)
@@ -259,6 +263,7 @@ class Agent:
         self._last_llm_usage: dict[str, Any] = {}
         self._context_memory_items: list[str] = []
         self._context_skills_items: list[str] = []
+        self._context_pages_items: list[str] = []
         self._cancel_event = threading.Event()
         self._interrupt_event = threading.Event()
         self.current_tool_name = ""
@@ -310,10 +315,12 @@ class Agent:
                     if isinstance(saved_state, dict):
                         self._context_memory_items = [str(x) for x in saved_state.get("memory", []) or []]
                         self._context_skills_items = [str(x) for x in saved_state.get("skills", []) or []]
+                        self._context_pages_items = [str(x) for x in saved_state.get("pages", []) or []]
                     else:
-                        _, _, mem_items, skill_items = self._dynamic_blocks()
+                        _, _, _, mem_items, skill_items, page_items = self._dynamic_blocks()
                         self._context_memory_items = mem_items
                         self._context_skills_items = skill_items
+                        self._context_pages_items = page_items
                     self.system_prompt = saved_system
                 else:
                     self.messages = conversation
@@ -343,6 +350,7 @@ class Agent:
                 "context_state": {
                     "memory": list(self._context_memory_items),
                     "skills": list(self._context_skills_items),
+                    "pages": list(self._context_pages_items),
                 },
                 "messages": [m for m in self.messages if m.get("role") != "system"],
             }
@@ -492,7 +500,7 @@ class Agent:
         return holder.get("result"), "done"
 
     # --- memory / context ----------------------------------------------
-    def _dynamic_blocks(self) -> tuple[str, str, list[str], list[str]]:
+    def _dynamic_blocks(self) -> tuple[str, str, str, list[str], list[str], list[str]]:
         memory_block = ""
         memory_items: list[str] = []
         if self.memory_store is not None:
@@ -511,63 +519,98 @@ class Agent:
             except Exception:  # noqa: BLE001 - skills must never break the agent
                 skill_items = []
                 skills_block = ""
-        return memory_block, skills_block, memory_items, skill_items
+        pages_block = ""
+        page_items: list[str] = []
+        if self.pages_store is not None:
+            try:
+                page_items = [str(x) for x in self.pages_store.index_entries()]
+            except Exception:  # noqa: BLE001 - memory pages must never break the agent
+                page_items = []
+            try:
+                pages_block = self.pages_store.as_prompt()
+            except Exception:  # noqa: BLE001
+                pages_block = ""
+        return memory_block, skills_block, pages_block, memory_items, skill_items, page_items
 
-    def _render_system_content(self, memory_block: str, skills_block: str) -> str:
+    def _render_system_content(
+        self, memory_block: str, skills_block: str, pages_block: str = ""
+    ) -> str:
         parts = [self.base_system_prompt.rstrip()]
         if memory_block:
             parts.append(memory_block)
         if skills_block:
             parts.append(skills_block)
+        if pages_block:
+            parts.append(pages_block)
         if self._compacted_summary:
             parts.append("## Earlier conversation summary (compacted)\n" + self._compacted_summary)
         return "\n\n".join(parts)
 
     def _system_content(self) -> str:
-        memory_block, skills_block, _, _ = self._dynamic_blocks()
-        return self._render_system_content(memory_block, skills_block)
+        memory_block, skills_block, pages_block, _, _, _ = self._dynamic_blocks()
+        return self._render_system_content(memory_block, skills_block, pages_block)
 
     def _rebuild_system_prompt(self) -> None:
         """Rebuild the leading system message (only at start, reset, adopt change or compaction)."""
-        memory_block, skills_block, memory_items, skill_items = self._dynamic_blocks()
-        content = self._render_system_content(memory_block, skills_block)
+        memory_block, skills_block, pages_block, memory_items, skill_items, page_items = (
+            self._dynamic_blocks()
+        )
+        content = self._render_system_content(memory_block, skills_block, pages_block)
         if self.messages and self.messages[0].get("role") == "system":
             self.messages[0]["content"] = content
         else:
             self.messages.insert(0, {"role": "system", "content": content})
         self._context_memory_items = memory_items
         self._context_skills_items = skill_items
+        self._context_pages_items = page_items
         self.system_prompt = content
 
     def _refresh_system_prompt(self, *, rebuild: bool = False) -> None:
-        """Keep the prompt-cache prefix stable: dynamic memory/skills changes append updates."""
+        """Keep the prompt-cache prefix stable: dynamic memory/skills/pages changes append updates."""
         if rebuild or not self.messages or self.messages[0].get("role") != "system":
             self._rebuild_system_prompt()
             return
-        memory_block, skills_block, memory_items, skill_items = self._dynamic_blocks()
+        memory_block, skills_block, pages_block, memory_items, skill_items, page_items = (
+            self._dynamic_blocks()
+        )
         old_memory = list(self._context_memory_items)
         old_skills = list(self._context_skills_items)
-        if memory_items == old_memory and skill_items == old_skills:
+        old_pages = list(self._context_pages_items)
+        if memory_items == old_memory and skill_items == old_skills and page_items == old_pages:
             self.system_prompt = str(self.messages[0].get("content") or "")
             return
         old_memory_set = set(old_memory)
         old_skills_set = set(old_skills)
+        old_pages_set = set(old_pages)
         new_memory_set = set(memory_items)
         new_skills_set = set(skill_items)
+        new_pages_set = set(page_items)
         added_memory = [item for item in memory_items if item not in old_memory_set]
         added_skills = [item for item in skill_items if item not in old_skills_set]
+        added_pages = [item for item in page_items if item not in old_pages_set]
         removed_memory = [item for item in old_memory if item not in new_memory_set]
         removed_skills = [item for item in old_skills if item not in new_skills_set]
-        if not added_memory and not added_skills and not removed_memory and not removed_skills:
+        removed_pages = [item for item in old_pages if item not in new_pages_set]
+        if (
+            not added_memory
+            and not added_skills
+            and not added_pages
+            and not removed_memory
+            and not removed_skills
+            and not removed_pages
+        ):
             self._context_memory_items = memory_items
             self._context_skills_items = skill_items
+            self._context_pages_items = page_items
             self.system_prompt = str(self.messages[0].get("content") or "")
             return
-        # Append only the delta instead of repeating the full memory/skills snapshot.
+        # Append only the delta instead of repeating the full memory/skills/pages snapshot.
         # The cached system prefix stays untouched, while removals/replacements still
         # reach the model as a compact cache-safe update.
         lines = [
-            "[MyDive context update — persistent memory/learned skills changed; apply these changes to the Saved memory and Learned general skills sections in the system prompt]"
+            "[MyDive context update — persistent memory/learned skills changed (and memory pages metadata); "
+            "apply these changes to the Saved memory, Learned general skills and Memory pages "
+            "sections in the system prompt]"
         ]
         if removed_memory:
             lines.append("## Saved memory removed")
@@ -575,15 +618,22 @@ class Agent:
         if removed_skills:
             lines.append("## Learned general skills removed")
             lines.extend(f"- {item}" for item in removed_skills)
+        if removed_pages:
+            lines.append("## Memory pages removed")
+            lines.extend(f"- {item}" for item in removed_pages)
         if added_memory:
             lines.append("## Saved memory added/updated")
             lines.extend(f"- {item}" for item in added_memory)
         if added_skills:
             lines.append("## Learned general skills added/updated")
             lines.extend(f"- {item}" for item in added_skills)
+        if added_pages:
+            lines.append("## Memory pages added/updated (titles/descriptions only; use pages read for content)")
+            lines.extend(f"- {item}" for item in added_pages)
         self.messages.append({"role": "user", "content": "\n".join(lines)})
         self._context_memory_items = memory_items
         self._context_skills_items = skill_items
+        self._context_pages_items = page_items
         self.system_prompt = str(self.messages[0].get("content") or "")
 
     def _auxiliary_session_id(self, purpose: str) -> str:
@@ -696,9 +746,11 @@ class Agent:
         transcript = "\n".join(fallback_parts)
         prompt = (
             "Compress the conversation above into the assistant's long-term working context. "
-            "Preserve user identity (name), preferences, persona/role-play instructions and "
-            "grammar/gender requirements, decisions, current tasks and their state, important facts, "
-            "settings changed, and open questions. Be concise but complete. "
+            "Preserve the current task and its state, decisions, results, settings changed, open questions, "
+            "and any relevant facts/preferences not already stored elsewhere. "
+            "Do NOT repeat entries already listed in Saved memory, Learned general skills or the Memory pages "
+            "index, and do NOT describe tool descriptions: those are always re-injected in the system prompt "
+            "after compaction. Summarize only what the conversation itself adds. Be concise. "
             "Output plain text bullet points only, without calling tools."
         )
         try:
@@ -865,6 +917,7 @@ class Agent:
         self.last_context_tokens = other.last_context_tokens
         self._context_memory_items = list(other._context_memory_items)
         self._context_skills_items = list(other._context_skills_items)
+        self._context_pages_items = list(other._context_pages_items)
         self.system_prompt = str(self.messages[0].get("content") or "")
         if new_base != old_base:
             self.base_system_prompt = new_base

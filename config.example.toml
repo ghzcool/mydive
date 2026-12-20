@@ -11,6 +11,7 @@ compact_keep_turns = 2          # number of recent user turns kept verbatim afte
 
 [memory]
 path = ".mydive/memory.md"      # persistent memory (untracked), injected into the system prompt
+pages_dir = ".mydive/memory_pages"  # thematic memory pages kept outside the prompt (index injected, content read on demand)
 
 [skills]
 path = ".mydive/skills.md"      # auto-learned general reusable skills (untracked), injected into the prompt

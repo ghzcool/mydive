@@ -17,6 +17,7 @@ from .agent import Agent, TaskCancelled, default_system_prompt
 from .config import Config
 from .llm import create_llm
 from .memory import MemoryStore, SkillStore
+from .memory_pages import DEFAULT_PAGES_DIR, MemoryPageStore
 from .sync import resolve_store_paths
 from .tools import BUILTIN_TOOL_CLASSES, ToolRegistry, build_default_registry
 from .tools.parent_session import ParentSessionTool
@@ -627,6 +628,10 @@ class ChildSessionManager:
         paths = resolve_store_paths(cfg)
         memory_store = MemoryStore(paths["memory"])
         skill_store = SkillStore(paths["skills"])
+        pages_dir = cfg.resolve_path(
+            str(cfg.get("memory.pages_dir", DEFAULT_PAGES_DIR) or DEFAULT_PAGES_DIR)
+        )
+        pages_store = MemoryPageStore(pages_dir, memory_store=memory_store)
         system_prompt = (
             default_system_prompt(images_enabled=bool(cfg.get("images.enabled", True)))
             + "\n"
@@ -649,6 +654,7 @@ class ChildSessionManager:
             on_compaction=on_compaction,
             memory_store=memory_store,
             skill_store=skill_store,
+            pages_store=pages_store,
             auto_learn_skills=False,
             context_window_tokens=context_limit,
             compact_at_ratio=compact_ratio,

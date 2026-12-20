@@ -83,7 +83,7 @@ class SyncClient(ABC):
 | `s3` | S3-compatible object storage | `[sync.s3]` | `endpoint` and `bucket` required (AWS S3, MinIO, Cloudflare R2, Yandex Object Storage), `prefix` (default `mydive`), `region` (default `us-east-1`), `access_key_env` (`SYNC_S3_ACCESS_KEY`), `secret_key_env` (`SYNC_S3_SECRET_KEY`), optional `session_token_env` (`SYNC_S3_SESSION_TOKEN`), `path_style` (default true for MinIO/R2; false for virtual-host URLs), `timeout_s` (30). Requests are signed with AWS Signature Version 4 using `httpx` (no boto3). |
 | `git` | Private Git repository | `[sync.git]` | `repo_url` (SSH or HTTPS clone URL; uses system `git` and its credentials), `repo_dir` (default `.mydive/sync-repo`), `remote` (`origin`), `branch` (`main`), `remote_dir` (default `mydive`), `timeout_s` (60). Pull uses `git fetch` + `git show origin/<branch>:<path>`; upload checks out the branch, writes the file, commits with `MyDive Sync` author and pushes. |
 
-Common `[sync]` keys: `active`, `on_startup = true` (pull/push remote documents in background at app start/service build), `on_change = true` (push local memory/skills saves asynchronously), `interval_minutes = 10` (desktop periodic sync for remote providers), `files = ["memory", "skills"]`. `sync/manager.py` tracks last synced SHA-256 hashes in `.mydive/sync_state.json`; if only remote changed it pulls, if only local changed it pushes, if both changed (or first sync differs) it keeps local, uploads it and saves the remote variant as `<name>.sync-conflict-<timestamp>.md` beside the local document. The agent tool `sync` exposes `status`/`sync`/`now`/`pull`/`push`; Settings → «Синхронизация» edits all options, stores secrets only in `.env`, and has «Синхронизировать сейчас».
+Common `[sync]` keys: `active`, `on_startup = true` (pull/push remote documents in background at app start/service build), `on_change = true` (push local memory/skills saves asynchronously), `interval_minutes = 10` (desktop periodic sync for remote providers), `files = ["memory", "skills"]`. `sync/manager.py` tracks last synced SHA-256 hashes in `.mydive/sync_state.json`; if only remote changed it pulls, if only local changed it pushes, if both changed (or first sync differs) it keeps local, uploads it and saves the remote variant as `<name>.sync-conflict-<timestamp>.md` beside the local document. The agent tool `sync` exposes `status`/`sync`/`now`/`pull`/`push`; Settings → «Синхронизация» edits all options, stores secrets only in `.env`, and has «Синхронизировать сейчас». Memory pages (`memory.pages_dir`, `pages` tool) are stored separately from these synced documents. Main `memory` and `skills` behavior is unchanged by memory pages.
 
 ## Image generation modules
 
@@ -161,6 +161,7 @@ compact_keep_turns = 2        # recent user turns kept verbatim after compaction
 
 [memory]
 path = ".mydive/memory.md"    # persistent memory list (untracked), injected into the prompt
+pages_dir = ".mydive/memory_pages"  # thematic memory pages kept outside the prompt (index injected, content read on demand via the `pages` tool)
 
 [skills]
 path = ".mydive/skills.md"    # auto-learned general reusable skills (untracked), injected into the prompt
