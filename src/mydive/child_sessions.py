@@ -67,6 +67,27 @@ from .log_files import tail_lines, trim_log_file
 CHILD_LOG_MAX_LINES = 2000
 DEFAULT_PARENT_REQUEST_TIMEOUT_S = 300.0
 CHILD_ALLOWED_IMPLICIT_TOOLS = {"parent_session"}
+DEFAULT_MAX_CONCURRENT_CHILDREN = 4
+# Tools that share an exclusive machine resource. Sessions using overlapping
+# resource groups never run in parallel; independent groups may.
+CHILD_RESOURCE_GROUPS: dict[str, str] = {
+    "imagegen": "imagegen",
+    "browser": "browser",
+    "ffmpeg": "media",
+    "imagemagick": "media",
+    "opencode": "opencode",
+    "shell": "shell",
+    "screenshot": "desktop",
+    "screenshot_area": "desktop",
+    "screenshot_batch": "desktop",
+    "screenshot_burst": "desktop",
+    "mouse": "desktop",
+    "keyboard": "desktop",
+    "input_queue": "desktop",
+    "windows": "desktop",
+    "window_input": "desktop",
+    "overlay": "desktop",
+}
 
 
 def _reply_confirms(text: str) -> bool:
@@ -92,6 +113,13 @@ def _reply_confirms(text: str) -> bool:
         if token in negatives:
             return False
     return any(token in positives for token in tokens)
+
+
+@dataclass
+class _ChildTask:
+    task_text: str
+    prompt: str
+    notify_parent: bool = True
 
 
 @dataclass
@@ -155,6 +183,9 @@ class ChildSession:
     done_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: bool = False
     pending_parent_messages: list[str] = field(default_factory=list)
+    pending_tasks: deque[_ChildTask] = field(default_factory=deque)
+    current_task_spec: _ChildTask | None = None
+    active_resources: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.done_event.set()
@@ -218,6 +249,8 @@ class ChildSession:
             "last_error": self.last_error,
             "task_count": int(self.task_count),
             "messages": messages_count,
+            "queue_length": len(self.pending_tasks),
+            "queued": self.state == "queued",
             "used_tokens": int(self.context_used_tokens),
             "limit_tokens": int(self.context_limit_tokens),
             "context_ratio": float(self.context_ratio),
@@ -257,6 +290,8 @@ class ChildSessionManager:
         self._session_log_counts: dict[str, int] = {}
         self._parent_requests: dict[str, _ParentRequest] = {}
         self._parent_request_seq = 0
+        self._active_resource_owners: dict[str, str] = {}
+        self._running_session_ids: set[str] = set()
         self._log_lock = threading.RLock()
         self._metadata_lock = threading.Lock()
         self._load_metadata()
@@ -939,88 +974,179 @@ class ChildSessionManager:
             return False
         return _reply_confirms(str(result.get("reply") or ""))
 
-    # --- public API ----------------------------------------------------
-    def start_task(
-        self,
-        *,
-        task: str,
-        tools: Any,
-        role: str = "",
-        name: str = "",
-        context: str = "",
-        notify_parent: bool = True,
-        reuse: bool = True,
-    ) -> dict[str, Any]:
-        task_text = " ".join(str(task or "").split()).strip()
-        if not task_text:
-            raise ValueError("task must not be empty")
-        tool_list = _normalize_tools(tools)
-        self._validate_tools(tool_list)
-        role_text = " ".join(str(role or "").split()).strip()
-        profile_key = self._make_profile_key(role_text, tool_list)
-        context_text = str(context or "").strip()
-        chosen: ChildSession | None = None
-        reused = False
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("child session manager is closed")
-            if reuse:
-                candidates = [
-                    s
-                    for s in self._sessions.values()
-                    if s.state == "idle"
-                    and s.profile_key == profile_key
-                    and not s.cancel_requested
-                ]
-                if candidates:
-                    candidates.sort(key=lambda s: s.last_used_at, reverse=True)
-                    chosen = candidates[0]
-            if chosen is None:
-                session_id = self._next_id()
-                display_name = " ".join(str(name or "").split()).strip() or role_text or (
-                    ", ".join(tool_list[:2]) if tool_list else "worker"
-                )
-                chosen = ChildSession(
-                    id=session_id,
-                    name=display_name,
-                    role=role_text,
-                    profile_key=profile_key,
-                    allowed_tools=tool_list,
-                )
-                self._sessions[session_id] = chosen
-            else:
-                reused = True
-                if name and str(name).strip():
-                    chosen.name = " ".join(str(name).split()).strip()[:80]
-            chosen.state = "running"
-            chosen.current_task = task_text
-            chosen.current_tool = ""
-            chosen.phase = "thinking"
-            chosen.last_task = task_text
-            chosen.last_result = ""
-            chosen.last_error = ""
-            chosen.cancel_requested = False
-            chosen.last_used_at = _now_iso()
-            chosen.task_count += 1
-            chosen.done_event.clear()
-            prompt = task_text
-            if context_text:
-                prompt = f"{task_text}\n\nAdditional context from the parent session:\n{context_text}"
-            chosen.last_prompt = prompt
-            session = chosen
+    # --- scheduling / worker lifecycle ---------------------------------
+    def _session_resource_keys(self, session: ChildSession) -> tuple[str, ...]:
+        keys = {f"profile:{session.profile_key}"}
+        for tool in session.allowed_tools:
+            group = CHILD_RESOURCE_GROUPS.get(str(tool).strip().lower())
+            if group:
+                keys.add(f"resource:{group}")
+        return tuple(sorted(keys))
 
-        def worker() -> None:
+    def _max_concurrent_children(self) -> int:
+        try:
+            value = int(
+                self.cfg.get("child_sessions.max_concurrent", DEFAULT_MAX_CONCURRENT_CHILDREN)
+                or DEFAULT_MAX_CONCURRENT_CHILDREN
+            )
+        except (TypeError, ValueError):
+            value = DEFAULT_MAX_CONCURRENT_CHILDREN
+        return max(1, value)
+
+    def _can_start_session_locked(self, session: ChildSession) -> bool:
+        if self._closed or session.thread is not None:
+            return False
+        if session.cancel_requested:
+            return False
+        if not session.pending_tasks and session.current_task_spec is None:
+            return False
+        if len(self._running_session_ids) >= self._max_concurrent_children():
+            return False
+        for key in self._session_resource_keys(session):
+            owner = self._active_resource_owners.get(key)
+            if owner is not None and owner != session.id:
+                return False
+        return True
+
+    def _start_session_locked(self, session: ChildSession) -> None:
+        keys = self._session_resource_keys(session)
+        for key in keys:
+            self._active_resource_owners[key] = session.id
+        session.active_resources = keys
+        self._running_session_ids.add(session.id)
+        session.state = "running"
+        if session.current_task_spec is None and session.pending_tasks:
+            session.current_task_spec = session.pending_tasks.popleft()
+            if not session.current_task:
+                session.current_task = session.current_task_spec.task_text
+        thread = threading.Thread(
+            target=self._session_worker_loop,
+            args=(session.id,),
+            daemon=True,
+            name=f"mydive-child-{session.id}",
+        )
+        session.thread = thread
+        thread.start()
+
+    def _release_session_resources_locked(self, session_id: str) -> None:
+        self._running_session_ids.discard(session_id)
+        session = self._sessions.get(session_id)
+        if session is not None:
+            for key in session.active_resources:
+                if self._active_resource_owners.get(key) == session_id:
+                    self._active_resource_owners.pop(key, None)
+            session.active_resources = ()
+        for key, owner in list(self._active_resource_owners.items()):
+            if owner == session_id:
+                self._active_resource_owners.pop(key, None)
+
+    def _schedule_pending_locked(self) -> None:
+        if self._closed:
+            return
+        for session in list(self._sessions.values()):
+            if session.thread is not None or session.cancel_requested:
+                continue
+            if not session.pending_tasks and session.current_task_spec is None:
+                continue
+            if self._can_start_session_locked(session):
+                self._start_session_locked(session)
+            elif session.state != "queued":
+                session.state = "queued"
+                if session.pending_tasks and not session.current_task:
+                    session.current_task = session.pending_tasks[0].task_text
+
+    def _begin_task_locked(self, session: ChildSession, task: _ChildTask) -> None:
+        session.current_task = task.task_text
+        session.current_tool = ""
+        session.phase = "thinking"
+        session.last_task = task.task_text
+        session.last_prompt = task.prompt
+        session.last_result = ""
+        session.last_error = ""
+        session.last_used_at = _now_iso()
+        session.task_count += 1
+        session.done_event.clear()
+
+    def _enqueue_task_locked(self, session: ChildSession, task: _ChildTask) -> bool:
+        """Queue a task in the session; return True when it must wait for the running task."""
+        session.last_used_at = _now_iso()
+        session.done_event.clear()
+        if session.thread is None:
+            if session.current_task_spec is None and not session.pending_tasks:
+                if self._can_start_session_locked_with_task(session, task):
+                    session.current_task_spec = task
+                    self._start_session_locked(session)
+                    return False
+            session.pending_tasks.append(task)
+            if session.current_task_spec is None and self._can_start_session_locked(session):
+                self._start_session_locked(session)
+                return False
+            session.state = "queued"
+            if not session.current_task:
+                session.current_task = task.task_text
+            return True
+        session.pending_tasks.append(task)
+        return True
+
+    def _can_start_session_locked_with_task(self, session: ChildSession, task: _ChildTask) -> bool:
+        if self._closed or session.cancel_requested or session.thread is not None:
+            return False
+        if len(self._running_session_ids) >= self._max_concurrent_children():
+            return False
+        for key in self._session_resource_keys(session):
+            owner = self._active_resource_owners.get(key)
+            if owner is not None and owner != session.id:
+                return False
+        return True
+
+    def _finalize_session_locked(self, session: ChildSession, final_state: str) -> None:
+        session.phase = ""
+        session.current_tool = ""
+        session.current_task = ""
+        session.current_task_spec = None
+        session.state = final_state
+        session.thread = None
+        session.done_event.set()
+        self._release_session_resources_locked(session.id)
+
+    def _session_worker_loop(self, session_id: str) -> None:
+        session = self._sessions.get(session_id)
+        if session is None:
+            return
+        last_final_state = "idle"
+        while True:
+            with self._lock:
+                if self._closed or session.cancel_requested:
+                    dropped = len(session.pending_tasks)
+                    session.pending_tasks.clear()
+                    session.current_task_spec = None
+                    if dropped:
+                        self._add_session_log(
+                            session.id, f"[session] dropped {dropped} queued task(s)"
+                        )
+                    self._finalize_session_locked(session, "idle")
+                    break
+                if session.current_task_spec is None and session.pending_tasks:
+                    session.current_task_spec = session.pending_tasks.popleft()
+                task = session.current_task_spec
+                if task is None:
+                    self._finalize_session_locked(session, last_final_state)
+                    break
+                self._begin_task_locked(session, task)
+                agent = session.agent
+
             status = "completed"
             result_text = ""
             error_text = ""
             final_state = "idle"
             try:
-                with self._lock:
-                    agent = session.agent
                 if agent is None:
                     agent = self._build_agent(session)
                     with self._lock:
-                        session.agent = agent
+                        if session.agent is None:
+                            session.agent = agent
+                        else:
+                            agent = session.agent
                 with self._lock:
                     queued_parent = list(session.pending_parent_messages)
                     session.pending_parent_messages.clear()
@@ -1029,10 +1155,14 @@ class ChildSessionManager:
                         agent.inject_external_message(queued_text, source="parent")
                     except Exception:  # noqa: BLE001
                         pass
-                if session.cancel_requested:
+                with self._lock:
+                    cancelled_now = session.cancel_requested
+                if cancelled_now:
                     raise TaskCancelled()
-                answer = agent.run(prompt)
-                if session.cancel_requested:
+                answer = agent.run(task.prompt)
+                with self._lock:
+                    cancelled_now = session.cancel_requested
+                if cancelled_now:
                     raise TaskCancelled()
                 result_text = str(answer or "").strip()
                 if not result_text:
@@ -1057,6 +1187,7 @@ class ChildSessionManager:
                     session.current_tool = ""
                     session.phase = ""
                     session.current_task = ""
+                    session.pending_tasks.clear()
                 self._add_session_log(session.id, "[session] cancelled")
             except Exception as exc:  # noqa: BLE001
                 status = "error"
@@ -1075,8 +1206,6 @@ class ChildSessionManager:
                     self._add_session_log(session.id, f"[traceback] {line}")
             finally:
                 try:
-                    with self._lock:
-                        agent = session.agent
                     if agent is not None and hasattr(agent, "save_session"):
                         agent.save_session()
                 except Exception:  # noqa: BLE001
@@ -1084,39 +1213,112 @@ class ChildSessionManager:
                 with self._lock:
                     session.phase = ""
                     session.current_tool = ""
+                    session.current_task_spec = None
                     self._cancel_parent_requests_locked(session.id)
-                if notify_parent:
+                    has_more = (
+                        bool(session.pending_tasks)
+                        and not session.cancel_requested
+                        and not self._closed
+                    )
+                if task.notify_parent:
                     report = self._format_parent_report(
                         session, status=status, result=result_text, error=error_text
                     )
-                    self._deliver_report(session, report, final_state=final_state)
+                    self._deliver_report(
+                        session,
+                        report,
+                        final_state="running" if has_more else final_state,
+                    )
                 self._add_session_log(
                     session.id,
                     f"[session] {status}",
                 )
-                with self._lock:
-                    session.state = final_state
-                    session.done_event.set()
-                    session.thread = None
-                self._save_metadata()
-                self._emit_state_changed()
-
-        worker_thread = threading.Thread(
-            target=worker,
-            daemon=True,
-            name=f"mydive-child-{session.id}",
-        )
-        self._add_session_log(
-            session.id,
-            f"[session] started task ({session.role or 'general'}; tools={', '.join(session.allowed_tools) or 'none'}): {task_text[:500]}",
-        )
-        with self._lock:
-            session.thread = worker_thread
-        worker_thread.start()
+                last_final_state = final_state
         self._save_metadata()
         self._emit_state_changed()
-        info = self.get_session(session.id)
+        with self._lock:
+            self._schedule_pending_locked()
+
+    # --- public API ----------------------------------------------------
+    def start_task(
+        self,
+        *,
+        task: str,
+        tools: Any,
+        role: str = "",
+        name: str = "",
+        context: str = "",
+        notify_parent: bool = True,
+        reuse: bool = True,
+    ) -> dict[str, Any]:
+        task_text = " ".join(str(task or "").split()).strip()
+        if not task_text:
+            raise ValueError("task must not be empty")
+        tool_list = _normalize_tools(tools)
+        self._validate_tools(tool_list)
+        role_text = " ".join(str(role or "").split()).strip()
+        profile_key = self._make_profile_key(role_text, tool_list)
+        context_text = str(context or "").strip()
+        prompt = task_text
+        if context_text:
+            prompt = f"{task_text}\n\nAdditional context from the parent session:\n{context_text}"
+        task_spec = _ChildTask(
+            task_text=task_text,
+            prompt=prompt,
+            notify_parent=bool(notify_parent),
+        )
+        chosen: ChildSession | None = None
+        reused = False
+        queued = False
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("child session manager is closed")
+            if reuse:
+                candidates = [
+                    s
+                    for s in self._sessions.values()
+                    if s.profile_key == profile_key and not s.cancel_requested
+                ]
+                active = [s for s in candidates if s.thread is not None or s.state == "queued"]
+                idle = [s for s in candidates if s.thread is None and s.state == "idle"]
+                if active:
+                    active.sort(key=lambda s: s.last_used_at, reverse=True)
+                    chosen = active[0]
+                elif idle:
+                    idle.sort(key=lambda s: s.last_used_at, reverse=True)
+                    chosen = idle[0]
+            if chosen is None:
+                session_id = self._next_id()
+                display_name = " ".join(str(name or "").split()).strip() or role_text or (
+                    ", ".join(tool_list[:2]) if tool_list else "worker"
+                )
+                chosen = ChildSession(
+                    id=session_id,
+                    name=display_name,
+                    role=role_text,
+                    profile_key=profile_key,
+                    allowed_tools=tool_list,
+                )
+                self._sessions[session_id] = chosen
+            else:
+                reused = True
+                if name and str(name).strip():
+                    chosen.name = " ".join(str(name).split()).strip()[:80]
+            chosen.cancel_requested = False
+            queued = self._enqueue_task_locked(chosen, task_spec)
+            session = chosen
+            self._add_session_log(
+                session.id,
+                f"[session] {'queued' if queued else 'started'} task "
+                f"({session.role or 'general'}; tools={', '.join(session.allowed_tools) or 'none'}): "
+                f"{task_text[:500]}",
+            )
+            info_snapshot = session.info()
+        self._save_metadata()
+        self._emit_state_changed()
+        info = dict(info_snapshot)
         info["reused"] = reused
+        info["queued"] = bool(queued)
         return info
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -1249,30 +1451,52 @@ class ChildSessionManager:
 
     def cancel_session(self, session_id: str) -> dict[str, Any]:
         sid = str(session_id or "").strip()
+        cancelled = False
+        queued_only = False
         with self._lock:
             session = self._sessions.get(sid)
             if session is None:
                 raise ValueError(f"child session '{sid}' not found")
-            running = session.state == "running"
-            if running:
+            running = session.thread is not None or session.state == "running"
+            active = running or session.state == "queued" or bool(session.pending_tasks)
+            if active:
                 session.cancel_requested = True
+                cancelled = True
+                dropped = len(session.pending_tasks)
+                session.pending_tasks.clear()
                 self._cancel_parent_requests_locked(sid)
+                if session.thread is None:
+                    queued_only = True
+                    self._finalize_session_locked(session, "idle")
+                elif dropped:
+                    self._add_session_log(
+                        sid, f"[session] dropped {dropped} queued task(s)"
+                    )
             agent = session.agent if running else None
         if agent is not None and hasattr(agent, "request_cancel"):
             try:
                 agent.request_cancel()
             except Exception:  # noqa: BLE001
                 pass
-        if running:
+        if cancelled:
             self.log(f"[{sid}] cancel requested")
-            self._add_session_log(sid, "[session] cancel requested")
+            if queued_only:
+                self._add_session_log(sid, "[session] cancelled before start")
+                self._save_metadata()
+                self._emit_state_changed()
+            else:
+                self._add_session_log(sid, "[session] cancel requested")
         info = self.get_session(sid)
-        info["cancelled"] = bool(running)
+        info["cancelled"] = bool(cancelled)
         return info
 
     def list_active_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
-            sessions = [s for s in self._sessions.values() if s.state == "running"]
+            sessions = [
+                s
+                for s in self._sessions.values()
+                if s.state in {"running", "queued"} or s.thread is not None or bool(s.pending_tasks)
+            ]
             return [session.info() for session in sorted(sessions, key=lambda s: s.id)]
 
     def cancel_all(self) -> dict[str, Any]:
@@ -1294,10 +1518,16 @@ class ChildSessionManager:
             session = self._sessions.get(sid)
             if session is None:
                 raise ValueError(f"child session '{sid}' not found")
-            if session.state == "running":
+            active = (
+                session.state in {"running", "queued"}
+                or session.thread is not None
+                or bool(session.pending_tasks)
+            )
+            if active:
                 if not cancel_running:
                     raise ValueError(f"child session '{sid}' is running; stop it first")
                 session.cancel_requested = True
+                session.pending_tasks.clear()
                 if session.agent is not None:
                     try:
                         session.agent.request_cancel()
@@ -1328,7 +1558,13 @@ class ChildSessionManager:
     def clear_idle(self) -> dict[str, Any]:
         removed: list[str] = []
         with self._lock:
-            targets = [s for s in self._sessions.values() if s.state != "running"]
+            targets = [
+                s
+                for s in self._sessions.values()
+                if s.state not in {"running", "queued"}
+                and s.thread is None
+                and not s.pending_tasks
+            ]
             for session in targets:
                 self._sessions.pop(session.id, None)
                 removed.append(session.id)
@@ -1350,6 +1586,11 @@ class ChildSessionManager:
         with self._lock:
             self._closed = True
             self._cancel_parent_requests_locked(None)
+            for session in list(self._sessions.values()):
+                session.cancel_requested = True
+                session.pending_tasks.clear()
+                if session.thread is None:
+                    self._finalize_session_locked(session, "idle")
             agents = [s.agent for s in self._sessions.values() if s.agent is not None]
         for agent in agents:
             if hasattr(agent, "request_cancel"):

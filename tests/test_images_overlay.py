@@ -22,6 +22,7 @@ from PIL import Image
 from mydive.config import Config
 from mydive.images import ImageClient, ImageGenerationResult, create_image_client
 from mydive.images import zimage_models as zm
+from mydive.images.local_model import LocalGenerationRequest, LocalImageBackend
 from mydive.images.zimage import ZImageClient, _normalize_dimension, _normalize_mode
 from mydive.tools.base import ToolRegistry
 from mydive.tools.imagegen import ImagegenTool
@@ -38,30 +39,92 @@ def _png_bytes(width: int = 32, height: int = 24, color: str = "red") -> bytes:
 PNG_BYTES = _png_bytes()
 
 
-def _make_zimage(tmp_path: Path, monkeypatch, **options) -> ZImageClient:
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(exist_ok=True)
-    (runtime / "sd-cli.exe").write_bytes(b"")
-    (runtime / "sd-server.exe").write_bytes(b"")
+class FakeLocalBackend(LocalImageBackend):
+    name = "diffusers"
+
+    def __init__(self, *, reference_ok: bool = True):
+        self.reference_ok = reference_ok
+        self.loaded = False
+        self.load_calls: list[str] = []
+        self.unload_calls: list[str] = []
+        self.requests: list[LocalGenerationRequest] = []
+        self.png = PNG_BYTES
+        self.block_event: threading.Event | None = None
+        self.entered = threading.Event()
+
+    def capabilities(self):
+        return {
+            "text_to_image": True,
+            "reference_image": self.reference_ok,
+            "batch": True,
+            "load_unload": True,
+        }
+
+    def dependency_status(self):
+        return {"runtime": "diffusers", "available": True, "missing": [], "install_hint": ""}
+
+    def ensure_dependencies(self):
+        return None
+
+    def load(self, cancel_event=None):
+        self.load_calls.append("load")
+        self.loaded = True
+
+    def unload(self):
+        self.unload_calls.append("unload")
+        self.loaded = False
+
+    def is_loaded(self):
+        return self.loaded
+
+    def status(self):
+        return {
+            "backend": self.name,
+            "loaded": self.loaded,
+            "device": "cuda",
+            "dtype": "bfloat16",
+        }
+
+    def generate(self, request, cancel_event=None):
+        self.requests.append(request)
+        if self.block_event is not None:
+            self.entered.set()
+            self.block_event.wait(5)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Image generation cancelled.")
+        return ImageGenerationResult(
+            data=self.png,
+            mime="image/png",
+            prompt=request.prompt,
+            width=32,
+            height=24,
+            seed=request.seed,
+            provider="zimage",
+            mode="loaded",
+            meta={"backend": self.name},
+        )
+
+
+def _make_zimage(tmp_path: Path, monkeypatch, backend=None, **options) -> tuple[ZImageClient, FakeLocalBackend]:
+    backend = backend or FakeLocalBackend()
     models = tmp_path / "models"
     models.mkdir(exist_ok=True)
     opts = {
         "_root": str(tmp_path),
-        "runtime_dir": str(runtime),
         "models_dir": str(models),
         "model_profile": "q4_k_s",
         "width": 512,
-        "height": 384,
+        "height": 512,
         "steps": 9,
+        "_backend": backend,
     }
     opts.update(options)
-    client = ZImageClient(opts)
     monkeypatch.setattr("mydive.images.zimage.is_model_ready", lambda *a, **k: True)
     monkeypatch.setattr(
         "mydive.images.zimage.download_profile",
         lambda *a, **k: {"downloaded": 1, "total": 1, "state": "ready"},
     )
-    return client
+    return ZImageClient(opts), backend
 
 
 # --- z-image model catalog / downloader ----------------------------------
@@ -147,7 +210,7 @@ def test_zimage_downloader_downloads_and_verifies(tmp_path: Path, monkeypatch):
     assert "Checksum mismatch" in state["error"]
 
 
-# --- z-image client modes --------------------------------------------------
+# --- z-image client modes / lifecycle / queue / capabilities ---------------
 
 
 def test_zimage_helpers_normalize_mode_and_dimensions():
@@ -162,119 +225,129 @@ def test_zimage_helpers_normalize_mode_and_dimensions():
         _normalize_mode("weird")
 
 
-def test_zimage_one_off_uses_sd_cli_and_unloads(tmp_path: Path, monkeypatch):
-    client = _make_zimage(tmp_path, monkeypatch)
-    captured: list[list[str]] = []
-
-    class FakeProc:
-        def __init__(self, cmd, *args, **kwargs):
-            captured.append(list(cmd))
-            self.returncode = 0
-            self.pid = 123
-            out = Path(cmd[cmd.index("-o") + 1])
-            out.write_bytes(PNG_BYTES)
-
-        def poll(self):
-            return self.returncode
-
-        def terminate(self):
-            pass
-
-        def kill(self):
-            pass
-
-        def wait(self, timeout=None):
-            return self.returncode
-
-    monkeypatch.setattr("mydive.images.zimage.subprocess.Popen", FakeProc)
-    result = client.generate("a cat on a mat", width=640, height=480, steps=8, seed=77, mode="one_off")
+def test_zimage_one_off_loads_generates_and_unloads(tmp_path: Path, monkeypatch):
+    client, backend = _make_zimage(tmp_path, monkeypatch)
+    result = client.generate(
+        "a cat on a mat", width=640, height=480, steps=8, seed=77, mode="one_off"
+    )
+    assert backend.load_calls == ["load"]
+    assert backend.unload_calls == ["unload"]
+    assert backend.is_loaded() is False
+    request = backend.requests[0]
+    assert request.prompt == "a cat on a mat"
+    assert request.width == 640 and request.height == 480
+    assert request.steps == 8 and request.seed == 77
     assert result.provider == "zimage"
     assert result.mode == "one_off"
     assert result.seed == 77
     assert result.data == PNG_BYTES
-    assert result.width == 32 and result.height == 24
-    assert result.meta["server_loaded"] is False
-    cmd = captured[0]
-    assert cmd[0].endswith("sd-cli.exe")
-    assert "--diffusion-model" in cmd and "--llm" in cmd and "--vae" in cmd
-    assert "-p" in cmd and "a cat on a mat" in cmd
-    assert "-W" in cmd and cmd[cmd.index("-W") + 1] == "640"
-    assert "-H" in cmd and cmd[cmd.index("-H") + 1] == "480"
-    assert "--seed" in cmd and cmd[cmd.index("--seed") + 1] == "77"
-    assert "--offload-to-cpu" in cmd
-    assert "-o" in cmd
+    assert result.meta["profile"] == "q4_k_s"
+    assert result.meta["model_loaded"] is False
 
 
-def test_zimage_loaded_mode_uses_server_and_auto_reuses_it(tmp_path: Path, monkeypatch):
-    client = _make_zimage(tmp_path, monkeypatch)
-    load_calls: list[str] = []
+def test_zimage_loaded_mode_auto_reuse_status_and_unload(tmp_path: Path, monkeypatch):
+    client, backend = _make_zimage(tmp_path, monkeypatch)
+    initial = client.status()
+    assert initial["loaded"] is False
+    assert initial["runtime_available"] is True
+    assert initial["capabilities"]["reference_image"] is True
+    assert initial["capabilities"]["batch"] is True
+    assert initial["queue_length"] == 0 and initial["busy"] is False
 
-    class FakeServerProc:
-        pid = 456
-        returncode = None
-
-        def poll(self):
-            return None
-
-        def terminate(self):
-            self.returncode = 0
-
-        def kill(self):
-            self.returncode = -9
-
-        def wait(self, timeout=None):
-            return 0
-
-    def fake_load_locked():
-        load_calls.append("load")
-        client._proc = FakeServerProc()
-        client._server_port = 43210
-        client._server_key = (client.model_profile, str(client.models_dir))
-        return "loaded"
-
-    monkeypatch.setattr(client, "_load_model_locked", fake_load_locked)
-    posts: list[tuple[str, dict[str, Any]]] = []
-
-    class FakeResponse:
-        status_code = 200
-        text = ""
-
-        def __init__(self, payload):
-            self._payload = payload
-
-        def json(self):
-            return self._payload
-
-    def fake_post(url, json=None, timeout=None):
-        posts.append((url, dict(json or {})))
-        payload = {
-            "images": [base64.b64encode(PNG_BYTES).decode("ascii")],
-            "info": '{"all_seeds": [555]}',
-        }
-        return FakeResponse(payload)
-
-    monkeypatch.setattr("httpx.post", fake_post)
     first = client.generate("a cat", width=640, height=640, steps=9, seed=12, mode="loaded")
-    assert first.mode == "loaded" and first.meta["server_loaded"] is True
-    assert first.seed == 555
-    assert load_calls == ["load"]
-    assert posts[0][0].endswith(":43210/sdapi/v1/txt2img")
-    payload = posts[0][1]
-    assert payload["prompt"] == "a cat"
-    assert payload["width"] == 640 and payload["height"] == 640
-    assert payload["steps"] == 9 and payload["seed"] == 12
-    assert payload["sampler_name"] == "res_multistep"
-    assert payload["scheduler"] == "simple"
+    assert first.mode == "loaded" and first.meta["model_loaded"] is True
+    assert backend.load_calls == ["load"]
+    status = client.status()
+    assert status["loaded"] is True and status["device"] == "cuda"
 
     second = client.generate("a dog", mode="auto")
     assert second.mode == "loaded"
-    assert len(posts) == 2
-    assert len(load_calls) == 2  # auto used the loaded server branch, not sd-cli
+    assert backend.load_calls == ["load"]  # auto reused the loaded in-memory model
 
     message = client.unload_model()
-    assert "unloaded" in message.lower()
-    assert client._proc is None
+    assert "unloaded" in message.lower() and backend.is_loaded() is False
+    assert client.status()["loaded"] is False
     assert "not loaded" in client.unload_model().lower()
+    # auto after unload behaves as one-off and leaves nothing loaded.
+    third = client.generate("a bird", mode="auto")
+    assert third.mode == "one_off" and backend.is_loaded() is False
+    assert backend.unload_calls[-1] == "unload"
+
+
+def test_zimage_reference_image_uses_img2img_request(tmp_path: Path, monkeypatch):
+    client, backend = _make_zimage(tmp_path, monkeypatch)
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(PNG_BYTES)
+    result = client.generate(
+        "oil painting style",
+        reference_image="ref.png",
+        strength=0.45,
+        seed=5,
+        mode="one_off",
+    )
+    request = backend.requests[0]
+    assert request.reference_image == ref
+    assert request.strength == pytest.approx(0.45)
+    assert result.meta["reference_image"] is True
+    assert result.meta["strength"] == pytest.approx(0.45)
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    missing, _backend = _make_zimage(missing_dir, monkeypatch)
+    with pytest.raises(FileNotFoundError):
+        missing.generate("x", reference_image="no-such.png", mode="loaded")
+    unsupported_dir = tmp_path / "unsupported"
+    unsupported_dir.mkdir()
+    unsupported, _ = _make_zimage(
+        unsupported_dir, monkeypatch, backend=FakeLocalBackend(reference_ok=False)
+    )
+    with pytest.raises(ValueError, match="reference_image"):
+        unsupported.generate("x", reference_image=str(ref), mode="loaded")
+    with pytest.raises(ValueError):
+        client.generate("x", reference_image=str(ref), strength=1.5, mode="loaded")
+
+
+def test_zimage_queue_serializes_and_reports_queue_length(tmp_path: Path, monkeypatch):
+    backend = FakeLocalBackend()
+    backend.block_event = threading.Event()
+    client, _ = _make_zimage(tmp_path, monkeypatch, backend=backend)
+    results: list[Any] = []
+
+    def run(prompt: str) -> None:
+        results.append(client.generate(prompt, mode="loaded"))
+
+    first = threading.Thread(target=run, args=("first",))
+    first.start()
+    assert backend.entered.wait(3)
+    second = threading.Thread(target=run, args=("second",))
+    second.start()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and client.status()["queue_length"] < 1:
+        time.sleep(0.02)
+    status = client.status()
+    assert status["busy"] is True and status["queue_length"] == 1
+    assert [r.prompt for r in backend.requests] == ["first"]
+    backend.block_event.set()
+    first.join(3)
+    second.join(3)
+    assert [r.prompt for r in backend.requests] == ["first", "second"]
+    assert len(results) == 2
+    assert client.status()["queue_length"] == 0 and client.status()["busy"] is False
+
+
+def test_zimage_missing_runtime_fails_fast_without_server_timeout(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "mydive.images.zimage_runtime.missing_runtime_modules",
+        lambda: ["torch", "diffusers"],
+    )
+    client = ZImageClient({"_root": str(tmp_path), "models_dir": str(tmp_path / "models")})
+    status = client.status()
+    assert status["runtime"] == "diffusers"
+    assert status["runtime_available"] is False
+    assert status["runtime_missing"] == ["torch", "diffusers"]
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="torch"):
+        client.load_model()
+    assert time.monotonic() - started < 2.0
 
 
 def test_zimage_default_512_and_max_pixels_aspect_budget(tmp_path: Path, monkeypatch):
@@ -284,50 +357,20 @@ def test_zimage_default_512_and_max_pixels_aspect_budget(tmp_path: Path, monkeyp
     assert clamp_pixels(512, 512, 262144) == (512, 512)
     assert clamp_pixels(4096, 4096, 0) == (4096, 4096)
 
-    client = _make_zimage(
+    client, backend = _make_zimage(
         tmp_path, monkeypatch, width=512, height=512, max_pixels=262144
     )
-    captured: list[list[str]] = []
-
-    class FakeProc:
-        def __init__(self, cmd, *args, **kwargs):
-            captured.append(list(cmd))
-            self.returncode = 0
-            self.pid = 1
-            Path(cmd[cmd.index("-o") + 1]).write_bytes(PNG_BYTES)
-
-        def poll(self):
-            return 0
-
-        def terminate(self):
-            pass
-
-        def kill(self):
-            pass
-
-        def wait(self, timeout=None):
-            return 0
-
-    monkeypatch.setattr("mydive.images.zimage.subprocess.Popen", FakeProc)
-    # Default dimensions without width/height: 512x512.
     client.generate("default size", mode="one_off")
-    cmd = captured[-1]
-    assert cmd[cmd.index("-W") + 1] == "512"
-    assert cmd[cmd.index("-H") + 1] == "512"
-    # 2:1 request is scaled into the 262144-pixel budget (multiples of 16).
+    request = backend.requests[-1]
+    assert (request.width, request.height) == (512, 512)
     client.generate("wide", width=1024, height=512, mode="one_off")
-    cmd = captured[-1]
-    w = int(cmd[cmd.index("-W") + 1])
-    h = int(cmd[cmd.index("-H") + 1])
-    assert w % 16 == 0 and h % 16 == 0
-    assert w * h <= 262144
-    assert abs(w / h - 2.0) < 0.1
-    # Portrait request stays portrait.
+    request = backend.requests[-1]
+    assert request.width % 16 == 0 and request.height % 16 == 0
+    assert request.width * request.height <= 262144
+    assert abs(request.width / request.height - 2.0) < 0.1
     client.generate("tall", width=512, height=1024, mode="one_off")
-    cmd = captured[-1]
-    w = int(cmd[cmd.index("-W") + 1])
-    h = int(cmd[cmd.index("-H") + 1])
-    assert w * h <= 262144 and h > w
+    request = backend.requests[-1]
+    assert request.width * request.height <= 262144 and request.height > request.width
 
 
 def test_limit_image_data_downscales_to_pixel_budget():
@@ -378,32 +421,6 @@ def test_imagegen_tool_downscales_oversized_cloud_result(tmp_path: Path):
     with Image.open(path) as image:
         assert image.width * image.height <= 262144
         assert abs(image.width / image.height - 2.0) < 0.05
-
-
-def test_zimage_bundled_runtime_autodetect_and_shared_models_dir(tmp_path: Path):
-    bundled = tmp_path / "packaging" / "sdcpp"
-    bundled.mkdir(parents=True)
-    (bundled / "sd-cli.exe").write_bytes(b"")
-    (bundled / "sd-server.exe").write_bytes(b"")
-    client = ZImageClient({"_root": str(tmp_path), "models_dir": "models"})
-    assert client.runtime_dir == bundled
-    assert client.models_dir == tmp_path / "models"
-    assert client.default_width == 512 and client.default_height == 512
-    status = client.status()
-    assert status["runtime_bundled"] is True and status["runtime_ok"] is True
-    # An explicit valid override wins over the bundled runtime.
-    custom = tmp_path / "custom_runtime"
-    custom.mkdir()
-    (custom / "sd-cli.exe").write_bytes(b"")
-    (custom / "sd-server.exe").write_bytes(b"")
-    override = ZImageClient(
-        {"_root": str(tmp_path), "models_dir": "models", "runtime_dir": str(custom)}
-    )
-    assert override.runtime_dir == custom
-    assert override.status()["runtime_bundled"] is False
-    # Explicit empty means bundled.
-    auto = ZImageClient({"_root": str(tmp_path), "runtime_dir": ""})
-    assert auto.runtime_dir == bundled and auto.status()["runtime_bundled"] is True
 
 
 # --- openrouter provider ---------------------------------------------------
@@ -573,7 +590,7 @@ def test_create_image_client_selects_provider(tmp_path: Path):
                 "active": "openrouter",
                 "output_dir": "custom/out",
                 "openrouter": {"model": "foo/bar", "base_url": "https://x"},
-                "zimage": {"model_profile": "q3_k_s", "models_dir": "m", "runtime_dir": "r"},
+                "zimage": {"model_profile": "q3_k_s", "models_dir": "m", "device": "cpu"},
             }
         },
         tmp_path,
@@ -590,13 +607,46 @@ def test_create_image_client_selects_provider(tmp_path: Path):
 class _FakeImageClient(ImageClient):
     name = "fake"
 
-    def __init__(self):
+    def __init__(self, *, reference_ok: bool = True):
         super().__init__({})
+        self.reference_ok = reference_ok
         self.calls: list[tuple[str, Any]] = []
 
-    def generate(self, prompt, *, width=None, height=None, steps=None, seed=None, negative_prompt="", mode="auto"):
+    def capabilities(self):
+        return {
+            "text_to_image": True,
+            "reference_image": self.reference_ok,
+            "batch": True,
+            "load_unload": True,
+        }
+
+    def generate(
+        self,
+        prompt,
+        *,
+        width=None,
+        height=None,
+        steps=None,
+        seed=None,
+        negative_prompt="",
+        mode="auto",
+        reference_image=None,
+        strength=None,
+    ):
         self.calls.append(
-            ("generate", {"prompt": prompt, "width": width, "height": height, "steps": steps, "seed": seed, "mode": mode})
+            (
+                "generate",
+                {
+                    "prompt": prompt,
+                    "width": width,
+                    "height": height,
+                    "steps": steps,
+                    "seed": seed,
+                    "mode": mode,
+                    "reference_image": reference_image,
+                    "strength": strength,
+                },
+            )
         )
         return ImageGenerationResult(
             data=PNG_BYTES,
@@ -623,7 +673,7 @@ class _FakeImageClient(ImageClient):
         return "fake downloaded"
 
     def status(self):
-        return {"provider": "fake", "loaded": False}
+        return {"provider": "fake", "loaded": False, "capabilities": self.capabilities()}
 
 
 class _FakeOverlay:
@@ -682,10 +732,50 @@ def test_imagegen_tool_saves_shows_and_routes_actions(tmp_path: Path):
     assert "not shown" in no_show.text.lower()
     assert len(overlay.shows) == 1
 
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(PNG_BYTES)
+    with_ref = tool.run(
+        action="generate",
+        prompt="watercolor",
+        reference_image=str(ref),
+        strength=0.5,
+        show=False,
+    )
+    assert not with_ref.is_error
+    assert fake.calls[-1][1]["reference_image"] == str(ref)
+    assert fake.calls[-1][1]["strength"] == 0.5
+
+    batch = tool.run(
+        action="batch",
+        prompts=["first", "second"],
+        output_path=str(tmp_path / "batch"),
+        show=False,
+    )
+    assert not batch.is_error
+    assert "2 requested, 2 succeeded, 0 failed" in batch.text
+    saved_batch = sorted((tmp_path / "batch").glob("*.png"))
+    assert len(saved_batch) == 2
+    assert len([call for call in fake.calls if call[0] == "generate"]) == 5
+
+    unsupported = _FakeImageClient(reference_ok=False)
+    unsupported_tool = ImagegenTool(
+        {
+            "_root": str(tmp_path),
+            "_client_factory": lambda name: unsupported,
+            "_overlay": overlay,
+        }
+    )
+    with pytest.raises(ValueError, match="reference_image"):
+        unsupported_tool.run(
+            action="generate", prompt="x", reference_image=str(ref), show=False
+        )
+    assert unsupported.calls == []
+
     assert "fake loaded" in tool.run(action="load").text
     assert "fake unloaded" in tool.run(action="unload").text
     assert "fake downloaded" in tool.run(action="download").text
-    assert '"provider": "fake"' in tool.run(action="status").text
+    status = tool.run(action="status").text
+    assert '"provider": "fake"' in status and '"capabilities"' in status
     assert ("load", None) in fake.calls
 
 
@@ -1050,7 +1140,8 @@ def test_settings_tool_images_paths(tmp_path: Path):
     assert default_cfg.get("images.openrouter.model") == "recraft/recraft-v4.1-flash-v2"
     assert default_cfg.get("images.max_pixels") == 262144
     assert default_cfg.get("images.zimage.models_dir") == "models"
-    assert default_cfg.get("images.zimage.runtime_dir") == ""
+    assert default_cfg.get("images.zimage.device") == "auto"
+    assert default_cfg.get("images.zimage.dtype") == "auto"
     assert default_cfg.get("images.zimage.width") == 512
     assert default_cfg.get("images.zimage.height") == 512
     config_path = tmp_path / "config.toml"
@@ -1063,7 +1154,9 @@ def test_settings_tool_images_paths(tmp_path: Path):
             "images.max_pixels": 1048576,
             "images.zimage.model_profile": "q4_k_m",
             "images.zimage.models_dir": "custom/models",
-            "images.zimage.runtime_dir": "custom/sdcpp",
+            "images.zimage.device": "cpu",
+            "images.zimage.dtype": "float32",
+            "images.zimage.strength": 0.4,
             "images.openrouter.model": "google/gemini-3-pro-image",
             "images.zimage.steps": 12,
         },
@@ -1074,7 +1167,9 @@ def test_settings_tool_images_paths(tmp_path: Path):
     assert cfg.get("images.max_pixels") == 1048576
     assert cfg.get("images.zimage.model_profile") == "q4_k_m"
     assert cfg.get("images.zimage.models_dir") == "custom/models"
-    assert cfg.get("images.zimage.runtime_dir") == "custom/sdcpp"
+    assert cfg.get("images.zimage.device") == "cpu"
+    assert cfg.get("images.zimage.dtype") == "float32"
+    assert cfg.get("images.zimage.strength") == pytest.approx(0.4)
     assert cfg.get("images.openrouter.model") == "google/gemini-3-pro-image"
     assert cfg.get("images.zimage.steps") == 12
     summary = tool.run(action="get").text
@@ -1083,8 +1178,10 @@ def test_settings_tool_images_paths(tmp_path: Path):
         tool.run(action="set", path="images.zimage.model_profile", value="nope")
     with pytest.raises(ValueError):
         tool.run(action="set", path="images.active", value="unknown")
-    tool.run(action="set", path="images.zimage.runtime_dir", value="")
-    assert Config.load(config_path).get("images.zimage.runtime_dir") == ""
+    with pytest.raises(ValueError):
+        tool.run(action="set", path="images.zimage.dtype", value="int4")
+    tool.run(action="set", path="images.zimage.device", value="auto")
+    assert Config.load(config_path).get("images.zimage.device") == "auto"
     tool.run(action="set", changes={"images.enabled": False})
     assert Config.load(config_path).get("images.enabled") is False
     assert '"enabled": false' in tool.run(action="get").text
@@ -1163,7 +1260,6 @@ def test_settings_dialog_images_disabled_skips_validation(qapp, tmp_path: Path, 
         dialog._images_enabled.setChecked(False)
         zpage = dialog._images_pages["zimage"]
         zpage["models_dir"].setCurrentText("")
-        zpage["runtime_dir"].setText("")
         updates, _env = dialog._collect()
         assert updates["images"]["enabled"] is False
         assert dialog._validate(updates) is None
@@ -1201,7 +1297,6 @@ def test_settings_dialog_images_tab(qapp, tmp_path: Path, monkeypatch):
         profile = zpage["model_profile"]
         profile.setCurrentIndex(profile.findData("q4_k_m"))
         zpage["models_dir"].setCurrentText("models/zimage-custom")
-        zpage["runtime_dir"].setText("runtime/sdcpp")
         updates, env_updates = dialog._collect()
         assert dialog._validate(updates) is None
         assert updates["images"]["max_pixels"] == 262144
@@ -1210,6 +1305,5 @@ def test_settings_dialog_images_tab(qapp, tmp_path: Path, monkeypatch):
         assert saved.get("images.active") == "zimage"
         assert saved.get("images.zimage.model_profile") == "q4_k_m"
         assert saved.get("images.zimage.models_dir") == "models/zimage-custom"
-        assert saved.get("images.zimage.runtime_dir") == "runtime/sdcpp"
     finally:
         dialog.close()

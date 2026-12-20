@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+from pathlib import Path
 from typing import Any
 
 from ..config import ConfigError
@@ -105,7 +106,14 @@ class OpenRouterImageClient(ImageClient):
         seed: int | None = None,
         negative_prompt: str = "",
         mode: str = "auto",
+        reference_image: str | Path | None = None,
+        strength: float | None = None,
     ) -> ImageGenerationResult:
+        if reference_image:
+            raise ValueError(
+                "OpenRouter provider does not support reference_image; use a local provider "
+                "whose capabilities include reference_image."
+            )
         text = str(prompt or "").strip()
         if not text:
             raise ValueError("prompt must not be empty")

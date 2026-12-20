@@ -105,13 +105,15 @@ def test_child_session_reuse_parallel_and_tool_restriction(tmp_path: Path, monke
         manager.close()
 
 
-def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, monkeypatch):
+def test_child_session_busy_queues_same_profile_and_tool_actions(tmp_path: Path, monkeypatch):
     gate = threading.Event()
     started = threading.Event()
+    calls: list[str] = []
 
     class BlockingLLM(LLMClient):
         def complete(self, messages, tools=None, session_id=None):
             started.set()
+            calls.append(str(messages[-1].get("content") or ""))
             gate.wait(5)
             return LLMResponse(content="Результат фоновой задачи")
 
@@ -121,22 +123,32 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
     try:
         one = manager.start_task(task="Долгая задача 1", tools=[], role="worker")
         assert started.wait(3)
-        # Matching session is busy -> a new session is created.
+        # Same role+tool bundle is busy: the second task is queued in the SAME session,
+        # never run in a second parallel child; different profiles can run in parallel.
         two = manager.start_task(task="Долгая задача 2", tools=[], role="worker")
-        assert two["session_id"] != one["session_id"] and two["reused"] is False
+        assert two["session_id"] == one["session_id"]
+        assert two["reused"] is True and two["queued"] is True
+        assert manager.get_session(one["session_id"])["queue_length"] == 1
         gate.set()
-        assert _wait_idle(manager, one["session_id"])["state"] == "idle"
-        assert _wait_idle(manager, two["session_id"])["state"] == "idle"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if len(reports) >= 2 and manager.get_session(one["session_id"])["state"] == "idle":
+                break
+            time.sleep(0.02)
         assert len(reports) == 2
+        assert "Долгая задача 1" in reports[0] and "Долгая задача 2" in reports[1]
+        assert len(calls) == 2
+        assert manager.get_session(one["session_id"])["state"] == "idle"
+        assert [s["session_id"] for s in manager.list_sessions()] == [one["session_id"]]
 
         tool = ChildSessionsTool({"_child_manager": manager})
         listed = json.loads(tool.run(action="list").text)
-        assert {s["session_id"] for s in listed} == {one["session_id"], two["session_id"]}
+        assert {s["session_id"] for s in listed} == {one["session_id"]}
         status = json.loads(tool.run(action="status", session_id=one["session_id"]).text)
         assert status["last_result"] == "Результат фоновой задачи"
         # Blocking wait action was removed (it hung the app); reports arrive automatically.
         with pytest.raises(ValueError):
-            tool.run(action="wait", session_id=two["session_id"], timeout_s=1)
+            tool.run(action="wait", session_id=one["session_id"], timeout_s=1)
         props = ChildSessionsTool.parameters["properties"]
         assert "wait" not in props and "timeout_s" not in props
         assert "wait" not in props["action"]["enum"]
@@ -145,7 +157,7 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         deleted = json.loads(tool.run(action="delete", session_id=one["session_id"]).text)
         assert deleted["deleted"] == one["session_id"]
         cleared = json.loads(tool.run(action="clear").text)
-        assert cleared["removed"] == 1
+        assert cleared["removed"] == 0
         assert manager.list_sessions() == []
 
         # Tool validation: forbidden / unknown tools are rejected.
@@ -158,6 +170,7 @@ def test_child_session_busy_creates_another_and_tool_actions(tmp_path: Path, mon
         with pytest.raises(ValueError):
             manager.start_task(task="   ", tools=[])
     finally:
+        gate.set()
         manager.close()
 
 

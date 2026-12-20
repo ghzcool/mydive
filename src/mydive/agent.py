@@ -100,7 +100,10 @@ def main_session_tool_prompt() -> str:
         "descriptions, or exact step-by-step instructions/code into `task` — the child sees the "
         "system prompt, Saved memory, learned skills and its allocated tool descriptions itself. "
         "Use `context` only for extra task-specific facts not already in memory/prompt. Keep child "
-        "reports concise too (only new results/blockers, no obvious or already-known details)."
+        "reports concise too (only new results/blockers, no obvious or already-known details). "
+        "Scheduling: same role+tools tasks queue sequentially in one child session; sessions sharing "
+        "resource-heavy tools (browser/imagegen/media/opencode/shell/GUI) also serialize, while "
+        "independent profiles run in parallel (max concurrency child_sessions.max_concurrent, default 4)."
     )
     lines.append(
         "Never allocate main-only/interactive tools to children: `ask_user`, `announce`, `speak`, "
@@ -170,9 +173,10 @@ Operating rules:
 
 
 _IMAGE_TOOL_RULE = (
-    "`imagegen`: create/save images (provider/model in Settings); `mode=\"one_off\"` "
-    "loads+generates+unloads, `mode=\"loaded\"` keeps the local model warm "
-    "(action=\"unload\" when done); `show=true` shows it in «картинка»."
+    "`imagegen`: create/save images (provider/model in Settings); `status` shows `loaded`, "
+    "queue and `capabilities`; `load`/`unload` manage local Z-Image memory; `batch` queues "
+    "several prompts sequentially; `reference_image`+`strength` only when capabilities.reference_image "
+    "is true; `show=true` displays it in «картинка»."
 )
 _IMAGE_DISABLED_RULE = (
     "Image generation is disabled in Settings (`images.enabled = false`): do not call imagegen "

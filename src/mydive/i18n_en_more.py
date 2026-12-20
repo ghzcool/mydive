@@ -177,6 +177,8 @@ MORE: dict[str, str] = {
     "runtime ✓": "runtime ✓",
     "встроенный runtime ✓": "bundled runtime ✓",
     "runtime не найден": "runtime not found",
+    "нет пакетов: {}": "missing packages: {}",
+    "Модель Z-Image работает внутри приложения (без внешнего сервера): загружается в память по команде load или при генерации и выгружается командой unload. Модели не входят в установщик: выбранный профиль скачивается с Hugging Face в общую папку models (рядом с Vosk/Piper/Whisper; кнопкой или автоматически при первой генерации). Для локального запуска нужны пакеты imagegen (torch, diffusers, transformers).": "The Z-Image model runs inside the app (no external server): load it into memory with load or on first generation, and free it with unload. Models are not bundled in the installer: the selected profile is downloaded from Hugging Face into the shared models folder (next to Vosk/Piper/Whisper; with the button or automatically on first generation). Local generation requires the imagegen packages (torch, diffusers, transformers).",
     "Скачивается модель «{}»: {}% ({} из {}) · {}": "Downloading model “{}”: {}% ({} of {}) · {}",
     "Скачивается модель «{}»: {} · {}": "Downloading model “{}”: {} · {}",
     "Ошибка загрузки модели «{}»: {} · {}": "Failed to download model “{}”: {} · {}",

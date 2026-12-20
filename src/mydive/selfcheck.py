@@ -118,6 +118,8 @@ def run_selfcheck() -> int:
         "mydive.tools.parent_session",
         "mydive.tools.silence",
         "mydive.log_files",
+        "mydive.images.local_model",
+        "mydive.images.zimage_runtime",
         "mydive.guide",
         "mydive.tts.piper_voices",
     ]
@@ -168,14 +170,15 @@ def run_selfcheck() -> int:
         checks["browser_extension"] = "ok" if ext_manifest.is_file() else f"MISSING: {ext_manifest}"
         if not ext_manifest.is_file():
             ok = False
-        from .images.zimage import find_runtime_dir
+        from .images.zimage_runtime import runtime_dependency_status
 
-        runtime_dir = find_runtime_dir(data_dir)
-        checks["sdcpp_runtime"] = (
-            "ok" if runtime_dir is not None else "MISSING: stable-diffusion.cpp runtime (data_dir/sdcpp resource)"
-        )
-        if runtime_dir is None:
-            ok = False
+        runtime_info = runtime_dependency_status()
+        if runtime_info["available"]:
+            checks["imagegen_runtime"] = "ok (diffusers in-process)"
+        else:
+            checks["imagegen_runtime"] = (
+                "optional missing: " + ", ".join(runtime_info["missing"])
+            )
         from .tools.imagemagick import find_magick_executable
 
         magick_exe = find_magick_executable(data_dir)

@@ -106,8 +106,19 @@ class ImageClient(ABC):
         seed: int | None = None,
         negative_prompt: str = "",
         mode: str = "auto",
+        reference_image: str | Path | None = None,
+        strength: float | None = None,
     ) -> ImageGenerationResult:
-        """Generate one image from a text prompt."""
+        """Generate one image from a text prompt (optionally using a reference image)."""
+
+    def capabilities(self) -> dict[str, Any]:
+        """Describe what this provider supports so the agent can choose valid calls."""
+        return {
+            "text_to_image": True,
+            "reference_image": False,
+            "batch": True,
+            "load_unload": False,
+        }
 
     def load_model(self) -> str:
         """Preload/keep the model ready for fast repeated generation (if supported)."""
@@ -123,7 +134,11 @@ class ImageClient(ABC):
 
     def status(self) -> dict[str, Any]:
         """Return a JSON-serializable status description."""
-        return {"provider": self.name, "loaded": False}
+        return {
+            "provider": self.name,
+            "loaded": False,
+            "capabilities": self.capabilities(),
+        }
 
     def close(self) -> None:
         """Release resources when the tool/assistant is reloaded or stopped."""

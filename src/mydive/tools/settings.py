@@ -213,11 +213,13 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "images.max_pixels": _int_range(4096, 4194304),
     "images.zimage.model_profile": _zimage_profile,
     "images.zimage.models_dir": _nonempty_str,
-    "images.zimage.runtime_dir": _string,
+    "images.zimage.device": _nonempty_str,
+    "images.zimage.dtype": _enum("auto", "bfloat16", "float16", "float32"),
     "images.zimage.width": _int_range(64, 4096),
     "images.zimage.height": _int_range(64, 4096),
     "images.zimage.steps": _int_range(1, 100),
     "images.zimage.cfg_scale": _float_range(0.0, 30.0),
+    "images.zimage.strength": _float_range(0.0, 1.0),
     "images.zimage.offload_to_cpu": _bool,
     "images.openrouter.base_url": _nonempty_str,
     "images.openrouter.model": _nonempty_str,
@@ -316,7 +318,8 @@ class SettingsTool(Tool):
         "images.max_pixels (4096-4194304, max total pixels width*height per image; default 262144 = 512x512; arbitrary aspect ratios are scaled to fit); "
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
-        "images.zimage.runtime_dir (empty = bundled stable-diffusion.cpp runtime); images.openrouter.model; images.openrouter.base_url; images.output_dir; "
+        "images.zimage.device (auto|cuda|cuda:N|cpu); images.zimage.dtype (auto|bfloat16|float16|float32); "
+        "images.zimage.width/height/steps/cfg_scale/strength/offload_to_cpu; "
         "skills.auto_learn (bool); memory.path; skills.path; "
         "sync.active (local|folder|webdav|s3|git or custom module); sync.on_startup (bool); sync.on_change (bool); "
         "sync.interval_minutes (1-1440); sync.files (list of memory/skills); sync.folder.folder_path (direct folder storage, "
@@ -442,10 +445,12 @@ class SettingsTool(Tool):
                 "max_pixels": cfg.get("images.max_pixels", 262144),
                 "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
                 "zimage.models_dir": cfg.get("images.zimage.models_dir", "models"),
-                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", ""),
+                "zimage.device": cfg.get("images.zimage.device", "auto"),
+                "zimage.dtype": cfg.get("images.zimage.dtype", "auto"),
                 "zimage.width": cfg.get("images.zimage.width", 512),
                 "zimage.height": cfg.get("images.zimage.height", 512),
                 "zimage.steps": cfg.get("images.zimage.steps", 9),
+                "zimage.strength": cfg.get("images.zimage.strength", 0.6),
                 "openrouter.model": cfg.get("images.openrouter.model", "recraft/recraft-v4.1-flash-v2"),
                 "openrouter.base_url": cfg.get("images.openrouter.base_url", "https://openrouter.ai/api/v1"),
             },

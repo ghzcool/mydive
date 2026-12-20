@@ -123,13 +123,14 @@ class IndicatorWindow(QWidget):
             self._fade_anim.stop()
         was_visible = self.isVisible()
         current = self.windowOpacity() if was_visible else 0.0
-        if not was_visible:
-            self.setWindowOpacity(0.0)
-            self.show()
-        self.raise_()
         if was_visible and abs(current - self._opacity_level) < 0.02:
             self.setWindowOpacity(self._opacity_level)
             return
+        if not was_visible:
+            self.setWindowOpacity(0.0)
+            self.show()
+        if not was_visible:
+            self.raise_()
         if duration_ms <= 0:
             self.setWindowOpacity(self._opacity_level)
             return
@@ -495,14 +496,17 @@ class ChildSessionDotsWindow(QWidget):
     def set_sessions(self, sessions: list[dict] | None) -> None:
         active = [dict(item) for item in (sessions or []) if isinstance(item, dict)]
         active = [item for item in active if str(item.get("state") or "running") == "running"]
+        if active == self._sessions:
+            return
         self._sessions = active
         width = max(26, 10 + len(active) * 22) if active else 24
-        self.setFixedSize(width, 26)
+        if self.width() != width or self.height() != 26:
+            self.setFixedSize(width, 26)
         self._rebuild_circles()
         if active:
             if not self.isVisible():
                 self.show()
-            self.raise_()
+                self.raise_()
             if not self._timer.isActive():
                 self._timer.start()
         else:

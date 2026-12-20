@@ -60,7 +60,7 @@ from ..i18n import (
     tr,
     translate_text,
 )
-from ..images.zimage import find_runtime_dir as find_zimage_runtime_dir
+from ..images.zimage_runtime import runtime_dependency_status as zimage_runtime_status
 from ..images.zimage_models import (
     ZIMAGE_PROFILE_CHOICES,
     format_bytes as format_image_bytes,
@@ -145,7 +145,6 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
     ("images", "zimage"): {
         "model_profile": "q4_k_s",
         "models_dir": "models",
-        "runtime_dir": "",
     },
     ("images", "openrouter"): {
         "base_url": "https://openrouter.ai/api/v1",
@@ -155,7 +154,7 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
 }
 
 IMAGE_CHOICES = [
-    ("zimage", "Z-Image (локально, stable-diffusion.cpp)"),
+    ("zimage", "Z-Image (локально)"),
     ("openrouter", "OpenRouter (облако)"),
 ]
 IMAGE_MAX_PIXELS_CHOICES = [
@@ -1014,13 +1013,6 @@ class SettingsDialog(QDialog):
             if value == "zimage":
                 profile = self._combo(ZIMAGE_PROFILE_CHOICES, self._val("images", value, "model_profile"))
                 models_dir = self._editable_combo(["models"], self._val("images", value, "models_dir"))
-                runtime_dir = QLineEdit(page)
-                runtime_dir.setText(str(self._val("images", value, "runtime_dir") or ""))
-                runtime_dir.setPlaceholderText("пусто = встроенный stable-diffusion.cpp")
-                runtime_dir.setToolTip(
-                    "Папка с sd-cli.exe, sd-server.exe и DLL для stable-diffusion.cpp. Оставьте пустой, "
-                    "чтобы использовать встроенный в программу runtime; укажите путь только для переопределения."
-                )
                 status_label = QLabel(page)
                 status_label.setWordWrap(True)
                 progress = QProgressBar(page)
@@ -1038,15 +1030,15 @@ class SettingsDialog(QDialog):
                 buttons_layout.addStretch(1)
                 form.addRow("Модель Z-Image:", profile)
                 form.addRow("Папка моделей:", models_dir)
-                form.addRow("Папка runtime (stable-diffusion.cpp):", runtime_dir)
                 form.addRow("Готовность модели:", status_label)
                 form.addRow("", progress)
                 form.addRow("", buttons_row)
                 note = QLabel(
-                    "Модели Z-Image не входят в установщик: выбранный профиль скачивается с Hugging Face "
-                    "в общую папку моделей models (рядом с Vosk/Piper/Whisper; кнопкой или автоматически "
-                    "при первой генерации). stable-diffusion.cpp (sd-cli.exe, sd-server.exe и DLL) "
-                    "поставляется встроенным в программу; поле runtime можно оставить пустым.",
+                    "Модель Z-Image работает внутри приложения (без внешнего сервера): "
+                    "загружается в память по команде load или при генерации и выгружается командой unload. "
+                    "Модели не входят в установщик: выбранный профиль скачивается с Hugging Face в общую "
+                    "папку models (рядом с Vosk/Piper/Whisper; кнопкой или автоматически при первой генерации). "
+                    "Для локального запуска нужны пакеты imagegen (torch, diffusers, transformers).",
                     page,
                 )
                 note.setWordWrap(True)
@@ -1054,20 +1046,17 @@ class SettingsDialog(QDialog):
                 form.addRow("", note)
                 self._zimage_profile = profile
                 self._zimage_models_dir = models_dir
-                self._zimage_runtime_dir = runtime_dir
                 self._zimage_status_label = status_label
                 self._zimage_progress = progress
                 self._zimage_download_btn = download_btn
                 profile.currentIndexChanged.connect(lambda _i=0: self._update_zimage_status())
                 models_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
-                runtime_dir.textChanged.connect(lambda _t="": self._update_zimage_status())
                 download_btn.clicked.connect(self._download_zimage_clicked)
                 refresh_btn.clicked.connect(self._update_zimage_status)
                 self._update_zimage_status()
                 return {
                     "model_profile": profile,
                     "models_dir": models_dir,
-                    "runtime_dir": runtime_dir,
                 }
             base_url = self._editable_combo(
                 ["https://openrouter.ai/api/v1"], self._val("images", value, "base_url")
@@ -1155,26 +1144,25 @@ class SettingsDialog(QDialog):
         label = getattr(self, "_zimage_status_label", None)
         progress = getattr(self, "_zimage_progress", None)
         models_edit = getattr(self, "_zimage_models_dir", None)
-        runtime_edit = getattr(self, "_zimage_runtime_dir", None)
-        if combo is None or label is None or progress is None or models_edit is None or runtime_edit is None:
+        if combo is None or label is None or progress is None or models_edit is None:
             return
         profile = str(combo.currentData() or "q4_k_s")
         try:
             models_path = self._image_models_path(self._text_of(models_edit))
-            raw_runtime = self._text_of(runtime_edit).strip()
-            runtime_path = find_zimage_runtime_dir(self.cfg.root, raw_runtime)
             state = zimage_download_state(models_path, profile)
+            runtime = zimage_runtime_status()
         except Exception as exc:  # noqa: BLE001 - status label must never crash the dialog
             label.setText(tr("Не удалось проверить модель «{}»: {}").format(profile, exc))
             label.setStyleSheet("color: #c62828;")
             progress.setVisible(False)
             return
         status = str(state.get("state", "missing"))
-        runtime_ok = runtime_path is not None
+        runtime_ok = bool(runtime.get("available"))
         if runtime_ok:
-            runtime_note = tr("runtime ✓") if raw_runtime else tr("встроенный runtime ✓")
+            runtime_note = tr("runtime ✓")
         else:
-            runtime_note = tr("runtime не найден")
+            missing = ", ".join(str(name) for name in runtime.get("missing", []))
+            runtime_note = tr("нет пакетов: {}").format(missing or "imagegen")
         if status == "ready":
             size = int(state.get("total") or 0)
             label.setText(
@@ -2107,7 +2095,6 @@ class SettingsDialog(QDialog):
         images_sections["zimage"] = {
             "model_profile": str(zimage_page["model_profile"].currentData() or "q4_k_s"),
             "models_dir": self._text_of(zimage_page["models_dir"]),
-            "runtime_dir": self._text_of(zimage_page["runtime_dir"]),
         }
         openrouter_page = self._images_pages["openrouter"]
         images_sections["openrouter"] = {

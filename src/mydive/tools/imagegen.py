@@ -23,6 +23,7 @@ _MIME_EXT = {
     "image/gif": ".gif",
     "image/svg+xml": ".svg",
 }
+_MAX_BATCH_ITEMS = 20
 
 
 def _bool_arg(value: Any, default: bool = True) -> bool:
@@ -54,61 +55,51 @@ def _extension(mime: str, path: Path | None = None) -> str:
 class ImagegenTool(Tool):
     name = "imagegen"
     description = (
-        "Generate an image from a text prompt with MyDive's modular image provider, save it to disk "
-        "and optionally show it to the user in the «картинка» overlay. Active provider, model profile "
-        "and OpenRouter model are selected in Settings (images.active = zimage | openrouter). "
-        "Resolution: default is 512x512; width/height can be omitted or chosen in any aspect ratio, "
-        "but total pixels width*height are capped by Settings → «Максимальное разрешение» "
-        "(images.max_pixels, default 262144 = 512x512): requests over budget are scaled proportionally "
-        "to fit, and cloud results exceeding the budget are downscaled before saving. "
-        "Local provider 'zimage' runs Z-Image-Turbo through the bundled stable-diffusion.cpp runtime "
-        "and auto-downloads the selected model files from Hugging Face into the shared models folder on first use. Modes let you decide how to trade "
-        "time vs memory: mode='one_off' loads the model, generates one image and unloads it (good for "
-        "a single image); mode='loaded' keeps/reuses a background model server so each next generation "
-        "is faster (use for multiple images/variants, then call action='unload' when finished to free "
-        "VRAM/RAM); mode='auto' (default) reuses a loaded model if one is already running, otherwise "
-        "runs one-off. Cloud provider 'openrouter' generates through OpenRouter's Image API. "
-        "Actions: generate (default), load (preload local model), unload (free local model), download "
-        "(download model files only), status. width/height are pixels (default 512x512; any aspect "
-        "ratio; total pixels capped by images.max_pixels); steps default 9; seed optional "
-        "(random when omitted); provider optionally overrides the active module ('zimage'/'openrouter'). "
-        "show=true (default) displays the saved image in the «Картинка» overlay block 'image-1' (or "
-        "block_id) while preserving any position/size the user moved it to; set show=false for images "
-        "that should only be saved. For custom placement/size or showing an existing file, use the "
-        "overlay tool."
+        "Generate images with the active provider (images.active: local 'zimage' or cloud 'openrouter'). "
+        "Actions: generate (one prompt), batch (prompts list processed sequentially through the model queue), "
+        "load/unload (keep or free the local model in memory), status (loaded/busy/queue_length/capabilities), "
+        "download. Local Z-Image runs in-process and stays loaded after action='load' for fast "
+        "repeats; status.loaded tells whether it is currently in memory. Check status.capabilities before using "
+        "reference_image (local Z-Image/img2img supports it with strength 0..1); providers without it reject it. "
+        "Images are saved (images.output_dir or output_path) and shown in the «Картинка» overlay unless show=false. "
+        "Resolution is capped by images.max_pixels (default 262144 = 512x512) preserving aspect ratio."
     )
     parameters = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["generate", "load", "unload", "download", "status"],
+                "enum": ["generate", "batch", "load", "unload", "download", "status"],
                 "description": "Operation (default 'generate').",
             },
             "prompt": {
                 "type": "string",
-                "description": "Text description of the image to generate.",
+                "description": "Text description of the image for action='generate'.",
             },
-            "negative_prompt": {
+            "prompts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Prompts for action='batch' (processed sequentially in the model queue, max 20).",
+            },
+            "reference_image": {
                 "type": "string",
-                "description": "Optional things to avoid (local provider).",
+                "description": "Optional path to a reference image for providers whose capabilities.reference_image is true (image-to-image).",
             },
-            "width": {"type": "integer", "description": "Image width in pixels (optional; default 512; any aspect ratio within images.max_pixels budget)."},
-            "height": {"type": "integer", "description": "Image height in pixels (optional; default 512; any aspect ratio within images.max_pixels budget)."},
-            "steps": {"type": "integer", "description": "Sampling steps (local, default 9)."},
+            "strength": {
+                "type": "number",
+                "description": "Reference image transformation strength 0..1 for image-to-image (default 0.6).",
+            },
+            "width": {"type": "integer", "description": "Image width in pixels (optional; default 512; any aspect ratio within max_pixels)."},
+            "height": {"type": "integer", "description": "Image height in pixels (optional; default 512; any aspect ratio within max_pixels)."},
+            "steps": {"type": "integer", "description": "Sampling steps (local default 9)."},
             "seed": {"type": "integer", "description": "Optional seed; random if omitted."},
             "provider": {
                 "type": "string",
-                "description": "Optional module override: 'zimage' (local) or 'openrouter' (cloud).",
-            },
-            "mode": {
-                "type": "string",
-                "enum": ["auto", "one_off", "loaded"],
-                "description": "Local model lifecycle mode: auto, one_off (load/generate/unload), loaded (keep model ready for fast repeats).",
+                "description": "Optional provider override: 'zimage' (local) or 'openrouter' (cloud).",
             },
             "show": {
                 "type": "boolean",
-                "description": "Show the saved image in the «Картинка» overlay (default true).",
+                "description": "Show the saved image in the «Картинка» overlay (default true; batch shows the last image).",
             },
             "block_id": {
                 "type": "string",
@@ -116,7 +107,7 @@ class ImagegenTool(Tool):
             },
             "output_path": {
                 "type": "string",
-                "description": "Optional file path or directory for saving; default artifacts/images/<auto name>.",
+                "description": "Output file path (generate) or directory (batch); default artifacts/images/<auto name>.",
             },
         },
     }
@@ -242,6 +233,271 @@ class ImagegenTool(Tool):
         except Exception as exc:  # noqa: BLE001 - saving succeeded; surface overlay issue as note
             return {"error": f"{type(exc).__name__}: {exc}"}
 
+    def _parse_generation_args(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        width = kwargs.get("width")
+        height = kwargs.get("height")
+        steps = kwargs.get("steps")
+        seed = kwargs.get("seed")
+        if width in ("", None):
+            width = None
+        if height in ("", None):
+            height = None
+        if steps in ("", None):
+            steps = None
+        if seed in ("", None):
+            seed = None
+        try:
+            width_i = int(width) if width is not None else None
+            height_i = int(height) if height is not None else None
+            steps_i = int(steps) if steps is not None else None
+            seed_i = int(seed) if seed is not None else None
+        except (TypeError, ValueError) as exc:
+            raise ValueError("width, height, steps and seed must be integers") from exc
+        if width_i is not None and not (64 <= width_i <= 4096):
+            raise ValueError("width must be between 64 and 4096")
+        if height_i is not None and not (64 <= height_i <= 4096):
+            raise ValueError("height must be between 64 and 4096")
+        if steps_i is not None and not (1 <= steps_i <= 100):
+            raise ValueError("steps must be between 1 and 100")
+        strength = kwargs.get("strength")
+        if strength in ("", None):
+            strength = None
+        else:
+            try:
+                strength = float(strength)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("strength must be a number between 0 and 1") from exc
+            if not (0.0 <= strength <= 1.0):
+                raise ValueError("strength must be between 0 and 1")
+        reference = str(kwargs.get("reference_image") or "").strip() or None
+        return {
+            "width": width_i,
+            "height": height_i,
+            "steps": steps_i,
+            "seed": seed_i,
+            "reference_image": reference,
+            "strength": strength,
+            "negative_prompt": str(kwargs.get("negative_prompt") or ""),
+            "mode": str(kwargs.get("mode") or "auto"),
+        }
+
+    def _generate_one(
+        self,
+        name: str,
+        client: ImageClient,
+        prompt: str,
+        args: dict[str, Any],
+    ) -> tuple[ImageGenerationResult, Path, float]:
+        started = time.monotonic()
+        result = client.generate(
+            prompt,
+            width=args["width"],
+            height=args["height"],
+            steps=args["steps"],
+            seed=args["seed"],
+            negative_prompt=args["negative_prompt"],
+            mode=args["mode"],
+            reference_image=args["reference_image"],
+            strength=args["strength"],
+        )
+        max_pixels = self._max_pixels()
+        if max_pixels > 0:
+            data, mime, new_w, new_h, original = limit_image_data(
+                result.data, result.mime, max_pixels
+            )
+            if original is not None:
+                result.data = data
+                result.mime = mime
+                result.width = new_w
+                result.height = new_h
+                result.meta = dict(result.meta or {})
+                result.meta["downscaled_from"] = f"{original[0]}x{original[1]}"
+        elapsed = round(time.monotonic() - started, 2)
+        saved = self._save_image(
+            result,
+            str(result.provider or name),
+            args.get("output_path"),
+        )
+        return result, saved, elapsed
+
+    def _describe_result(
+        self,
+        result: ImageGenerationResult,
+        saved: Path,
+        name: str,
+        mode: str,
+        elapsed: float,
+        *,
+        show: bool,
+        shown: dict[str, Any] | None,
+        prefix: str = "",
+    ) -> list[str]:
+        status = {}
+        try:
+            _, client = self._get_client(name)
+            status = client.status() if hasattr(client, "status") else {}
+        except Exception:  # noqa: BLE001
+            status = {}
+        lines = [
+            f"{prefix}Image generated successfully.",
+            f"Saved: {saved}",
+            f"Provider: {result.provider or name}",
+            f"Image: {result.width or '?'}x{result.height or '?'}, "
+            f"seed={result.seed if result.seed is not None else '?'}, "
+            f"mode={result.mode or mode}, elapsed={elapsed}s",
+        ]
+        meta = result.meta or {}
+        max_pixels = self._max_pixels()
+        if max_pixels > 0:
+            lines.append(
+                f"Resolution budget: {result.width * result.height if result.width and result.height else '?'}"
+                f" / {max_pixels} px"
+                + (
+                    f" (downscaled from {meta.get('downscaled_from')})"
+                    if meta.get("downscaled_from")
+                    else ""
+                )
+            )
+        if result.provider == "zimage" or name == "zimage":
+            profile = meta.get("profile") or status.get("model_profile") or ""
+            if profile:
+                lines.append(f"Local model profile: {profile}")
+            if status.get("loaded"):
+                lines.append(
+                    "The model remains loaded in memory for fast subsequent generations; "
+                    "call imagegen action='unload' when finished to free memory."
+                )
+            else:
+                lines.append("The model was loaded for this generation and unloaded (one-off mode).")
+            if meta.get("reference_image"):
+                strength = meta.get("strength")
+                lines.append(f"Reference image: used (strength={strength}).")
+        elif meta.get("model"):
+            lines.append(f"Cloud model: {meta.get('model')}")
+        if show:
+            if shown and shown.get("error"):
+                lines.append(f"Overlay: not shown ({shown['error']})")
+            elif shown:
+                lines.append(
+                    f"Overlay: shown in block '{shown.get('id')}' ({shown.get('name', 'Картинка')}) "
+                    f"at x={shown.get('x')}, y={shown.get('y')}, "
+                    f"{shown.get('width')}x{shown.get('height')}."
+                )
+        else:
+            lines.append("Overlay: not shown (show=false).")
+        return lines
+
+    def _run_generate(
+        self,
+        name: str,
+        client: ImageClient,
+        kwargs: dict[str, Any],
+    ) -> ToolResult:
+        prompt = str(kwargs.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("prompt is required for imagegen action='generate'")
+        args = self._parse_generation_args(kwargs)
+        self._check_reference_capability(name, client, args)
+        args["output_path"] = kwargs.get("output_path") or kwargs.get("save_path")
+        result, saved, elapsed = self._generate_one(name, client, prompt, args)
+        show = _bool_arg(kwargs.get("show"), True)
+        shown = self._show_image(saved, block_id=kwargs.get("block_id"), show=show)
+        lines = self._describe_result(
+            result,
+            saved,
+            name,
+            args["mode"],
+            elapsed,
+            show=show,
+            shown=shown,
+        )
+        return ToolResult(text="\n".join(lines))
+
+    def _check_reference_capability(
+        self,
+        name: str,
+        client: ImageClient,
+        args: dict[str, Any],
+    ) -> None:
+        if not args.get("reference_image"):
+            return
+        caps = client.capabilities() if hasattr(client, "capabilities") else {}
+        if not capabilities_support_reference_image(caps):
+            raise ValueError(
+                f"Provider '{name}' does not support reference_image; "
+                f"capabilities={json.dumps(caps, ensure_ascii=False)}"
+            )
+
+    def _run_batch(
+        self,
+        name: str,
+        client: ImageClient,
+        kwargs: dict[str, Any],
+    ) -> ToolResult:
+        raw_prompts = kwargs.get("prompts")
+        if isinstance(raw_prompts, str):
+            raw_prompts = [raw_prompts]
+        if not isinstance(raw_prompts, list) or not raw_prompts:
+            raise ValueError("prompts (non-empty list of strings) is required for imagegen action='batch'")
+        if len(raw_prompts) > _MAX_BATCH_ITEMS:
+            raise ValueError(f"too many prompts in batch (max {_MAX_BATCH_ITEMS})")
+        prompts = [str(item or "").strip() for item in raw_prompts]
+        if any(not prompt for prompt in prompts):
+            raise ValueError("prompts must not contain empty strings")
+        args = self._parse_generation_args(kwargs)
+        self._check_reference_capability(name, client, args)
+        requested = str(kwargs.get("output_path") or "").strip().strip('"')
+        batch_dir: str | None = None
+        if requested:
+            path = Path(requested).expanduser()
+            if not path.is_absolute():
+                path = self._root / path
+            if path.suffix and not path.is_dir():
+                path = path.parent
+            path.mkdir(parents=True, exist_ok=True)
+            batch_dir = str(path)
+        show = _bool_arg(kwargs.get("show"), True)
+        lines: list[str] = []
+        ok = 0
+        failed = 0
+        last_result: ImageGenerationResult | None = None
+        last_saved: Path | None = None
+        last_elapsed = 0.0
+        for index, prompt in enumerate(prompts, start=1):
+            item_args = dict(args)
+            item_args["output_path"] = batch_dir
+            try:
+                result, saved, elapsed = self._generate_one(name, client, prompt, item_args)
+            except Exception as exc:  # noqa: BLE001 - report per-item failure and continue queue
+                failed += 1
+                lines.append(f"[{index}] Error: {type(exc).__name__}: {exc}")
+                continue
+            ok += 1
+            last_result, last_saved, last_elapsed = result, saved, elapsed
+            lines.append(
+                f"[{index}] Saved: {saved} | {result.width or '?'}x{result.height or '?'} "
+                f"seed={result.seed if result.seed is not None else '?'} elapsed={elapsed}s"
+            )
+        shown = None
+        if show and last_saved is not None and last_result is not None:
+            shown = self._show_image(last_saved, block_id=kwargs.get("block_id"), show=True)
+        header = f"Image batch finished: {len(prompts)} requested, {ok} succeeded, {failed} failed."
+        summary_lines = [
+            header,
+            f"Provider: {name}",
+            "Queue: prompts processed sequentially by the model provider.",
+        ]
+        if shown and shown.get("error"):
+            summary_lines.append(f"Overlay: not shown ({shown['error']})")
+        elif shown:
+            summary_lines.append(f"Overlay: last image shown in block '{shown.get('id')}'.")
+        elif not show:
+            summary_lines.append("Overlay: not shown (show=false).")
+        return ToolResult(
+            text="\n".join(summary_lines + lines),
+            is_error=bool(ok == 0 and failed > 0),
+        )
+
     def run(self, action: str = "generate", **kwargs: Any) -> ToolResult:
         if self._cfg is not None and not bool(self._cfg.get("images.enabled", True)):
             return ToolResult(
@@ -282,116 +538,11 @@ class ImagegenTool(Tool):
         if op == "unload":
             message = client.unload_model()
             return ToolResult(text=str(message))
-        if op != "generate":
-            raise ValueError(f"Unsupported imagegen action: {action}")
-
-        prompt = str(kwargs.get("prompt") or "").strip()
-        if not prompt:
-            raise ValueError("prompt is required for imagegen action='generate'")
-        width = kwargs.get("width")
-        height = kwargs.get("height")
-        steps = kwargs.get("steps")
-        seed = kwargs.get("seed")
-        if width in ("", None):
-            width = None
-        if height in ("", None):
-            height = None
-        if steps in ("", None):
-            steps = None
-        if seed in ("", None):
-            seed = None
-        try:
-            width_i = int(width) if width is not None else None
-            height_i = int(height) if height is not None else None
-            steps_i = int(steps) if steps is not None else None
-            seed_i = int(seed) if seed is not None else None
-        except (TypeError, ValueError) as exc:
-            raise ValueError("width, height, steps and seed must be integers") from exc
-        if width_i is not None and not (64 <= width_i <= 4096):
-            raise ValueError("width must be between 64 and 4096")
-        if height_i is not None and not (64 <= height_i <= 4096):
-            raise ValueError("height must be between 64 and 4096")
-        if steps_i is not None and not (1 <= steps_i <= 100):
-            raise ValueError("steps must be between 1 and 100")
-        negative = str(kwargs.get("negative_prompt") or "")
-        mode = str(kwargs.get("mode") or "auto")
-        started = time.monotonic()
-        result = client.generate(
-            prompt,
-            width=width_i,
-            height=height_i,
-            steps=steps_i,
-            seed=seed_i,
-            negative_prompt=negative,
-            mode=mode,
-        )
-        max_pixels = self._max_pixels()
-        if max_pixels > 0:
-            data, mime, new_w, new_h, original = limit_image_data(
-                result.data, result.mime, max_pixels
-            )
-            if original is not None:
-                result.data = data
-                result.mime = mime
-                result.width = new_w
-                result.height = new_h
-                result.meta = dict(result.meta or {})
-                result.meta["downscaled_from"] = f"{original[0]}x{original[1]}"
-        elapsed = round(time.monotonic() - started, 2)
-        saved = self._save_image(
-            result,
-            str(result.provider or name),
-            kwargs.get("output_path") or kwargs.get("save_path"),
-        )
-        show = _bool_arg(kwargs.get("show"), True)
-        shown = self._show_image(saved, block_id=kwargs.get("block_id"), show=show)
-
-        status = client.status() if hasattr(client, "status") else {}
-        lines = [
-            "Image generated successfully.",
-            f"Saved: {saved}",
-            f"Provider: {result.provider or name}",
-            f"Image: {result.width or '?'}x{result.height or '?'}, "
-            f"seed={result.seed if result.seed is not None else '?'}, "
-            f"mode={result.mode or mode}, elapsed={elapsed}s",
-        ]
-        meta = result.meta or {}
-        max_pixels = self._max_pixels()
-        if max_pixels > 0:
-            lines.append(
-                f"Resolution budget: {result.width * result.height if result.width and result.height else '?'}"
-                f" / {max_pixels} px"
-                + (
-                    f" (downscaled from {meta.get('downscaled_from')})"
-                    if meta.get("downscaled_from")
-                    else ""
-                )
-            )
-        if result.provider == "zimage" or name == "zimage":
-            profile = meta.get("profile") or status.get("model_profile") or ""
-            if profile:
-                lines.append(f"Local model profile: {profile}")
-            if meta.get("server_loaded") or result.mode == "loaded":
-                lines.append(
-                    "The model remains loaded in the background server for fast subsequent "
-                    "generations; call imagegen action='unload' when finished to free memory."
-                )
-            else:
-                lines.append("The model was loaded for this generation and unloaded (one-off mode).")
-        elif meta.get("model"):
-            lines.append(f"Cloud model: {meta.get('model')}")
-        if show:
-            if shown and shown.get("error"):
-                lines.append(f"Overlay: not shown ({shown['error']})")
-            elif shown:
-                lines.append(
-                    f"Overlay: shown in block '{shown.get('id')}' ({shown.get('name', 'Картинка')}) "
-                    f"at x={shown.get('x')}, y={shown.get('y')}, "
-                    f"{shown.get('width')}x{shown.get('height')}."
-                )
-        else:
-            lines.append("Overlay: not shown (show=false).")
-        return ToolResult(text="\n".join(lines))
+        if op == "batch":
+            return self._run_batch(name, client, kwargs)
+        if op == "generate":
+            return self._run_generate(name, client, kwargs)
+        raise ValueError(f"Unsupported imagegen action: {action}")
 
     def close(self) -> None:
         with self._lock:
@@ -411,3 +562,12 @@ class ImagegenTool(Tool):
                 client.cancel()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def capabilities_support_reference_image(caps: Any) -> bool:
+    if not isinstance(caps, dict):
+        return False
+    value = caps.get("reference_image", False)
+    if isinstance(value, bool):
+        return value
+    return bool(value)

@@ -9,6 +9,7 @@ import io
 import os
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -182,6 +183,12 @@ class DesktopController(QObject):
         self._automation_scheduler: AutomationScheduler | None = None
         self._automation_locks: dict[str, threading.Lock] = {}
         self._automation_locks_guard = threading.Lock()
+        self._child_refresh_lock = threading.Lock()
+        self._child_refresh_scheduled = False
+        self._child_last_refresh_at = 0.0
+        self._child_refresh_timer = QTimer(self)
+        self._child_refresh_timer.setSingleShot(True)
+        self._child_refresh_timer.timeout.connect(self._flush_child_state_refresh)
         self.bridge = _Bridge(self)
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
@@ -256,7 +263,7 @@ class DesktopController(QObject):
             overlay=self.overlay,
             on_report=self._on_child_session_report,
             on_log=self.activity.add,
-            on_state_changed=lambda: self.bridge.child_state_changed.emit(),
+            on_state_changed=self._notify_child_state_changed,
         )
         self._clipboard_monitor = None
         try:
@@ -446,8 +453,34 @@ class DesktopController(QObject):
     def _has_active_child_sessions(self) -> bool:
         return _controller_has_active_child_sessions(self)
 
+    def _notify_child_state_changed(self) -> None:
+        """Coalesce rapid child-session updates from worker threads into one Qt signal."""
+        with self._child_refresh_lock:
+            if self._child_refresh_scheduled:
+                return
+            self._child_refresh_scheduled = True
+        try:
+            self.bridge.child_state_changed.emit()
+        except Exception:  # noqa: BLE001
+            with self._child_refresh_lock:
+                self._child_refresh_scheduled = False
+
     @_guard_slot
     def _on_child_state_changed(self) -> None:
+        elapsed = time.monotonic() - getattr(self, "_child_last_refresh_at", 0.0)
+        min_interval = getattr(self, "CHILD_REFRESH_MIN_INTERVAL_S", 0.18)
+        delay_ms = int(max(0.0, min_interval - elapsed) * 1000)
+        timer = getattr(self, "_child_refresh_timer", None)
+        if delay_ms <= 0 or timer is None:
+            self._flush_child_state_refresh()
+        elif not timer.isActive():
+            timer.start(delay_ms)
+
+    @_guard_slot
+    def _flush_child_state_refresh(self) -> None:
+        with self._child_refresh_lock:
+            self._child_refresh_scheduled = False
+        self._child_last_refresh_at = time.monotonic()
         self._refresh_child_dots()
         try:
             state = self.indicator.state() if getattr(self, "indicator", None) is not None else "waiting_wake"
@@ -491,7 +524,9 @@ class DesktopController(QObject):
                 y = indicator.y() + indicator.height() + 2
             x = max(geo.left(), min(x, geo.right() - width + 1))
             y = max(geo.top(), min(y, geo.bottom() - height + 1))
-        dots.move(int(x), int(y))
+        target_x, target_y = int(x), int(y)
+        if dots.x() != target_x or dots.y() != target_y:
+            dots.move(target_x, target_y)
 
     @_guard_slot
     def open_child_session_details(self, session_id: str) -> None:
@@ -1177,8 +1212,21 @@ class DesktopController(QObject):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             # Keep the indicator visible while any child session is still active.
-            self.indicator.cancel_fade()
-            self.indicator.show_with_fade()
+            try:
+                already_shown = bool(
+                    hasattr(self.indicator, "windowOpacity")
+                    and self.indicator.isVisible()
+                    and not self.indicator.is_fading_out()
+                    and abs(
+                        self.indicator.windowOpacity() - self.indicator.opacity_level()
+                    )
+                    <= 0.02
+                )
+            except Exception:  # noqa: BLE001
+                already_shown = False
+            if not already_shown:
+                self.indicator.cancel_fade()
+                self.indicator.show_with_fade()
 
     @_guard_slot
     def _on_ready_to_listen(self) -> None:

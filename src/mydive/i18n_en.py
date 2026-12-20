@@ -286,6 +286,7 @@ EN: dict[str, str] = {
     "Изменение автоматизации": "Edit automation",
     # --- provider/model choice labels ---------------------------------
     "Z-Image (локально, stable-diffusion.cpp)": "Z-Image (local, stable-diffusion.cpp)",
+    "Z-Image (локально)": "Z-Image (local)",
     "OpenRouter (облако)": "OpenRouter (cloud)",
     "OpenCode Go (подписка)": "OpenCode Go (subscription)",
     "Локальная модель (OpenAI API)": "Local model (OpenAI API)",
