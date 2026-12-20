@@ -134,3 +134,17 @@ def test_logs_tool_reads_bounded_tail(tmp_path: Path, monkeypatch):
     assert "file_truncated_to=5" in result.text
     assert "line-19" in result.text
     assert "line-0\n" not in result.text and "line-14" not in result.text
+
+
+def test_logs_tool_output_is_char_bounded(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("mydive.tools.logs.LOG_TOOL_MAX_CHARS", 500)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    lines = [f"line-{i}:" + ("x" * 120) for i in range(20)]
+    (log_dir / "activity.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = LogsTool({"_root": str(tmp_path)}).run(name="activity", tail=0)
+    assert "output_truncated=" in result.text
+    body = result.text.split("---", 1)[1]
+    assert len(body) <= 510
+    assert "line-19:" in body
+    assert "line-0:" not in body

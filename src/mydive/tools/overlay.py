@@ -12,52 +12,14 @@ from .base import Tool, ToolResult
 class OverlayTool(Tool):
     name = "overlay"
     description = (
-        "Show, update, hide, scroll, control or inspect on-screen overlay blocks on the user's screen. "
-        "Kinds: kind='text' — «Текст» (tips, hints, numbered choice lists, explanations, any HTML text); "
-        "kind='image' — «Картинка» (a picture frame); kind='video' — «Видео» (a video player for local "
-        "files or network URLs with play/pause/seek/volume/fullscreen and a fading progress bar plus white "
-        "action icon at bottom center); kind='web' — «Сайт» (an embedded browser page controlled by the "
-        "agent). Blocks are frameless always-on-top windows; the user can drag and resize them manually, "
-        "and the agent can read the current physical screen coordinates/size with action='list' or 'get' "
-        "and reposition/resize them via x/y/width/height. Batch actions 'batch'/'batch_show'/'batch_update' "
-        "take blocks=[{...}, ...] to create/update multiple blocks in one call and return all ids/geometry. "
-        "Multiple blocks coexist and are updated "
-        "independently by id. Omit id on action='show' to create a new block (returns id like 'text-1', "
-        "'image-1', 'video-1' or 'web-1'); pass an existing id to update content/geometry. "
-        "Groups (visually invisible metadata): pass group='игры' on show/update to assign a block to a "
-        "group; action='show_group' / 'hide_group' / 'clear' with group hides/shows/removes all blocks "
-        "of that group (e.g. «скрой игровые блоки»); action='list_groups' lists groups and counts; "
-        "list accepts group filter. Block state (content, geometry, group, visibility) is saved "
-        "automatically and restored when the app starts again. "
-        "Scrolling: `scroll='auto'` (default) shows a vertical scrollbar for overflowing HTML/text "
-        "content; `scroll='never'` disables it; `scroll='always'` keeps it. The agent can scroll text "
-        "blocks programmatically with action='scroll' (id + direction up/down/page_up/page_down/top/"
-        "bottom, amount in px, or position px, or percent 0-100). Pure image blocks never scroll. "
-        "Block title strip is optional: `header=true` (default) shows title, `header=false` hides it. "
-        "Text blocks support auto_height=true (fit height to rendered content; `height`/`actual_height` in "
-        "the result is the real post-render height) and corner anchoring via anchor='top-left'|'top-right'|"
-        "'bottom-left'|'bottom-right' with monitor (1-based, default 1) and margin pixels (default 16) "
-        "relative to the monitor's usable area. Background chrome and whole-block opacity are independent: "
-        "use background_opacity=0 (with optional border=false/header=false/grip=false/padding=0 and opacity=1) "
-        "to show only content/image with a fully transparent background, no chrome and no padding. Minimum block size is 80x80 px. "
-        "Video blocks: create with kind='video', video_path=<local file or http(s)/rtsp URL>; options "
-        "autoplay (default true), loop, volume 0-100, muted. Control playback with action='video', "
-        "id=..., video_action='play'|'pause'|'toggle'|'stop'|'seek'|'seek_by'|'volume'|'mute'|'unmute'|"
-        "'fullscreen'|'status'; use position/seconds (or percent) for seek, delta/seconds for seek_by, "
-        "volume 0-100, mute=true/false, fullscreen=true/false. 'status' (or just asking how much is "
-        "left) returns position, duration, remaining, remaining_text, progress, volume, playing, "
-        "fullscreen. Actions briefly show a white fading icon at bottom center and a fading progress "
-        "bar with the time remaining. "
-        "Website blocks: create with kind='web', url=<http(s) URL, domain, or local HTML file>. Use "
-        "web_transparent=true (or background='transparent'/background_opacity=0) to enable true per-pixel "
-        "transparent QWebEngine background so CSS transparent areas reveal the desktop; use "
-        "web_transparent=false to force an opaque page. Control with action='web', id=..., "
-        "web_action='navigate' (url), 'back', 'forward', 'reload', 'stop', "
-        "'zoom' (zoom), 'zoom_in', 'zoom_out', 'reset_zoom', 'run_js' (script — returns js_result), "
-        "'click' (selector), 'fill' (selector + text/value), 'scroll' (direction/amount/position/"
-        "percent) or 'status'. The ai can build interactive local pages via the webui tool and display "
-        "them here with their URL. "
-        "Coordinates and sizes are real screen pixels (matching screenshot/mouse tools)."
+        "Show or update on-screen overlay blocks and control/inspect them (they persist and the user "
+        "can drag/resize them). Kinds: text, image, video (local/URL playback with actions/status), "
+        "web (embedded browser with JS/click/fill/scroll/status). Omit id on show to create a block "
+        "(returns id), pass id to update/control; x/y/width/height are real screen pixels. Batch "
+        "actions accept blocks=[...]; groups are invisible metadata (show_group/hide_group/clear/"
+        "list_groups). Blocks support auto_height, corner anchor+margin, scroll mode/action, header/"
+        "border/grip/padding/opacity/transparent styling; see property descriptions for exact values. "
+        "imagegen(show=true) can display generated images here."
     )
     parameters = {
         "type": "object",
@@ -98,7 +60,7 @@ class OverlayTool(Tool):
             },
             "blocks": {
                 "type": "array",
-                "description": "For action='batch'/'batch_show'/'batch_update': list of objects each with the same show/update fields (id/block_id, kind, text/html, x/y/width/height, auto_height, anchor, monitor, margin, group, etc.). Returns ids and geometry for every block.",
+                "description": "For batch actions: objects with the same show/update fields; returns ids and geometry for every block.",
                 "items": {"type": "object"},
             },
             "stop_on_error": {
@@ -243,7 +205,7 @@ class OverlayTool(Tool):
             },
             "background_opacity": {
                 "type": "number",
-                "description": "Background/border/header chrome opacity 0.0-1.0, independent of content/whole-block opacity. 0 hides background, border, header strip and resize grip, leaving only content.",
+                "description": "Chrome opacity 0.0-1.0, independent of content/whole-block opacity; 0 hides background/border/header/grip (content only).",
             },
             "padding": {
                 "type": "integer",
@@ -255,7 +217,7 @@ class OverlayTool(Tool):
             },
             "web_transparent": {
                 "type": "boolean",
-                "description": "For web blocks: enable true per-pixel alpha transparency of QWebEngineView (QWebEnginePage background transparent, WA_TranslucentBackground) so transparent HTML/CSS areas show the desktop through the window. Auto-enabled when background is fully transparent or background_opacity=0; pass false to force an opaque page or true to keep transparency.",
+                "description": "For web blocks: per-pixel transparent page background so transparent CSS shows the desktop; auto when background is transparent/background_opacity=0; false forces opaque.",
             },
             "transparent": {
                 "type": "boolean",
@@ -268,7 +230,7 @@ class OverlayTool(Tool):
             },
             "auto_height": {
                 "type": "boolean",
-                "description": "For text blocks: automatically fit the block height to rendered content (actual height is returned as height/actual_height).",
+                "description": "For text blocks: fit height to rendered content (actual height returned as height/actual_height).",
             },
             "anchor": {
                 "type": "string",
@@ -285,11 +247,11 @@ class OverlayTool(Tool):
             },
             "header": {
                 "type": "boolean",
-                "description": "Show the title strip (default true); false gives content the full block height.",
+                "description": "Title strip (default true); false gives content full height.",
             },
             "border": {
                 "type": "boolean",
-                "description": "Show the colored frame/border around the block (default true); false gives edge-to-edge content (useful for borderless/fullscreen video).",
+                "description": "Colored frame (default true); false gives edge-to-edge content.",
             },
         },
         "required": ["action"],

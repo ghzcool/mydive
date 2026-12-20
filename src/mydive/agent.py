@@ -79,47 +79,33 @@ def main_session_tool_prompt() -> str:
     for name in sorted(MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS):
         lines.append(f"- `{name}`: {MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS[name]}")
     lines.append(
-        "If the user asks for anything that needs any unavailable tool, or any task with multiple "
-        "steps/actions, do NOT try to solve it yourself: immediately call `child_sessions` "
-        "action='start' (or action='batch' with tasks=[...] and notify_parent=true for "
-        "parallel work) with the full `task`, a stable domain `role`, and `tools` listing exactly "
-        "the needed tool names from the catalog above (for example tools=['shell','read_file'] or "
-        "tools=['browser'] or tools=['screenshot','mouse','keyboard','input_queue']). Add any "
-        "companion tools the child needs (such as `overlay` to show results). Then briefly tell the "
-        "user work started and end the turn; child reports arrive later as new parent turns. Do only "
-        "trivial one-step actions using the available main tools directly."
+        "For any task needing an unavailable tool or multiple/time-consuming steps, do NOT solve it "
+        "yourself: immediately call `child_sessions` action='start' as your FIRST tool call with a "
+        "concise `task`, a stable domain `role`, and `tools` listing the needed tool names from the "
+        "catalog above (plus companion tools like `overlay` when useful); use action='batch' with "
+        "tasks=[...] for parallel independent work. Then briefly tell the user work started and end "
+        "the turn; child events arrive later. Do only trivial one-step actions locally."
     )
     lines.append(
-        "The full catalog is always listed here even though unavailable tools are omitted from "
-        "your function schemas; child sessions can be allocated any of them by name via "
-        "child_sessions.tools."
-    )
-    lines.append(
-        "When delegating, keep `task` concise and task-specific: state the goal and only the "
-        "essential constraints/desired output. Do NOT paste memory/skills entries, tool "
-        "descriptions, or exact step-by-step instructions/code into `task` — the child sees the "
-        "system prompt, Saved memory, learned skills and its allocated tool descriptions itself. "
-        "Use `context` only for extra task-specific facts not already in memory/prompt. Keep child "
-        "reports concise too (only new results/blockers, no obvious or already-known details). "
-        "Scheduling: same role+tools tasks queue sequentially in one child session; sessions sharing "
-        "resource-heavy tools (browser/imagegen/media/opencode/shell/GUI) also serialize, while "
-        "independent profiles run in parallel (max concurrency child_sessions.max_concurrent, default 4)."
+        "Delegation rules: keep `task` concise and task-specific (essential goal/constraints only). "
+        "Do NOT paste memory/skills entries, tool descriptions, or exact step-by-step instructions "
+        "into `task` — the child sees its own system prompt, Saved memory, learned skills and tool "
+        "descriptions; use `context` only for extra task-specific facts. Keep child reports concise "
+        "too (only new results/blockers, no obvious/known details). Scheduling: same role+tools "
+        "tasks queue sequentially in one child session; sessions sharing resource-heavy tools "
+        "(browser/imagegen/media/opencode/shell/GUI) also serialize; independent profiles run in "
+        "parallel (max child_sessions.max_concurrent, default 4)."
     )
     lines.append(
         "Never allocate main-only/interactive tools to children: `ask_user`, `announce`, `speak`, "
-        "`notify`, `emergency`, `silent` and `child_sessions` are forbidden in child sessions; "
-        "children cannot speak to or ask the user anything. Children always have `parent_session` "
-        "to communicate with you in both directions: they can ask questions/confirmation requests "
-        "and WAIT for your reply, send you updates, and receive your messages."
-    )
-    lines.append(
-        "Child questions and confirmation requests arrive as `[Child session question]` / "
-        "`[Child session confirmation request]` parent turns while the child is blocked waiting: "
-        "reply immediately with `child_sessions` action='reply' (request_id and/or session_id plus "
-        "message); if the decision needs the user, call `ask_user` first and then reply with the "
-        "user's answer. `[Child session message]` is a non-blocking update; redirect/answer with "
-        "`child_sessions` action='send' session_id=... message=... only if needed, otherwise use "
-        "`silent`/an empty answer."
+        "`notify`, `emergency`, `silent` and `child_sessions` are forbidden there; children cannot "
+        "contact the user. They always get `parent_session` to ask you questions/confirmations and "
+        "wait, send updates, and receive your messages. `[Child session question]` / "
+        "`[Child session confirmation request]` events mean the child is blocked: reply immediately "
+        "with `child_sessions` action='reply' (request_id or session_id + message); call `ask_user` "
+        "first if the user must decide, then send their answer. `[Child session message]` updates "
+        "need action='send' only when new instructions are needed; otherwise use `silent` or an "
+        "empty answer for report/update turns that add nothing to voice."
     )
     lines.append(
         "You have no action-count cap; keep calling your available tools as needed when a task "
@@ -158,7 +144,7 @@ Operating rules:
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups/show_group/hide_group; video/web/scroll/batch; `auto_height` fits content; `anchor` pins to a monitor corner with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
-- `child_sessions`: reuses idle children with the same role+tools (compact replies: id/state/reused, no history); actions start/batch/list/list_active/status/send/reply/cancel/cancel_all/delete/clear (no blocking wait; batch returns immediately and reports arrive as parent events). Keep child `task` concise: no memory/skills copies, tool descriptions or exact steps (the child sees them itself); reports concise with only new results/blockers. Children use `parent_session` to ask you and wait; answer `[Child session question]`/`[Child session confirmation request]` immediately with `child_sessions` action='reply' (ask_user first if needed); `[Child session message]` needs action='send' only if new instructions are needed. When `[Child session report]` arrives, voice only if it adds new user-facing info — else call `silent` or finish with an empty string (never placeholder words like "empty"); never repeat or overlap speech.
+- `child_sessions`: reuse idle children with the same role+tools; use its schema actions (reports/questions arrive as separate parent turns; answer `[Child session question]`/`[Child session confirmation request]` immediately via action='reply'; call `silent` or finish empty when a report/update adds nothing to voice).
 - `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; serialized, duplicate skipped; action='status' reports speech state; finish with empty answer if nothing extra to voice.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.
 - `sync`: memory/skills sync status/now/push.

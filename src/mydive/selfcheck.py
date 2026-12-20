@@ -120,6 +120,7 @@ def run_selfcheck() -> int:
         "mydive.log_files",
         "mydive.images.local_model",
         "mydive.images.zimage_runtime",
+        "mydive.images.runtime_installer",
         "mydive.guide",
         "mydive.tts.piper_voices",
     ]

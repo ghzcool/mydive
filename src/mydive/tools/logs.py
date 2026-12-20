@@ -9,6 +9,7 @@ from ..log_files import tail_lines
 from .base import Tool, ToolResult
 
 LOG_TOOL_MAX_LINES = 5000
+LOG_TOOL_MAX_CHARS = 12000
 
 _LOG_FILES = {
     "activity": "activity.log",
@@ -92,11 +93,27 @@ class LogsTool(Tool):
         if tail_count > 0:
             lines = lines[-tail_count:]
         shown = lines[-tail_count:] if tail_count > 0 else lines
+        # Bound the output characters too: long log lines must not flood the LLM context.
+        char_budget = max(500, int(LOG_TOOL_MAX_CHARS))
+        kept: list[str] = []
+        used_chars = 0
+        for line in reversed(shown):
+            cost = len(line) + 1
+            if used_chars + cost > char_budget:
+                if not kept:
+                    kept.append(line[-char_budget:])
+                    used_chars = char_budget
+                break
+            kept.append(line)
+            used_chars += cost
+        kept.reverse()
+        output_truncated = len(kept) < len(shown)
         header = [
             f"Log: {target}",
             f"Lines: total={total}, matched={matched}, shown={len(shown)}"
             + (f", tail={tail_count}" if tail_count > 0 else ", tail=all")
             + (f", file_truncated_to={LOG_TOOL_MAX_LINES}" if file_truncated else "")
+            + (f", output_truncated={len(shown) - len(kept)} earlier lines/{char_budget} chars" if output_truncated else "")
             + (f", filter={filter!r}" if filter else ""),
         ]
-        return ToolResult(text="\n".join(header + ["---"] + shown))
+        return ToolResult(text="\n".join(header + ["---"] + kept))

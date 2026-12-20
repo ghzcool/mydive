@@ -1307,3 +1307,84 @@ def test_settings_dialog_images_tab(qapp, tmp_path: Path, monkeypatch):
         assert saved.get("images.zimage.models_dir") == "models/zimage-custom"
     finally:
         dialog.close()
+
+
+def test_settings_dialog_zimage_runtime_install_progress(qapp, tmp_path: Path, monkeypatch):
+    source = Path(__file__).resolve().parents[1] / "config.toml"
+    config_path = tmp_path / "config.toml"
+    shutil.copy(source, config_path)
+    monkeypatch.setattr("mydive.desktop.settings_dialog.is_autostart_enabled", lambda: False)
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.set_autostart",
+        lambda enabled, config_path=None: None,
+    )
+    runtime_info = {"available": False, "missing": ["torch", "diffusers"]}
+    state = {"state": "idle"}
+    started: list[int] = []
+    cancelled: list[int] = []
+
+    from mydive.desktop import settings_dialog as settings_mod
+
+    monkeypatch.setattr(settings_mod, "zimage_runtime_status", lambda: dict(runtime_info))
+    monkeypatch.setattr(settings_mod, "runtime_install_status", lambda: dict(state))
+    monkeypatch.setattr(
+        settings_mod,
+        "start_runtime_install",
+        lambda: started.append(1) or True,
+    )
+    monkeypatch.setattr(
+        settings_mod,
+        "cancel_runtime_install",
+        lambda: cancelled.append(1) or True,
+    )
+
+    dialog = settings_mod.SettingsDialog(Config.load(config_path), config_path)
+    try:
+        dialog._images_combo.setCurrentIndex(dialog._images_combo.findData("zimage"))
+        dialog._update_zimage_status()
+        label = dialog._zimage_runtime_status_label
+        progress = dialog._zimage_runtime_progress
+        install_btn = dialog._zimage_runtime_install_btn
+        cancel_btn = dialog._zimage_runtime_cancel_btn
+        assert "torch" in label.text()
+        assert progress.isHidden() is True
+        assert install_btn.isEnabled() is True
+        assert cancel_btn.isHidden() is True
+
+        install_btn.click()
+        qapp.processEvents()
+        assert started == [1]
+        state.update(
+            {
+                "state": "running",
+                "stage": "downloading",
+                "package": "torch",
+                "percent": 37,
+                "downloaded_bytes": 900 * 1024 * 1024,
+                "total_bytes": 2700 * 1024 * 1024,
+            }
+        )
+        dialog._update_zimage_status()
+        assert "37%" in label.text() and "torch" in label.text()
+        assert progress.isHidden() is False and progress.value() == 37
+        assert install_btn.isEnabled() is False
+        assert cancel_btn.isHidden() is False
+
+        cancel_btn.click()
+        qapp.processEvents()
+        assert cancelled == [1]
+        state.update({"state": "cancelled", "stage": "cancelled"})
+        dialog._update_zimage_status()
+        assert "отменена" in label.text()
+        assert progress.isHidden() is True
+        assert install_btn.isEnabled() is True
+
+        state.update({"state": "done", "stage": "done", "percent": 100})
+        runtime_info.update({"available": True, "missing": []})
+        dialog._update_zimage_status()
+        assert "готовы" in label.text()
+        assert progress.isHidden() is True
+        assert install_btn.isEnabled() is False
+        assert "Установлено" in install_btn.text()
+    finally:
+        dialog.close()

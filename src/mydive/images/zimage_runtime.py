@@ -15,7 +15,7 @@ from .base import ImageGenerationResult
 from .local_model import LocalGenerationRequest, LocalImageBackend
 from .zimage_models import component_paths
 
-REQUIRED_MODULES = ("torch", "diffusers", "transformers", "safetensors", "gguf")
+REQUIRED_MODULES = ("torch", "diffusers", "transformers", "accelerate", "safetensors", "gguf")
 
 
 def extra_site_dirs() -> list[Path]:
@@ -58,8 +58,10 @@ def runtime_dependency_status() -> dict[str, Any]:
         "available": not missing,
         "missing": missing,
         "install_hint": (
-            "uv sync --extra imagegen  (or: pip install torch diffusers transformers "
-            "accelerate safetensors gguf)"
+            "Open Settings → «Генерация изображений» → «Установить компоненты» "
+            "(downloads and installs the imagegen runtime automatically without manual commands). "
+            "For development: uv sync --extra imagegen (or pip install torch diffusers transformers "
+            "accelerate safetensors gguf)."
         ),
     }
 
@@ -94,9 +96,10 @@ class DiffusersZImageBackend(LocalImageBackend):
             raise RuntimeError(
                 "Local Z-Image in-process runtime is not installed "
                 f"(missing packages: {', '.join(missing)}). "
-                "Install the optional image generation runtime: "
-                "uv sync --extra imagegen (or pip install torch diffusers transformers "
-                "accelerate safetensors gguf). No external server is required."
+                "Open Settings → «Генерация изображений» and press «Установить компоненты» "
+                "to download/install the imagegen runtime automatically (no manual commands needed). "
+                "For development: uv sync --extra imagegen (or pip install torch diffusers "
+                "transformers accelerate safetensors gguf)."
             )
 
     def _import_runtime(self):
