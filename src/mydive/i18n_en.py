@@ -287,6 +287,9 @@ EN: dict[str, str] = {
     # --- provider/model choice labels ---------------------------------
     "Z-Image (локально, stable-diffusion.cpp)": "Z-Image (local, stable-diffusion.cpp)",
     "Z-Image (локально)": "Z-Image (local)",
+    "Сказать": "Say",
+    "Введите команду текстом, если микрофон недоступен…": "Type a command if the microphone is unavailable…",
+    "Отправить команду текстом как голосовую — работает, даже если микрофон недоступен.": "Send a typed command as a voice command — works even when the microphone is unavailable.",
     "OpenRouter (облако)": "OpenRouter (cloud)",
     "OpenCode Go (подписка)": "OpenCode Go (subscription)",
     "Локальная модель (OpenAI API)": "Local model (OpenAI API)",

@@ -58,6 +58,7 @@ class AssistantService:
         self._thread: threading.Thread | None = None
         self._assistant: Any = None
         self._pending_parent_events: list[str] = []
+        self._pending_text_commands: list[str] = []
         self._pending_lock = threading.Lock()
 
     def enqueue_parent_event(self, text: str) -> None:
@@ -74,6 +75,24 @@ class AssistantService:
                 pass
         with self._pending_lock:
             self._pending_parent_events.append(message)
+
+    def submit_text_command(self, text: str) -> bool:
+        """Queue a typed user command for the voice assistant (mic-independent)."""
+        message = str(text or "").strip()
+        if not message:
+            return False
+        assistant = self._current_assistant()
+        if assistant is not None and hasattr(assistant, "enqueue_text_command"):
+            try:
+                assistant.enqueue_text_command(message)
+                return True
+            except Exception:  # noqa: BLE001
+                pass
+        if not self.is_running:
+            return False
+        with self._pending_lock:
+            self._pending_text_commands.append(message)
+        return True
 
     @property
     def is_running(self) -> bool:
@@ -161,10 +180,18 @@ class AssistantService:
             with self._pending_lock:
                 pending_events = list(self._pending_parent_events)
                 self._pending_parent_events.clear()
+                pending_commands = list(self._pending_text_commands)
+                self._pending_text_commands.clear()
             if pending_events and hasattr(assistant, "enqueue_parent_event"):
                 for message in pending_events:
                     try:
                         assistant.enqueue_parent_event(message)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if pending_commands and hasattr(assistant, "enqueue_text_command"):
+                for command in pending_commands:
+                    try:
+                        assistant.enqueue_text_command(command)
                     except Exception:  # noqa: BLE001
                         pass
             self._assistant = assistant

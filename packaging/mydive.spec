@@ -73,6 +73,17 @@ a = Analysis(
         # hf_xet is an optional Hugging Face download accelerator.
         "av",
         "hf_xet",
+        # Optional local imagegen runtime (requirements-imagegen.txt): installed by the user
+        # into imagegen-site, not bundled (torch CUDA alone is >2 GB and would bloat the installer).
+        "torch",
+        "torchvision",
+        "torchaudio",
+        "diffusers",
+        "transformers",
+        "accelerate",
+        "safetensors",
+        "gguf",
+        "kernels",
         # Qt/PySide6 is delivered as a dependency pack in resources-v1 (keeps the installer small).
         "shiboken6",
         *collect_submodules("PySide6"),

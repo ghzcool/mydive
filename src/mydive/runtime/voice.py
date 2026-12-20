@@ -26,6 +26,7 @@ from ..wake import create_wake
 
 ERROR_SPEECH = "Не получилось выполнить команду."
 PARENT_EVENT_MARK = "\x00parent-event\x00"
+TEXT_COMMAND_MARK = "\x00text-command\x00"
 
 PROGRESS_PHRASES = {
     "screenshot": "Смотрю на экран.",
@@ -311,6 +312,8 @@ class VoiceAssistant:
         self.chunk_max_chars = max(self.chunk_first_max_chars, int(chunk_max_chars))
         self._parent_events: list[str] = []
         self._parent_events_lock = threading.Lock()
+        self._text_commands: list[str] = []
+        self._text_commands_lock = threading.Lock()
         self.emergency_callback = emergency_callback
         self._current_tool_name = ""
         self._last_activity_message = ""
@@ -455,6 +458,24 @@ class VoiceAssistant:
             return
         with self._parent_events_lock:
             self._parent_events.append(message)
+
+    def enqueue_text_command(self, text: str) -> None:
+        """Queue a typed user command (works even when the microphone is unavailable)."""
+        message = str(text or "").strip()
+        if not message:
+            return
+        with self._text_commands_lock:
+            self._text_commands.append(message)
+
+    def text_command_count(self) -> int:
+        with self._text_commands_lock:
+            return len(self._text_commands)
+
+    def _take_text_command(self) -> str | None:
+        with self._text_commands_lock:
+            if not self._text_commands:
+                return None
+            return self._text_commands.pop(0)
 
     def _has_parent_events(self) -> bool:
         with self._parent_events_lock:
@@ -1486,27 +1507,42 @@ class VoiceAssistant:
 
     # --- main loop ------------------------------------------------------
     def _listen_command(self) -> str:
-        """Wait for the wake word and record/transcribe the following command."""
+        """Wait for a typed command, queued parent event, or wake word + command.
+
+        If the microphone is unavailable, keep waiting for typed commands and
+        periodic parent events, retrying the microphone quietly every few seconds.
+        """
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
-        self._open_mic()
-        self._flush_mic()
-        self.wake.reset()
+        mic_ok = False
+        try:
+            self._open_mic()
+            self._flush_mic()
+            self.wake.reset()
+            mic_ok = True
+        except Exception as exc:  # noqa: BLE001 - typed commands must still work
+            print(
+                f"[voice] microphone unavailable: {type(exc).__name__}: {exc}; waiting for typed commands",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                self._close_mic()
+            except Exception:  # noqa: BLE001
+                pass
         self._emit_ready_once()
         parent_pending_since: float | None = None
+        mic_retry_at = 0.0
         while True:
             if not self._continue():
                 return ""
-            chunk = self._read_chunk()
-            if self._is_screen_locked():
-                continue
-            if self.wake.feed(chunk):
-                if self._is_screen_locked():
-                    self.wake.reset()
-                    continue
-                # Interrupt background notification speech if it was playing.
-                self._stop_playback()
-                break
+            typed = self._take_text_command()
+            if typed is not None:
+                try:
+                    self._stop_playback()
+                except Exception:  # noqa: BLE001
+                    pass
+                return TEXT_COMMAND_MARK + typed
             if self._has_parent_events():
                 if parent_pending_since is None:
                     parent_pending_since = time.monotonic()
@@ -1520,6 +1556,51 @@ class VoiceAssistant:
                     time.sleep(0.01)
             else:
                 parent_pending_since = None
+            if not mic_ok:
+                now = time.monotonic()
+                if now < mic_retry_at:
+                    time.sleep(0.03)
+                    continue
+                mic_retry_at = now + 2.0
+                try:
+                    self._open_mic()
+                    self._flush_mic()
+                    self.wake.reset()
+                    mic_ok = True
+                    print(
+                        "[voice] microphone available again; listening for wake word.",
+                        flush=True,
+                    )
+                except Exception:  # noqa: BLE001 - retry quietly later
+                    try:
+                        self._close_mic()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+            try:
+                chunk = self._read_chunk()
+            except Exception as exc:  # noqa: BLE001 - keep service alive for typed commands
+                try:
+                    self._close_mic()
+                except Exception:  # noqa: BLE001
+                    pass
+                mic_ok = False
+                mic_retry_at = time.monotonic() + 2.0
+                print(
+                    f"[voice] microphone unavailable: {type(exc).__name__}: {exc}; waiting for typed commands",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if self._is_screen_locked():
+                continue
+            if self.wake.feed(chunk):
+                if self._is_screen_locked():
+                    self.wake.reset()
+                    continue
+                # Interrupt background notification speech if it was playing.
+                self._stop_playback()
+                break
         print("[voice] wake word detected; listening for command...", flush=True)
         text = self._capture_command_after_wake()
         if not text:
@@ -1538,10 +1619,16 @@ class VoiceAssistant:
             return False
         raw_text = self._listen_command()
         is_parent_event = raw_text.startswith(PARENT_EVENT_MARK)
-        text = raw_text[len(PARENT_EVENT_MARK) :] if is_parent_event else raw_text
+        is_text_command = raw_text.startswith(TEXT_COMMAND_MARK)
+        if is_parent_event:
+            text = raw_text[len(PARENT_EVENT_MARK) :]
+        elif is_text_command:
+            text = raw_text[len(TEXT_COMMAND_MARK) :]
+        else:
+            text = raw_text
         if not text:
             return False
-        if not is_parent_event and self._is_screen_locked():
+        if not is_parent_event and not is_text_command and self._is_screen_locked():
             self._set_state("waiting_wake")
             return False
         self._stop_task_event.clear()
@@ -1567,7 +1654,7 @@ class VoiceAssistant:
                     self._stop_task_event.clear()
                     self._set_state("waiting_wake")
                     return True
-                if self._is_screen_locked():
+                if not is_text_command and self._is_screen_locked():
                     print("[voice] screen locked; ignoring command.", flush=True)
                     self._stop_task_event.clear()
                     self._set_state("waiting_wake")
@@ -1625,6 +1712,7 @@ class VoiceAssistant:
                     print(f"[voice] voice input finished after task; processing: {captured_clean}", flush=True)
                     text = captured_clean
                     is_parent_event = False
+                    is_text_command = False
                     self._stop_task_event.clear()
                     continue
                 if kind in {"emergency", "stop"}:
@@ -1651,6 +1739,7 @@ class VoiceAssistant:
                             return processed
                         text = cleaned_next
                         is_parent_event = False
+                        is_text_command = False
                         continue
                     if outcome == "empty":
                         self._stop_task_event.clear()

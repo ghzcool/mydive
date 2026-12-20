@@ -1352,6 +1352,7 @@ class DesktopController(QObject):
                 self._log_window.set_context(self._context_used, self._context_limit, self._context_ratio)
             self._log_window.clear_context_requested.connect(self.clear_context)
             self._log_window.compact_context_requested.connect(self.compact_context)
+            self._log_window.text_command_requested.connect(self.submit_text_command)
         return self._log_window
 
     def _show_log_tab(self, index: int) -> None:
@@ -1405,6 +1406,21 @@ class DesktopController(QObject):
         if not self.service.compact_context():
             self.tray.showMessage(
                 tr("MyDive — контекст"),
+                tr("Ассистент не запущен."),
+                self._icon("error"),
+                4000,
+            )
+
+    @_guard_slot
+    def submit_text_command(self, text: str) -> None:
+        """Send a typed command from the log dialog to the voice service."""
+        message = str(text or "").strip()
+        if not message:
+            return
+        self.activity.add(f"[text] {message}")
+        if not self.service.submit_text_command(message):
+            self.tray.showMessage(
+                "MyDive",
                 tr("Ассистент не запущен."),
                 self._icon("error"),
                 4000,

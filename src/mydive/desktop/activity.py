@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -560,6 +561,7 @@ class LogWindow(QDialog):
 
     clear_context_requested = Signal()
     compact_context_requested = Signal()
+    text_command_requested = Signal(str)
 
     def __init__(
         self,
@@ -597,6 +599,20 @@ class LogWindow(QDialog):
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
         layout.addWidget(self.tabs)
+
+        command_row = QHBoxLayout()
+        self._command_edit = QLineEdit(self)
+        self._command_edit.setPlaceholderText(
+            "Введите команду текстом, если микрофон недоступен…"
+        )
+        self._command_edit.setClearButtonEnabled(True)
+        self._say_button = QPushButton("Сказать", self)
+        self._say_button.setToolTip(
+            "Отправить команду текстом как голосовую — работает, даже если микрофон недоступен."
+        )
+        command_row.addWidget(self._command_edit, 1)
+        command_row.addWidget(self._say_button)
+        layout.addLayout(command_row)
 
         now_tab = QWidget(self)
         form = QFormLayout(now_tab)
@@ -673,6 +689,8 @@ class LogWindow(QDialog):
         folder_button.clicked.connect(self._guarded(self._open_folder))
         self._clear_context_button.clicked.connect(self._guarded(self._clear_context))
         self._compact_context_button.clicked.connect(self._guarded(self._compact_context))
+        self._say_button.clicked.connect(self._guarded(self._send_text_command))
+        self._command_edit.returnPressed.connect(self._guarded(self._send_text_command))
         localize_widget_tree(self)
 
     def _build_sessions_tab(self) -> None:
@@ -1285,6 +1303,13 @@ class LogWindow(QDialog):
 
     def _compact_context(self) -> None:
         self.compact_context_requested.emit()
+
+    def _send_text_command(self) -> None:
+        text = str(self._command_edit.text() or "").strip()
+        if not text:
+            return
+        self._command_edit.clear()
+        self.text_command_requested.emit(text)
 
     def set_wake_phrase(self, phrase: str | None) -> None:
         from .state import wake_display_name
