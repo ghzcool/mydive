@@ -28,6 +28,7 @@ from .imagemagick import ImageMagickTool
 from .input_queue import InputQueueTool
 from .keyboard import KeyboardTool
 from .logs import LogsTool
+from .mcp import MCPTool
 from .memory import MemoryTool
 from .mouse import MouseTool
 from .opencode import OpenCodeTool
@@ -81,6 +82,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "search_files": SearchFilesTool,
     "batch_files": BatchFilesTool,
     "logs": LogsTool,
+    "mcp": MCPTool,
     "processes": ProcessesTool,
     "notify": NotifyTool,
     "window_input": WindowInputTool,
@@ -99,6 +101,8 @@ def build_default_registry(
     webui_server: Any = None,
     emergency_callback: Any = None,
     state_provider: Callable[[], dict[str, Any]] | None = None,
+    mcp_manager: Any = None,
+    confirm: Callable[[str], bool] | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
@@ -162,6 +166,12 @@ def build_default_registry(
                 options["_emergency_action"] = emergency_callback
         if name == "state" and state_provider is not None:
             options["_state_provider"] = state_provider
+        if name == "mcp":
+            options["_cfg"] = cfg
+            if mcp_manager is not None:
+                options["_manager"] = mcp_manager
+            if confirm is not None:
+                options["_confirm"] = confirm
         registry.register(cls(options))
     return registry
 

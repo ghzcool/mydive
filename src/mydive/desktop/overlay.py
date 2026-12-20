@@ -46,6 +46,7 @@ KIND_ACCENTS = {
     KIND_WEB: QColor("#4fd1c5"),
 }
 DEFAULT_BACKGROUND = "#11161f"
+DEFAULT_PADDING = 4
 DEFAULT_OPACITY = 0.94
 HEADER_HEIGHT = 24
 FRAME_MARGIN = 2
@@ -553,7 +554,7 @@ class OverlayWindow(QWidget):
         self._background = QColor(DEFAULT_BACKGROUND)
         self._background_css = DEFAULT_BACKGROUND
         self._background_opacity = 1.0
-        self._padding = 8 if self.kind in {KIND_TEXT, KIND_IMAGE} else 0
+        self._padding = DEFAULT_PADDING
         self._show_grip = True
         self._opacity = DEFAULT_OPACITY
         self._drag_offset: QPoint | None = None
@@ -577,6 +578,7 @@ class OverlayWindow(QWidget):
         self._web_view: Any = None
         self._web_zoom = 1.0
         self._web_error = ""
+        self._web_fallback = False
         self._web_transparent = False
         # fullscreen state
         self._is_fullscreen = False
@@ -1007,7 +1009,9 @@ class OverlayWindow(QWidget):
         self._apply_scroll_policy()
 
     def _apply_scroll_policy(self) -> None:
-        if self.kind in {KIND_VIDEO, KIND_WEB} or self._image_path is not None or self._scroll_mode == "never":
+        if self.kind == KIND_VIDEO or (
+            self.kind == KIND_WEB and not self._web_fallback
+        ) or self._image_path is not None or self._scroll_mode == "never":
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff, enabled=False)
         elif self._scroll_mode == "always":
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn, enabled=True)
@@ -1015,14 +1019,14 @@ class OverlayWindow(QWidget):
             self._view.set_scroll_policy(Qt.ScrollBarPolicy.ScrollBarAsNeeded, enabled=True)
 
     def is_scrollable(self) -> bool:
-        if self.kind in {KIND_VIDEO, KIND_WEB}:
+        if self.kind == KIND_VIDEO or (self.kind == KIND_WEB and not self._web_fallback):
             return False
         return bool(
             self._view._scroll_enabled and self._view.verticalScrollBar().maximum() > 0
         )
 
     def scroll_state(self) -> tuple[int, int]:
-        if self.kind in {KIND_VIDEO, KIND_WEB}:
+        if self.kind == KIND_VIDEO or (self.kind == KIND_WEB and not self._web_fallback):
             return 0, 0
         bar = self._view.verticalScrollBar()
         return int(bar.value()), int(bar.maximum())
@@ -1038,7 +1042,7 @@ class OverlayWindow(QWidget):
         """Scroll block content programmatically (HTML text/image blocks)."""
         if self.kind == KIND_VIDEO:
             raise ValueError("video blocks do not scroll")
-        if self.kind == KIND_WEB:
+        if self.kind == KIND_WEB and not self._web_fallback:
             if self._web_view is None:
                 raise RuntimeError("web view is not available")
             # Web pages scroll inside the embedded browser; use web action='scroll' for details.
@@ -1621,12 +1625,25 @@ class OverlayWindow(QWidget):
     def _ensure_web_view(self) -> Any:
         if self._web_view is not None:
             return self._web_view
+        if self._web_fallback:
+            return None
         try:
             from PySide6.QtWebEngineCore import QWebEngineSettings
             from PySide6.QtWebEngineWidgets import QWebEngineView
         except Exception as exc:  # pragma: no cover - optional dependency
-            raise RuntimeError("QtWebEngine is not available; install PySide6-WebEngine") from exc
-        view = QWebEngineView(self)
+            self._web_fallback = True
+            self._web_error = (
+                f"QtWebEngine is not available ({exc}); showing static HTML in the same block"
+            )
+            return None
+        try:
+            view = QWebEngineView(self)
+        except Exception as exc:  # noqa: BLE001 - runtime/binary mismatch: graceful fallback
+            self._web_fallback = True
+            self._web_error = (
+                f"QtWebEngine could not create a view ({exc}); showing static HTML in the same block"
+            )
+            return None
         try:
             settings = view.settings()
             settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
@@ -1663,19 +1680,72 @@ class OverlayWindow(QWidget):
     def _on_web_title_changed(self, title: str) -> None:
         self._web_title = str(title or "")
 
+    def _web_load_fallback(self, url: str) -> None:
+        """Render HTML statically in the block's rich-text view when WebEngine is unavailable."""
+        html = ""
+        try:
+            lowered = str(url or "").lower()
+            if lowered.startswith("file:"):
+                local = QUrl(url).toLocalFile()
+                path = Path(local) if local else None
+                if path is not None and path.is_file():
+                    html = path.read_text(encoding="utf-8", errors="replace")
+            elif lowered.startswith(("http://", "https://")):
+                import urllib.request
+
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "Mozilla/5.0 MyDive"}
+                )
+                with urllib.request.urlopen(request, timeout=8) as response:
+                    raw = response.read(2_000_000)
+                    charset = response.headers.get_content_charset() or "utf-8"
+                    html = raw.decode(charset, errors="replace")
+            elif lowered.startswith("data:"):
+                header, _, payload = url.partition(",")
+                if ";base64" in header.lower():
+                    html = base64.b64decode(payload).decode("utf-8", errors="replace")
+                else:
+                    from urllib.parse import unquote
+
+                    html = unquote(payload)
+            elif lowered.startswith("about:"):
+                html = "<p></p>"
+            else:
+                path = Path(str(url)).expanduser()
+                if not path.is_absolute():
+                    path = self._base_dir / path
+                if path.is_file():
+                    html = path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    html = str(url)
+        except Exception as exc:  # noqa: BLE001
+            self._web_error = f"Не удалось загрузить страницу статически: {exc}"
+            html = f"<p>{html_lib.escape(str(exc))}</p>"
+        self._html = html or "<p></p>"
+        self._plain_text = ""
+        self._apply_scroll_policy()
+        self._render_content()
+        self._update_content_visibility()
+
     def _web_load(self, url: str, zoom: float | None = None) -> None:
         view = self._ensure_web_view()
         self._web_url = str(url or "").strip()
-        self._web_error = ""
+        if view is not None:
+            self._web_error = ""
         if zoom is not None:
             try:
                 self._web_zoom = max(0.25, min(3.0, float(zoom)))
             except (TypeError, ValueError):
                 pass
-            try:
-                view.setZoomFactor(self._web_zoom)
-            except Exception:  # noqa: BLE001
-                pass
+        if view is None:
+            self._web_load_fallback(self._web_url)
+            self._update_content_visibility()
+            self._layout_view()
+            return
+        try:
+            view.setZoomFactor(self._web_zoom)
+        except Exception:  # noqa: BLE001
+            pass
         self._update_content_visibility()
         self._layout_view()
         try:
@@ -1755,6 +1825,31 @@ class OverlayWindow(QWidget):
             raise ValueError(f"block '{self.block_id}' is not a web block")
         view = self._ensure_web_view()
         result: dict[str, Any] = {}
+        if view is None:
+            if op in {"navigate", "load", "open", "goto"}:
+                url = kwargs.get("url", kwargs.get("value"))
+                if not url:
+                    raise ValueError("navigate requires 'url'")
+                self._web_load(str(url), zoom=kwargs.get("zoom"))
+            elif op in {"reload", "refresh"}:
+                self._web_load(self._web_url)
+            elif op in {"scroll", "scroll_by", "scroll_to"}:
+                result.update(self.scroll(
+                    direction=kwargs.get("direction", "down"),
+                    amount=kwargs.get("amount"),
+                    position=kwargs.get("position", kwargs.get("y")),
+                    percent=kwargs.get("percent"),
+                ))
+            elif op in {"status", "info"}:
+                pass
+            else:
+                raise RuntimeError(
+                    "QtWebEngine недоступен; для этого блока доступен только статический HTML "
+                    "и навигация (navigate/reload/scroll/status)"
+                )
+            result.update(self.web_status())
+            result["web_action"] = op
+            return result
         if op in {"navigate", "load", "open", "goto"}:
             url = kwargs.get("url", kwargs.get("value"))
             if not url:
@@ -1841,7 +1936,7 @@ class OverlayWindow(QWidget):
         return result
 
     def _render_content(self) -> None:
-        if self.kind in {KIND_VIDEO, KIND_WEB}:
+        if self.kind == KIND_VIDEO or (self.kind == KIND_WEB and not self._web_fallback):
             return
         if self._rendering:
             return
@@ -1917,11 +2012,15 @@ class OverlayWindow(QWidget):
             if self._web_view is not None:
                 self._web_view.hide()
         elif self.kind == KIND_WEB:
-            self._view.hide()
             self._video_view.hide()
-            if self._web_view is not None:
+            if self._web_view is not None and not self._web_fallback:
+                self._view.hide()
                 self._web_view.show()
                 self._web_view.raise_()
+            else:
+                self._view.show()
+                if self._web_view is not None:
+                    self._web_view.hide()
         else:
             self._view.show()
             self._video_view.hide()
@@ -2439,9 +2538,7 @@ class OverlayManager(QObject):
                     monitor=raw.get("monitor"),
                     margin=raw.get("margin"),
                 )
-                window.set_padding(
-                    raw.get("padding", 8 if kind in {KIND_TEXT, KIND_IMAGE} else 0)
-                )
+                window.set_padding(raw.get("padding", DEFAULT_PADDING))
                 window.set_grip(raw.get("grip", True))
                 if window.auto_height() and kind != KIND_TEXT:
                     window.configure_layout(auto_height=False)
@@ -3177,6 +3274,8 @@ class OverlayManager(QObject):
             raise ValueError(f"overlay block '{bid}' not found")
         if window.kind != KIND_WEB:
             raise ValueError(f"block '{bid}' is not a web block")
+        if str(web_action or "").strip().lower() in {"navigate", "load", "open", "goto"} and kwargs.get("url") is not None:
+            kwargs["url"] = self._resolve_web_url(kwargs.get("url"))
         result = window.web_control(str(web_action or "status"), **kwargs)
         info = self._block_info(window, include_content=True)
         info.update(result)
@@ -3311,6 +3410,11 @@ class OverlayManager(QObject):
         window = self._blocks.get(block_id)
         if window is None:
             return
+        if getattr(window, "_last_interaction_moved", False) and window.anchor():
+            # The user explicitly dragged/resized the block: honor that geometry and
+            # stop re-pinning it to the original corner on later content updates.
+            window.configure_layout(anchor="")
+            self._notify(f"[overlay] {block_id} manual geometry kept; corner anchor cleared")
         self._save_state()
         x, y, width, height = self._physical_geometry(window)
         self._notify(f"[overlay] {block_id} moved/resized to {x},{y} {width}x{height}")

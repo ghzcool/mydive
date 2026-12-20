@@ -56,6 +56,14 @@ branch = "main"
 remote_dir = "mydive"
 timeout_s = 60
 
+[mcp]
+path = ".mydive/mcp_servers.json"  # configured MCP servers (JSON, untracked)
+timeout_s = 60                     # default MCP request timeout, seconds
+startup_timeout_s = 30             # MCP initialize/startup timeout, seconds
+trust_ttl_hours = 24               # re-check server trust after this many hours
+trust_timeout_s = 8                # timeout per trusted-source check request, seconds
+max_output_chars = 12000           # cap MCP tool/resource output returned to the model
+
 [automation]
 path = ".mydive/automations.json"  # scheduled one-time/daily/interval tasks
 compact_at_ratio = 0.7              # auto-compact per-automation sessions at this fill ratio

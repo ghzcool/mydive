@@ -1261,9 +1261,10 @@ def test_settings_dialog_microphone_selection(tmp_path: Path, monkeypatch):
     from mydive.desktop.settings_dialog import SettingsDialog
 
     dialog = SettingsDialog(Config.load(config_path), config_path)
-    # Microphone selector belongs to the «Система» tab (index 7), not «Пробуждение и голос».
-    system_tab = dialog.tabs.widget(7).widget()
-    voice_tab = dialog.tabs.widget(6).widget()
+    dialog.select_tab("system")
+    system_tab = dialog.tabs.currentWidget().widget()
+    dialog.select_tab("voice")
+    voice_tab = dialog.tabs.currentWidget().widget()
     assert system_tab.isAncestorOf(dialog._input_device)
     assert not voice_tab.isAncestorOf(dialog._input_device)
     combo = dialog._input_device

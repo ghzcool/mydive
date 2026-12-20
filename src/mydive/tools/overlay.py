@@ -209,7 +209,7 @@ class OverlayTool(Tool):
             },
             "padding": {
                 "type": "integer",
-                "description": "Inner content padding in pixels (default 8; 0 = edge-to-edge content, no margins).",
+                "description": "Inner content padding in pixels (default 4; 0 = edge-to-edge content, no margins).",
             },
             "grip": {
                 "type": "boolean",

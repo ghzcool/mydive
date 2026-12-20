@@ -74,11 +74,13 @@ from ..images.zimage_models import (
 )
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
 from ..memory import MemoryStore, SkillStore
+from ..mcp import MCPManager, MCPTrustError
 from ..sync import SYNC_CHOICES, resolve_store_paths, sync_all, sync_status
 from ..tts import piper_voices as piper_voice_store
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
 from .automation_ui import AutomationEditDialog
 from .hotkey import parse_hotkey
+from .mcp_ui import MCPServerEditDialog
 from .settings_store import save_settings
 
 DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
@@ -298,11 +300,14 @@ class SettingsDialog(QDialog):
         parent: QWidget | None = None,
         *,
         initial_tab: str | None = None,
+        mcp_manager: Any = None,
     ):
         super().__init__(parent)
         self.cfg = cfg
         self.config_path = Path(config_path)
         self.env_path = cfg.root / ".env"
+        self._mcp_manager = mcp_manager if mcp_manager is not None else MCPManager(cfg)
+        self._mcp_owns_manager = mcp_manager is None
         stored_language = self.cfg.get("desktop.language", None)
         if stored_language is not None:
             set_language(stored_language)
@@ -348,6 +353,7 @@ class SettingsDialog(QDialog):
         self._build_images_tab()
         self._build_memory_tab()
         self._build_sync_tab()
+        self._build_mcp_tab()
         self._build_voice_tab()
         self._build_system_tab()
         self._build_about_tab()
@@ -1405,9 +1411,10 @@ class SettingsDialog(QDialog):
             "images": 3,
             "memory": 4,
             "sync": 5,
-            "voice": 6,
-            "system": 7,
-            "about": 8,
+            "mcp": 6,
+            "voice": 7,
+            "system": 8,
+            "about": 9,
         }
         key = str(name or "").strip().lower()
         index = mapping.get(key)
@@ -1854,6 +1861,350 @@ class SettingsDialog(QDialog):
                     )
                 )
         self._sync_status_label.setText("\n".join(lines))
+
+    def _build_mcp_tab(self) -> None:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 16)
+        note = QLabel(
+            "MCP-серверы (Model Context Protocol) — сторонние локальные или удалённые серверы, "
+            "которые дают ассистенту свои инструменты, ресурсы и промпты. Перед установкой и "
+            "подключением каждая конфигурация обязательно проверяется по доверенным источникам "
+            "(официальный реестр MCP, npm/PyPI, GitHub, OSV), а подключение и установка выполняются "
+            "только после вашего подтверждения. Опасные серверы блокируются.",
+            page,
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #555;")
+        layout.addWidget(note)
+        table = QTableWidget(0, 5, page)
+        table.setHorizontalHeaderLabels(
+            ["Сервер", "Транспорт / адрес", "Статус", "Проверка", "Инструменты"]
+        )
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        table.setMinimumHeight(170)
+        layout.addWidget(table, 1)
+        buttons_row = QWidget(page)
+        buttons = QHBoxLayout(buttons_row)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        add_btn = QPushButton("Добавить сервер…", buttons_row)
+        edit_btn = QPushButton("Изменить…", buttons_row)
+        delete_btn = QPushButton("Удалить", buttons_row)
+        check_btn = QPushButton("Проверить безопасность", buttons_row)
+        connect_btn = QPushButton("Подключить", buttons_row)
+        disconnect_btn = QPushButton("Отключить", buttons_row)
+        refresh_btn = QPushButton("Обновить", buttons_row)
+        for btn in (
+            add_btn,
+            edit_btn,
+            delete_btn,
+            check_btn,
+            connect_btn,
+            disconnect_btn,
+            refresh_btn,
+        ):
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        layout.addWidget(buttons_row)
+        status = QLabel("", page)
+        status.setWordWrap(True)
+        status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        status.setStyleSheet("color: #555;")
+        layout.addWidget(status)
+        self._mcp_table = table
+        self._mcp_status_label = status
+        self._mcp_add_btn = add_btn
+        self._mcp_edit_btn = edit_btn
+        self._mcp_delete_btn = delete_btn
+        self._mcp_check_btn = check_btn
+        self._mcp_connect_btn = connect_btn
+        self._mcp_disconnect_btn = disconnect_btn
+        self._mcp_refresh_btn = refresh_btn
+        add_btn.clicked.connect(self._mcp_add_clicked)
+        edit_btn.clicked.connect(self._mcp_edit_clicked)
+        delete_btn.clicked.connect(self._mcp_delete_clicked)
+        check_btn.clicked.connect(self._mcp_check_clicked)
+        connect_btn.clicked.connect(self._mcp_connect_clicked)
+        disconnect_btn.clicked.connect(self._mcp_disconnect_clicked)
+        refresh_btn.clicked.connect(self._mcp_refresh_clicked)
+        table.doubleClicked.connect(lambda _idx: self._mcp_edit_clicked())
+        self._refresh_mcp_table()
+        self._add_tab(page, "MCP-серверы")
+
+    @staticmethod
+    def _mcp_verdict_label(verdict: str) -> str:
+        return {
+            "verified": "проверен",
+            "caution": "требует внимания",
+            "unverified": "не подтверждён",
+            "blocked": "заблокирован",
+        }.get(str(verdict or "").lower(), "не проверен")
+
+    def _selected_mcp_server_id(self) -> str:
+        table = getattr(self, "_mcp_table", None)
+        if table is None:
+            return ""
+        row = table.currentRow()
+        if row < 0:
+            return ""
+        item = table.item(row, 0)
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _set_mcp_status(self, text: str, color: str = "#555") -> None:
+        label = getattr(self, "_mcp_status_label", None)
+        if label is not None:
+            label.setText(text)
+            label.setStyleSheet(f"color: {color};")
+
+    def _refresh_mcp_table(self) -> None:
+        table = getattr(self, "_mcp_table", None)
+        manager = getattr(self, "_mcp_manager", None)
+        if table is None or manager is None:
+            return
+        selected = self._selected_mcp_server_id()
+        try:
+            servers = manager.list_servers()
+        except Exception as exc:  # noqa: BLE001 - UI must stay alive
+            servers = []
+            self._set_mcp_status(
+                tr("Не удалось прочитать список MCP-серверов: {}").format(exc), "#c62828"
+            )
+        table.setRowCount(len(servers))
+        selected_row = -1
+        for row, server in enumerate(servers):
+            sid = str(server.get("id") or "")
+            name = str(server.get("name") or sid)
+            name_item = QTableWidgetItem(f"{name} ({sid})")
+            name_item.setData(Qt.ItemDataRole.UserRole, sid)
+            table.setItem(row, 0, name_item)
+            transport = str(server.get("transport") or "stdio")
+            if transport == "http":
+                target = str(server.get("url") or "")
+            else:
+                target = " ".join(
+                    [str(server.get("command") or ""), *[str(a) for a in (server.get("args") or [])]]
+                ).strip()
+            table.setItem(row, 1, QTableWidgetItem(f"{transport}: {target}"[:140]))
+            connected = bool(server.get("connected"))
+            if not bool(server.get("enabled", True)):
+                state = "выключен"
+            elif connected:
+                state = "подключён"
+            elif str(server.get("state") or "") == "error":
+                state = "ошибка"
+            else:
+                state = "отключён"
+            table.setItem(row, 2, QTableWidgetItem(state))
+            trust = server.get("trust") if isinstance(server.get("trust"), dict) else {}
+            table.setItem(
+                row, 3, QTableWidgetItem(self._mcp_verdict_label(str(trust.get("verdict") or "")))
+            )
+            table.setItem(row, 4, QTableWidgetItem(str(int(server.get("tool_count") or 0))))
+            if sid == selected:
+                selected_row = row
+        if selected_row >= 0:
+            table.selectRow(selected_row)
+        if not servers and not self._mcp_status_label.text():
+            self._set_mcp_status(
+                "MCP-серверы не добавлены. Нажмите «Добавить сервер…» или попросите ассистента найти сервер в каталоге MCP."
+            )
+
+    def _format_mcp_report(self, report: dict[str, Any]) -> str:
+        verdict = str(report.get("verdict") or "unverified")
+        lines = [
+            f"Проверка безопасности: {self._mcp_verdict_label(verdict)} "
+            f"(оценка {report.get('score', 0)}). {report.get('summary', '')}".strip()
+        ]
+        findings = report.get("findings") if isinstance(report.get("findings"), list) else []
+        for item in findings[:8]:
+            if not isinstance(item, dict):
+                continue
+            status = {"ok": "✓", "warning": "⚠", "error": "✕"}.get(str(item.get("status")), "•")
+            lines.append(f"{status} {item.get('source', '')}: {item.get('message', '')}")
+        return "\n".join(lines)
+
+    def _confirm_mcp_action(self, title: str, text: str) -> bool:
+        answer = QMessageBox.question(
+            self,
+            title,
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _save_mcp_candidate(self, candidate: dict[str, Any], *, existing_id: str | None = None) -> bool:
+        manager = self._mcp_manager
+        try:
+            report = manager.check_server(candidate, force=True, persist=False)
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(tr("Не удалось проверить MCP-сервер: {}").format(exc), "#c62828")
+            return False
+        if str(report.get("verdict")) == "blocked":
+            text = self._format_mcp_report(report)
+            self._set_mcp_status(text, "#c62828")
+            QMessageBox.warning(
+                self,
+                tr("Проверка MCP-сервера"),
+                tr("Установка заблокирована проверкой безопасности:\n{}").format(text),
+            )
+            return False
+        action = tr("Изменить") if existing_id else tr("Установить")
+        name = str(candidate.get("name") or candidate.get("id") or candidate.get("command") or candidate.get("url") or "MCP")
+        reason = (
+            f"{action} MCP-сервер «{name}»?\n\n"
+            f"{self._format_mcp_report(report)}\n\n"
+            "Подтвердите действие: сервер сможет выполнять свои инструменты на этом компьютере/в сети."
+        )
+        if not self._confirm_mcp_action(tr("Подтверждение MCP-сервера"), reason):
+            self._set_mcp_status(tr("Действие с MCP-сервером отменено."), "#ef6c00")
+            return False
+        try:
+            if existing_id:
+                manager.update_server(
+                    existing_id, candidate, trust_report=report, confirmed=True
+                )
+                saved_id = existing_id
+            else:
+                saved = manager.add_server(candidate, trust_report=report, confirmed=True)
+                saved_id = str(saved.get("id") or "")
+        except MCPTrustError as exc:
+            self._set_mcp_status(str(exc), "#c62828")
+            QMessageBox.warning(self, tr("Проверка MCP-сервера"), str(exc))
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(tr("Не удалось сохранить MCP-сервер: {}").format(exc), "#c62828")
+            QMessageBox.warning(self, tr("MCP-серверы"), tr("Не удалось сохранить MCP-сервер:\n{}").format(exc))
+            return False
+        self._refresh_mcp_table()
+        self._set_mcp_status(
+            tr("MCP-сервер «{}» сохранён ({}). Проверка: {}.").format(
+                saved_id,
+                "изменён" if existing_id else "добавлен",
+                self._mcp_verdict_label(str(report.get("verdict") or "")),
+            ),
+            "#2e7d32",
+        )
+        return True
+
+    def _mcp_add_clicked(self) -> None:
+        dialog = MCPServerEditDialog(self, cfg=self.cfg, manager=self._mcp_manager)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._save_mcp_candidate(dialog.values())
+
+    def _mcp_edit_clicked(self) -> None:
+        sid = self._selected_mcp_server_id()
+        if not sid:
+            self._set_mcp_status(tr("Выберите MCP-сервер в таблице."), "#ef6c00")
+            return
+        try:
+            existing = self._mcp_manager.get_server(sid)
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(str(exc), "#c62828")
+            return
+        dialog = MCPServerEditDialog(self, cfg=self.cfg, server=existing, manager=self._mcp_manager)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            candidate = dialog.values()
+            candidate["id"] = sid
+            self._save_mcp_candidate(candidate, existing_id=sid)
+
+    def _mcp_delete_clicked(self) -> None:
+        sid = self._selected_mcp_server_id()
+        if not sid:
+            self._set_mcp_status(tr("Выберите MCP-сервер в таблице."), "#ef6c00")
+            return
+        if not self._confirm_mcp_action(
+            tr("Удаление MCP-сервера"),
+            tr("Удалить MCP-сервер «{}» из настроек? Подключение будет закрыто.").format(sid),
+        ):
+            return
+        try:
+            self._mcp_manager.remove_server(sid, confirmed=True)
+            self._set_mcp_status(tr("MCP-сервер «{}» удалён.").format(sid), "#2e7d32")
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(str(exc), "#c62828")
+        self._refresh_mcp_table()
+
+    def _mcp_check_clicked(self) -> None:
+        sid = self._selected_mcp_server_id()
+        if not sid:
+            self._set_mcp_status(tr("Выберите MCP-сервер в таблице."), "#ef6c00")
+            return
+        try:
+            report = self._mcp_manager.check_server(sid, force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(tr("Не удалось проверить MCP-сервер: {}").format(exc), "#c62828")
+            return
+        blocked = str(report.get("verdict")) == "blocked"
+        self._set_mcp_status(
+            self._format_mcp_report(report), "#c62828" if blocked else "#2e7d32"
+        )
+        self._refresh_mcp_table()
+
+    def _mcp_connect_clicked(self) -> None:
+        sid = self._selected_mcp_server_id()
+        if not sid:
+            self._set_mcp_status(tr("Выберите MCP-сервер в таблице."), "#ef6c00")
+            return
+        try:
+            status = self._mcp_manager.server_status(sid)
+            if status.get("connected"):
+                self._set_mcp_status(tr("MCP-сервер «{}» уже подключён.").format(sid), "#2e7d32")
+                return
+            report = self._mcp_manager.ensure_trust(sid, force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(str(exc), "#c62828")
+            return
+        if str(report.get("verdict")) == "blocked":
+            text = self._format_mcp_report(report)
+            self._set_mcp_status(text, "#c62828")
+            QMessageBox.warning(self, tr("Проверка MCP-сервера"), text)
+            return
+        if not self._confirm_mcp_action(
+            tr("Подключение MCP-сервера"),
+            tr("Подключить MCP-сервер «{}»?\n\n{}").format(sid, self._format_mcp_report(report)),
+        ):
+            self._set_mcp_status(tr("Подключение MCP-сервера отменено."), "#ef6c00")
+            return
+        try:
+            connected = self._mcp_manager.connect_server(
+                sid, trust_report=report, confirmed=True
+            )
+            self._set_mcp_status(
+                tr("MCP-сервер «{}» подключён; инструментов: {}.").format(
+                    sid, connected.get("tool_count", 0)
+                ),
+                "#2e7d32",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(tr("Ошибка подключения MCP-сервера: {}").format(exc), "#c62828")
+        self._refresh_mcp_table()
+
+    def _mcp_disconnect_clicked(self) -> None:
+        sid = self._selected_mcp_server_id()
+        if not sid:
+            self._set_mcp_status(tr("Выберите MCP-сервер в таблице."), "#ef6c00")
+            return
+        try:
+            self._mcp_manager.disconnect_server(sid)
+            self._set_mcp_status(tr("MCP-сервер «{}» отключён.").format(sid), "#2e7d32")
+        except Exception as exc:  # noqa: BLE001
+            self._set_mcp_status(str(exc), "#c62828")
+        self._refresh_mcp_table()
+
+    def _mcp_refresh_clicked(self) -> None:
+        self._refresh_mcp_table()
 
     def _build_voice_tab(self) -> None:
         tab = QWidget(self)
@@ -2504,4 +2855,9 @@ class SettingsDialog(QDialog):
 
     def done(self, result: int) -> None:  # noqa: D401 - Qt override
         self._stop_timers()
+        if getattr(self, "_mcp_owns_manager", False) and getattr(self, "_mcp_manager", None) is not None:
+            try:
+                self._mcp_manager.close()
+            except Exception:  # noqa: BLE001
+                pass
         super().done(result)

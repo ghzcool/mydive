@@ -87,6 +87,7 @@ CHILD_RESOURCE_GROUPS: dict[str, str] = {
     "windows": "desktop",
     "window_input": "desktop",
     "overlay": "desktop",
+    "mcp": "mcp",
 }
 
 
@@ -273,10 +274,12 @@ class ChildSessionManager:
         on_log: Callable[[str], None] | None = None,
         on_state_changed: Callable[[], None] | None = None,
         state_path: str | Path | None = None,
+        mcp_manager: Any = None,
     ):
         self.cfg = cfg
         self.root = cfg.root
         self.overlay = overlay
+        self.mcp_manager = mcp_manager
         self.on_report = on_report
         self.on_log = on_log
         self.on_state_changed = on_state_changed
@@ -531,10 +534,15 @@ class ChildSessionManager:
             for name in session.allowed_tools
             if name not in FORBIDDEN_CHILD_TOOLS and name not in CHILD_ALLOWED_IMPLICIT_TOOLS
         }
+        def confirm_child(reason: str) -> bool:
+            return self._confirm_child_action(session, reason)
+
         registry = build_default_registry(
             cfg,
             overlay=self.overlay,
             only=only,
+            mcp_manager=self.mcp_manager,
+            confirm=confirm_child,
         )
         registry.register(
             ParentSessionTool({"_manager": self, "_session_id": session.id})
@@ -633,7 +641,7 @@ class ChildSessionManager:
             registry,
             max_steps=int(cfg.get("llm.max_steps", 200)),
             system_prompt=system_prompt,
-            confirm=lambda reason: self._confirm_child_action(session, reason),
+            confirm=confirm_child,
             on_tool_call=on_tool_call,
             on_tool_result=on_tool_result,
             on_progress=on_progress,
@@ -1208,6 +1216,15 @@ class ChildSessionManager:
                 try:
                     if agent is not None and hasattr(agent, "save_session"):
                         agent.save_session()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    registry = getattr(agent, "registry", None)
+                    tools = registry.all() if registry is not None and hasattr(registry, "all") else []
+                    for tool in tools:
+                        release_browser = getattr(tool, "release_browser", None)
+                        if callable(release_browser):
+                            release_browser()
                 except Exception:  # noqa: BLE001
                     pass
                 with self._lock:

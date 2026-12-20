@@ -5,6 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -95,22 +98,22 @@ _KEY_DEFS: dict[str, tuple[str, str, int, str]] = {
 class BrowserTool(Tool):
     name = "browser"
     description = (
-        "Browse the web. By default target='own' uses MyDive's OWN browser (Playwright, persistent profile, "
+        "Browse the web. Default target='own' uses MyDive's OWN Playwright browser (persistent profile, "
         "hidden headless with muted audio by default via the «Скрытый браузер» menu option). Use target='own' "
-        "for background research/information tasks (weather, news, search, reading page text, screenshots) "
-        "where the user does not need to see the browser. Use target='user' to work in the USER'S real open "
-        "Chrome browser with the user's own profile and logins through the MyDive Browser Bridge extension "
-        "(DOM/CDP automation, no mouse simulation) whenever the user asks to see/do something in their browser "
-        "(e.g. turn on YouTube, add a product to cart, use logged-in sites). If the extension is not installed "
-        "or connected, the tool returns setup instructions; offer to install/link it and use "
-        "action='install_extension' to open the extension folder and chrome://extensions. "
+        "for ALL background research/information tasks (weather, news, search, reading page text, screenshots); "
+        "never switch to target='user' just because the hidden browser reported an error. Use target='user' ONLY "
+        "when the user explicitly asks to see something in their own browser or needs their logged-in Chrome "
+        "profile through the MyDive Browser Bridge extension. User open reuses the active tab unless new_tab=true "
+        "(open_visible opens a new tab); batch_text uses one tab sequentially and closes it by default. If the "
+        "extension is not installed or connected, the tool returns setup instructions; offer to install/link it "
+        "and use action='install_extension' to open the extension folder and chrome://extensions. "
         "Actions: open(url) navigates/opens page, open_visible(url) opens a new tab in the user's browser, "
         "youtube_search(query) -> numbered results, youtube_play(index=1), youtube_latest(query), "
         "like() checks/toggles the YouTube like on the current page (never unlikes), text(), "
         "click(selector or text), fill(selector, value, press_enter), press(key), page_screenshot(), "
         "tabs(tab_action='list'|'new'|'switch'|'close', url?, tab_id?, index?, title?) manages browser tabs, "
         "print_pdf(output_path?) prints the current page to PDF (default temp path), "
-        "batch_text(urls=[...], close_tabs?) opens multiple URLs/tabs and collects title+url+text for each, "
+        "batch_text(urls=[...], close_tabs?) reuses one tab sequentially for all URLs and collects title+url+text, "
         "close() closes the current tab, close_browser() closes MyDive's browser or detaches from the user's, "
         "install_extension() opens extension install helper."
     )
@@ -148,7 +151,7 @@ class BrowserTool(Tool):
             "url": {"type": "string", "description": "URL for action='open' / 'open_visible'."},
             "new_tab": {
                 "type": "boolean",
-                "description": "For target='user' open: create a new tab (default true) or navigate the active tab (false).",
+                "description": "For target='user' action='open': create a new tab (default false = reuse active tab); open_visible always opens a new tab.",
             },
             "query": {"type": "string", "description": "Search query / channel name for youtube_search and youtube_latest."},
             "index": {"type": "integer", "description": "1-based result index for action='youtube_play' (default 1)."},
@@ -170,7 +173,7 @@ class BrowserTool(Tool):
                 "description": "List of URLs for batch_text.",
             },
             "output_path": {"type": "string", "description": "PDF path for print_pdf (default temporary file)."},
-            "close_tabs": {"type": "boolean", "description": "For batch_text: close tabs opened by this call (default false)."},
+            "close_tabs": {"type": "boolean", "description": "For batch_text: close the single scratch tab after collecting pages (default true; false keeps just that one tab)."},
             "max_chars": {"type": "integer", "description": "Max characters of page text per URL for batch_text (default 4000)."},
         },
         "required": ["action"],
@@ -197,6 +200,9 @@ class BrowserTool(Tool):
         self._active_page: Any = None
         self._last_results: list[dict[str, str]] = []
         self._user_last_results: list[dict[str, str]] = []
+        self._temp_profile_dir: Path | None = None
+        self._owned_user_tabs: set[int] = set()
+        self._profile_fallback_logged = False
 
     # --- own browser (Playwright, hidden by default) --------------------
     def _pick_channel(self) -> str:
@@ -214,6 +220,37 @@ class BrowserTool(Tool):
             if exe and os.path.isfile(exe):
                 return channel
         return ""
+
+    def _launch_persistent(self, profile_dir: Path) -> Any:
+        from playwright.sync_api import sync_playwright
+
+        self._pw = sync_playwright().start()
+        kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile_dir),
+            "headless": self.headless,
+            "no_viewport": True,
+            "args": ["--mute-audio"] if self.headless else ["--start-maximized"],
+        }
+        channel = self._pick_channel()
+        if channel:
+            kwargs["channel"] = channel
+        if self.slow_mo_ms > 0:
+            kwargs["slow_mo"] = self.slow_mo_ms
+        try:
+            return self._pw.chromium.launch_persistent_context(**kwargs)
+        except Exception:
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._pw = None
+            raise
+
+    def _new_temp_profile_dir(self) -> Path:
+        path = Path(tempfile.mkdtemp(prefix="mydive-browser-profile-"))
+        self._temp_profile_dir = path
+        return path
 
     def _ensure_page(self):
         if self._context is not None:
@@ -236,29 +273,41 @@ class BrowserTool(Tool):
             raise RuntimeError("playwright is not installed. Run: uv sync --extra browser") from exc
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._pw = sync_playwright().start()
-        kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": self.headless,
-            "no_viewport": True,
-            "args": ["--mute-audio"] if self.headless else ["--start-maximized"],
-        }
-        channel = self._pick_channel()
-        if channel:
-            kwargs["channel"] = channel
-        if self.slow_mo_ms > 0:
-            kwargs["slow_mo"] = self.slow_mo_ms
         try:
-            self._context = self._pw.chromium.launch_persistent_context(**kwargs)
-        except Exception:
+            self._context = self._launch_persistent(self.profile_dir)
+        except Exception as first_exc:  # noqa: BLE001
+            # The configured profile can be locked by another MyDive browser
+            # worker thread/session (or corrupted). Background work must still
+            # run in the hidden browser, so retry with an isolated temporary
+            # profile instead of failing and falling back to the user's browser.
+            if not self._profile_fallback_logged:
+                print(
+                    f"[browser] hidden browser profile unavailable "
+                    f"({type(first_exc).__name__}: {str(first_exc).splitlines()[0][:160]}); "
+                    "using an isolated temporary profile",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._profile_fallback_logged = True
+            self._reset(keep_temp=True)
+            temp_dir = self._new_temp_profile_dir()
+            try:
+                self._context = self._launch_persistent(temp_dir)
+            except Exception as second_exc:  # noqa: BLE001
+                self._reset()
+                raise RuntimeError(
+                    f"could not launch hidden browser: {type(second_exc).__name__}: {second_exc}"
+                ) from second_exc
+        try:
+            pages = [p for p in self._context.pages if not p.is_closed()]
+            page = pages[-1] if pages else self._context.new_page()
+            self._active_page = page
+            return page
+        except Exception:  # noqa: BLE001
             self._reset()
             raise
-        pages = [p for p in self._context.pages if not p.is_closed()]
-        page = pages[-1] if pages else self._context.new_page()
-        self._active_page = page
-        return page
 
-    def _reset(self) -> None:
+    def _reset(self, *, keep_temp: bool = False) -> None:
         context, pw = self._context, self._pw
         self._context = None
         self._pw = None
@@ -273,6 +322,28 @@ class BrowserTool(Tool):
                 pw.stop()
             except Exception:  # noqa: BLE001
                 pass
+        if not keep_temp and self._temp_profile_dir is not None:
+            temp_dir = self._temp_profile_dir
+            self._temp_profile_dir = None
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def release_browser(self) -> None:
+        """Close our own browser (freeing its profile lock) but keep the tool reusable."""
+        try:
+            self._reset()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._user_used:
+            bridge = self._bridge
+            try:
+                if bridge is not None and self._bridge_is_connected(bridge):
+                    bridge.run_command("detach_all", {}, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._user_used = False
 
     def close(self) -> None:
         self._reset()
@@ -284,6 +355,7 @@ class BrowserTool(Tool):
             except Exception:  # noqa: BLE001
                 pass
             self._user_used = False
+        self._owned_user_tabs.clear()
 
     def cancel(self) -> None:
         try:
@@ -587,8 +659,15 @@ class BrowserTool(Tool):
             return ToolResult(text="\n".join(lines))
         if tab_action in {"new", "open"}:
             url = str(kwargs.get("url") or "").strip()
-            page = self._context.new_page()
-            self._active_page = page
+            # Reuse an existing blank/start tab instead of piling up empty tabs.
+            page = active
+            try:
+                current_url = str(page.url or "").strip().lower() if page is not None else ""
+            except Exception:  # noqa: BLE001
+                current_url = ""
+            if page is None or current_url not in {"about:blank", "", "chrome://newtab/", "chrome://newtab"}:
+                page = self._context.new_page()
+                self._active_page = page
             if url:
                 page.goto(self._norm_url(url), wait_until="domcontentloaded", timeout=self.timeout_ms)
             return ToolResult(text=f"Opened new tab: {page.title()} ({page.url})")
@@ -668,38 +747,41 @@ class BrowserTool(Tool):
         if len(urls) > 20:
             raise ValueError("too many URLs (max 20)")
         max_chars = max(200, int(kwargs.get("max_chars") or 4000))
-        close_tabs = bool(kwargs.get("close_tabs", False))
-        self._ensure_page()
+        close_tabs = bool(kwargs.get("close_tabs", True))
+        active_before = self._ensure_page()
+        scratch = self._context.new_page()
         blocks: list[str] = []
         errors = 0
         successes = 0
-        for i, raw_url in enumerate(urls, start=1):
-            url = self._norm_url(raw_url)
-            page = self._context.new_page()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+        try:
+            for i, raw_url in enumerate(urls, start=1):
+                url = self._norm_url(raw_url)
                 try:
-                    page.wait_for_load_state("domcontentloaded", timeout=5000)
-                except Exception:  # noqa: BLE001
-                    pass
-                title = page.title()
-                current_url = page.url
-                try:
-                    body = " ".join(str(page.inner_text("body") or "").split())[:max_chars]
-                except Exception:  # noqa: BLE001
-                    body = ""
-                blocks.append(f"[{i}] {url}\nTitle: {title}\nURL: {current_url}\nText:\n{body}")
-                successes += 1
-                self._active_page = page
-            except Exception as exc:  # noqa: BLE001
-                errors += 1
-                blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
-            finally:
-                if close_tabs:
+                    scratch.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
                     try:
-                        page.close()
+                        scratch.wait_for_load_state("domcontentloaded", timeout=5000)
                     except Exception:  # noqa: BLE001
                         pass
+                    title = scratch.title()
+                    current_url = scratch.url
+                    try:
+                        body = " ".join(str(scratch.inner_text("body") or "").split())[:max_chars]
+                    except Exception:  # noqa: BLE001
+                        body = ""
+                    blocks.append(f"[{i}] {url}\nTitle: {title}\nURL: {current_url}\nText:\n{body}")
+                    successes += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
+        finally:
+            if close_tabs:
+                try:
+                    scratch.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._active_page = active_before
+            else:
+                self._active_page = scratch
         return ToolResult(
             text=f"Browser batch_text: {len(urls)} URL(s), errors={errors}.\n---\n" + "\n\n---\n\n".join(blocks),
             is_error=bool(errors and successes == 0),
@@ -778,22 +860,71 @@ class BrowserTool(Tool):
             return {"title": "", "url": ""}
         return {"title": str(value.get("title") or ""), "url": str(value.get("url") or "")}
 
+    def _user_create_tab(
+        self,
+        bridge: Any,
+        url: str,
+        *,
+        active: bool = True,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"url": url, "active": active}
+        if timeout_ms is not None:
+            params["timeout_ms"] = int(timeout_ms)
+        res = bridge.run_command("tabs_create", params)
+        tab = res.get("tab") if isinstance(res, dict) else None
+        if not isinstance(tab, dict):
+            raise RuntimeError("browser extension did not return tab info")
+        try:
+            self._owned_user_tabs.add(int(tab.get("id")))
+        except Exception:  # noqa: BLE001
+            pass
+        return tab
+
     def _user_open_page(self, bridge: Any, url: str, new_tab: bool = True) -> dict[str, Any]:
         url = self._norm_url(url)
         tab: dict[str, Any] | None = None
         if not new_tab:
             info = bridge.run_command("tabs_info", {})
             current = info.get("tab") if isinstance(info, dict) else None
-            if isinstance(current, dict) and str(current.get("url") or "").startswith(("http://", "https://")):
+            if isinstance(current, dict):
                 tab = current
         if tab is None:
-            res = bridge.run_command("tabs_create", {"url": url, "active": True})
-        else:
-            res = bridge.run_command("tabs_update", {"tab_id": tab["id"], "url": url, "active": True})
+            return self._user_create_tab(bridge, url, active=True)
+        res = bridge.run_command(
+            "tabs_update", {"tab_id": tab["id"], "url": url, "active": True}
+        )
         result_tab = res.get("tab") if isinstance(res, dict) else None
         if not isinstance(result_tab, dict):
             raise RuntimeError("browser extension did not return tab info")
         return result_tab
+
+    def _user_open_hint_tab(self, bridge: Any, url: str, hint: str) -> dict[str, Any]:
+        """Reuse an existing tab matching ``hint`` if possible, otherwise open one."""
+        try:
+            listing = bridge.run_command("tabs_list", {})
+            tabs = listing.get("tabs") if isinstance(listing, dict) else None
+        except Exception:  # noqa: BLE001
+            tabs = None
+        needle = str(hint or "").lower()
+        if isinstance(tabs, list) and needle:
+            for tab in tabs:
+                if not isinstance(tab, dict):
+                    continue
+                if needle in str(tab.get("url") or "").lower():
+                    if not tab.get("active"):
+                        try:
+                            bridge.run_command("tabs_activate", {"tab_id": tab.get("id")})
+                        except Exception:  # noqa: BLE001
+                            pass
+                    res = bridge.run_command(
+                        "tabs_update",
+                        {"tab_id": tab.get("id"), "url": url, "active": True},
+                    )
+                    result_tab = res.get("tab") if isinstance(res, dict) else None
+                    if isinstance(result_tab, dict):
+                        return result_tab
+        return self._user_open_page(bridge, url, new_tab=True)
 
     def _user_dismiss_consent(self, bridge: Any) -> None:
         script = (
@@ -850,7 +981,7 @@ class BrowserTool(Tool):
     def _user_open_action(self, bridge: Any, kwargs: dict[str, Any], *, visible: bool = False) -> ToolResult:
         url = self._norm_url(kwargs.get("url"))
         new_tab_raw = kwargs.get("new_tab")
-        new_tab = True if new_tab_raw is None else bool(new_tab_raw)
+        new_tab = bool(visible) if new_tab_raw is None else bool(new_tab_raw)
         self._user_open_page(bridge, url, new_tab=new_tab)
         info = self._user_page_info(bridge)
         label = "the user's visible browser" if visible else "the user's browser"
@@ -866,7 +997,7 @@ class BrowserTool(Tool):
         if not query:
             raise ValueError("query is required for action='youtube_search'")
         url = "https://www.youtube.com/results?search_query=" + quote_plus(query)
-        self._user_open_page(bridge, url, new_tab=True)
+        self._user_open_hint_tab(bridge, url, "youtube.com")
         self._user_dismiss_consent(bridge)
         time.sleep(0.8)
         raw = self._user_eval(bridge, f"({YOUTUBE_EXTRACT_JS})()") or []
@@ -916,7 +1047,7 @@ class BrowserTool(Tool):
         if not query:
             raise ValueError("query is required for action='youtube_latest'")
         url = "https://www.youtube.com/results?search_query=" + quote_plus(query)
-        self._user_open_page(bridge, url, new_tab=True)
+        self._user_open_hint_tab(bridge, url, "youtube.com")
         self._user_dismiss_consent(bridge)
         time.sleep(0.8)
         channel = None
@@ -1124,6 +1255,10 @@ class BrowserTool(Tool):
             tab = res.get("tab") if isinstance(res, dict) else None
             if not isinstance(tab, dict):
                 raise RuntimeError("browser extension did not return tab info")
+            try:
+                self._owned_user_tabs.add(int(tab.get("id")))
+            except Exception:  # noqa: BLE001
+                pass
             return ToolResult(text=f"Opened new tab: {tab.get('title') or ''} ({tab.get('url') or url})")
         target = self._select_user_tab(tabs, kwargs)
         if tab_action in {"switch", "select", "activate"}:
@@ -1196,50 +1331,71 @@ class BrowserTool(Tool):
         if len(urls) > 20:
             raise ValueError("too many URLs (max 20)")
         max_chars = max(200, int(kwargs.get("max_chars") or 4000))
-        close_tabs = bool(kwargs.get("close_tabs", False))
+        close_tabs = bool(kwargs.get("close_tabs", True))
         blocks: list[str] = []
         errors = 0
         successes = 0
-        for i, raw_url in enumerate(urls, start=1):
-            url = self._norm_url(raw_url)
-            created_id = None
-            try:
-                res = bridge.run_command("tabs_create", {"url": url, "active": False, "timeout_ms": self.timeout_ms})
-                tab = res.get("tab") if isinstance(res, dict) else None
-                if not isinstance(tab, dict):
-                    raise RuntimeError("browser extension did not return tab info")
-                created_id = tab.get("id")
-                eval_res = bridge.run_command(
-                    "cdp",
-                    {
-                        "method": "Runtime.evaluate",
-                        "tab_id": created_id,
-                        "params": {
-                            "expression": "({title: document.title || '', url: location.href || '', text: document.body ? document.body.innerText : ''})",
-                            "returnByValue": True,
-                            "awaitPromise": True,
+        created_id: Any = None
+        try:
+            first_url = self._norm_url(urls[0])
+            tab = self._user_create_tab(
+                bridge,
+                first_url,
+                active=False,
+                timeout_ms=self.timeout_ms,
+            )
+            created_id = tab.get("id")
+            for i, raw_url in enumerate(urls, start=1):
+                url = self._norm_url(raw_url)
+                try:
+                    if i > 1:
+                        bridge.run_command(
+                            "tabs_update",
+                            {
+                                "tab_id": created_id,
+                                "url": url,
+                                "active": False,
+                                "timeout_ms": self.timeout_ms,
+                            },
+                        )
+                    eval_res = bridge.run_command(
+                        "cdp",
+                        {
+                            "method": "Runtime.evaluate",
+                            "tab_id": created_id,
+                            "params": {
+                                "expression": "({title: document.title || '', url: location.href || '', text: document.body ? document.body.innerText : ''})",
+                                "returnByValue": True,
+                                "awaitPromise": True,
+                            },
                         },
-                    },
-                )
-                remote = eval_res.get("result") if isinstance(eval_res, dict) else None
-                value = remote.get("value") if isinstance(remote, dict) else None
-                if not isinstance(value, dict):
-                    value = {}
-                text = " ".join(str(value.get("text") or "").split())[:max_chars]
-                blocks.append(
-                    f"[{i}] {url}\nTitle: {value.get('title') or tab.get('title') or ''}\n"
-                    f"URL: {value.get('url') or tab.get('url') or url}\nText:\n{text}"
-                )
-                successes += 1
-            except Exception as exc:  # noqa: BLE001
-                errors += 1
-                blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
-            finally:
-                if close_tabs and created_id is not None:
-                    try:
-                        bridge.run_command("tabs_close", {"tab_id": created_id})
-                    except Exception:  # noqa: BLE001
-                        pass
+                    )
+                    remote = eval_res.get("result") if isinstance(eval_res, dict) else None
+                    value = remote.get("value") if isinstance(remote, dict) else None
+                    if not isinstance(value, dict):
+                        value = {}
+                    text = " ".join(str(value.get("text") or "").split())[:max_chars]
+                    blocks.append(
+                        f"[{i}] {url}\nTitle: {value.get('title') or tab.get('title') or ''}\n"
+                        f"URL: {value.get('url') or tab.get('url') or url}\nText:\n{text}"
+                    )
+                    successes += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    blocks.append(f"[{i}] {url}\nError: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            blocks.append(f"[1] {urls[0]}\nError: {type(exc).__name__}: {exc}")
+        finally:
+            if close_tabs and created_id is not None:
+                try:
+                    bridge.run_command("tabs_close", {"tab_id": created_id})
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._owned_user_tabs.discard(int(created_id))
+                except Exception:  # noqa: BLE001
+                    pass
         return ToolResult(
             text=f"Browser batch_text: {len(urls)} URL(s), errors={errors}.\n---\n" + "\n\n---\n\n".join(blocks),
             is_error=bool(errors and successes == 0),

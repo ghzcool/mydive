@@ -37,6 +37,7 @@ def build_agent(
     overlay: Any = None,
     child_manager: Any = None,
     webui_server: Any = None,
+    mcp_manager: Any = None,
     compact_at_ratio: float | None = None,
     session_path: str | Path | None = None,
     emergency_callback: Any = None,
@@ -60,6 +61,8 @@ def build_agent(
         webui_server=webui_server,
         emergency_callback=emergency_callback,
         state_provider=state_provider,
+        mcp_manager=mcp_manager,
+        confirm=confirm,
         only=set(MAIN_SESSION_TOOLS) if main_session else None,
     )
     images_enabled = bool(cfg.get("images.enabled", True))

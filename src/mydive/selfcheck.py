@@ -121,6 +121,10 @@ def run_selfcheck() -> int:
         "mydive.images.local_model",
         "mydive.images.zimage_runtime",
         "mydive.images.runtime_installer",
+        "mydive.mcp.client",
+        "mydive.mcp.manager",
+        "mydive.mcp.trust",
+        "mydive.tools.mcp",
         "mydive.guide",
         "mydive.tts.piper_voices",
     ]

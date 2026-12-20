@@ -214,6 +214,9 @@ class DesktopController(QObject):
             on_change=self.activity.add,
             persist=True,
         )
+        from ..mcp import MCPManager
+
+        self.mcp_manager = MCPManager(self.cfg, on_log=self.activity.add)
         self.web_server = None
         try:
             from ..webui import DEFAULT_WEBUI_PORT, get_webui_server
@@ -261,6 +264,7 @@ class DesktopController(QObject):
         self.child_manager = ChildSessionManager(
             self.cfg,
             overlay=self.overlay,
+            mcp_manager=self.mcp_manager,
             on_report=self._on_child_session_report,
             on_log=self.activity.add,
             on_state_changed=self._notify_child_state_changed,
@@ -293,6 +297,7 @@ class DesktopController(QObject):
             overlay=self.overlay,
             child_manager=self.child_manager,
             webui_server=self.web_server,
+            mcp_manager=self.mcp_manager,
             on_emergency=lambda action: self.bridge.emergency_requested.emit(action),
         )
 
@@ -706,6 +711,7 @@ class DesktopController(QObject):
                     overlay=getattr(self, "overlay", None),
                     child_manager=getattr(self, "child_manager", None),
                     webui_server=getattr(self, "web_server", None),
+                    mcp_manager=getattr(self, "mcp_manager", None),
                     main_session=False,
                 )
                 run.agent = agent
@@ -1510,6 +1516,7 @@ class DesktopController(QObject):
                 self._language = set_language(new_language)
             try:
                 self.child_manager.cfg = self.cfg
+                self.mcp_manager.cfg = self.cfg
             except Exception:  # noqa: BLE001
                 pass
             if self._log_window is not None:
@@ -1567,6 +1574,7 @@ class DesktopController(QObject):
             self.cfg,
             self.config_path,
             initial_tab=tab,
+            mcp_manager=self.mcp_manager,
         )
         dialog.setWindowIcon(self._icon(self.indicator.state()))
         dialog.settings_saved.connect(self._apply_settings_saved)
@@ -1686,6 +1694,10 @@ class DesktopController(QObject):
                 pass
             try:
                 self.child_manager.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.mcp_manager.close()
             except Exception:  # noqa: BLE001
                 pass
             try:

@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # sessions, and the main prompt lists them so the model knows what to delegate.
 MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
     "child_sessions",
+    "mcp",
     "silent",
     "system",
     "overlay",
@@ -122,7 +123,7 @@ Operating rules:
 - Final answers are spoken aloud: keep them short, natural and in the user's language. Never use markdown in the final answer.
 - The microphone listens during playback (barge-in): never say the wake word ("Алиса"/configured) in a final answer, or playback interrupts itself.
 - Prefer direct actions over simulating input: use `system` for volume/media/clipboard/lock, `windows` to open URLs/apps or focus windows, `shell` for terminal work, and `browser` for web tasks.
-- Browser: target="own" (default) = hidden Playwright browser for background web/info (reading, forms); target="user" = user's Chrome via Browser Bridge (DOM/CDP, not mouse) for visible/logged-in tasks. Missing extension -> action="install_extension" setup/retry.
+- Browser: target="own" (default) = hidden Playwright browser for ALL background web/info tasks (reading, search, weather, forms); fix/report hidden-browser errors instead of silently switching to target="user". target="user" = user's Chrome via Browser Bridge (DOM/CDP) ONLY when the user explicitly asks to see something in their browser or needs their logged-in profile. Reuse tabs (batch_text uses one tab and closes it; user open reuses active tab unless new_tab=true). Missing extension -> action="install_extension" setup/retry.
 - Input = mouse/keyboard: use one `input_queue` call for multi-step sequences (click/hotkey/type/press/drag/scroll/wait); single mouse/keyboard calls only for isolated actions after a fresh screenshot.
 - YouTube: "latest/last video from <channel>" -> `browser` target="user" `youtube_latest`; topic search -> `youtube_search` then `youtube_play`; "like and close" -> `like` then `close`.
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
@@ -144,6 +145,7 @@ Operating rules:
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups/show_group/hide_group; video/web/scroll/batch; `auto_height` fits content; `anchor` pins to a monitor corner with `margin`; blocks persist.
 - `webui`: create local button/form pages, show in web block/browser, read events/wait_events.
+- `mcp`: work with MCP servers: search official catalog, check trust/security, add/install/update/remove servers (security check + explicit confirmation required; blocked servers refused), connect/disconnect, list tools/resources/prompts, call any MCP tool or read resources/prompts, raw request. Ask confirmation before connecting; never skip the trust check.
 - `child_sessions`: reuse idle children with the same role+tools; use its schema actions (reports/questions arrive as separate parent turns; answer `[Child session question]`/`[Child session confirmation request]` immediately via action='reply'; call `silent` or finish empty when a report/update adds nothing to voice).
 - `speak`: on-the-fly TTS voice/intonation/cloning/design/multi-speaker; serialized, duplicate skipped; action='status' reports speech state; finish with empty answer if nothing extra to voice.
 - `state`: current state, active/queued speech text/owner, voice-input recording, current tool, pending child reports/running child sessions; check before speaking/reports.

@@ -260,6 +260,13 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "desktop.indicator_width": _int_range(180, 460),
     "desktop.indicator_opacity": _float_range(0.25, 1.0),
     "desktop.indicator_auto_hide": _bool,
+    # MCP servers
+    "mcp.path": _nonempty_str,
+    "mcp.timeout_s": _float_range(1.0, 600.0),
+    "mcp.startup_timeout_s": _float_range(1.0, 120.0),
+    "mcp.trust_ttl_hours": _float_range(0.0, 720.0),
+    "mcp.trust_timeout_s": _float_range(1.0, 60.0),
+    "mcp.max_output_chars": _int_range(1000, 100000),
 }
 
 ALIASES = {
@@ -326,9 +333,11 @@ class SettingsTool(Tool):
         "e.g. a Google Drive/OneDrive/Dropbox folder); sync.webdav.base_url/remote_dir/username/password_env/timeout_s; "
         "sync.s3.endpoint/bucket/prefix/region/access_key_env/secret_key_env/session_token_env/path_style/timeout_s; "
         "sync.git.repo_url/repo_dir/remote/branch/remote_dir/timeout_s; "
-        "audio.clarify_timeout_s; desktop.language (en|ru|es|de|fr|it|pt|uk|tr|zh|ja|ko or empty for system language); "
+        "audio.clarify_timeout_s; desktop.language (en|ru|es|de|fr|it|pt|uk|tr|zh|ja|ko|bg or empty for system language); "
         "desktop.pause_hotkey; desktop.indicator_width; "
-        "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out). "
+        "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out); "
+        "mcp.path (JSON store of MCP servers); mcp.timeout_s; mcp.startup_timeout_s; mcp.trust_ttl_hours; "
+        "mcp.trust_timeout_s; mcp.max_output_chars. Use the mcp tool to manage/check/connect/call MCP servers. "
         "Changes are saved to config.toml and take effect automatically after the current reply."
     )
     parameters = {

@@ -136,6 +136,12 @@ def test_logs_tool_reads_bounded_tail(tmp_path: Path, monkeypatch):
     assert "line-0\n" not in result.text and "line-14" not in result.text
 
 
+def test_logs_tool_uses_5000_char_cap_by_default(tmp_path: Path):
+    from mydive.tools import logs as logs_mod
+
+    assert logs_mod.LOG_TOOL_MAX_CHARS == 5000
+
+
 def test_logs_tool_output_is_char_bounded(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("mydive.tools.logs.LOG_TOOL_MAX_CHARS", 500)
     log_dir = tmp_path / "logs"

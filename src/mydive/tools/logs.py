@@ -9,7 +9,7 @@ from ..log_files import tail_lines
 from .base import Tool, ToolResult
 
 LOG_TOOL_MAX_LINES = 5000
-LOG_TOOL_MAX_CHARS = 12000
+LOG_TOOL_MAX_CHARS = 5000
 
 _LOG_FILES = {
     "activity": "activity.log",

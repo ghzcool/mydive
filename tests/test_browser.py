@@ -531,6 +531,15 @@ class _TabsBridge:
                 item["active"] = str(item["id"]) == str(params.get("tab_id"))
             active = next((t for t in self.tabs if t["active"]), None)
             return {"tab": dict(active) if active else None}
+        if action == "tabs_update":
+            tab = next((t for t in self.tabs if str(t["id"]) == str(params.get("tab_id"))), None)
+            if tab is not None:
+                tab["url"] = params.get("url", tab.get("url", ""))
+                tab["title"] = "Updated"
+                if params.get("active"):
+                    for item in self.tabs:
+                        item["active"] = item is tab
+            return {"tab": dict(tab) if tab else None}
         if action == "tabs_close":
             self.tabs = [t for t in self.tabs if str(t["id"]) != str(params.get("tab_id"))]
             return {"closed": params.get("tab_id")}
@@ -561,5 +570,70 @@ def test_browser_user_tabs_management_pdf_and_batch(tmp_path: Path):
     assert not pdf.is_error and pdf_path.is_file() and pdf_path.read_bytes().startswith(b"%PDF")
     batch = tool.run(action="batch_text", target="user", urls=["example.com/x", "example.com/y"], close_tabs=True)
     assert not batch.is_error and "Body" in batch.text and "errors=0" in batch.text
+    batch_creates = [p for a, p in bridge.commands if a == "tabs_create" and str(p.get("url", "")).startswith("https://example.com/x")]
+    assert len(batch_creates) == 1
+    batch_tab_id = bridge.tabs[-1]["id"] if bridge.tabs else None
+    assert any(a == "tabs_update" for a, _ in bridge.commands)
     closed = tool.run(action="tabs", target="user", tab_action="close", tab_id=12)
     assert not closed.is_error and any(a == "tabs_close" and p.get("tab_id") == 12 for a, p in bridge.commands)
+    # batch_text closes its single scratch tab when close_tabs is omitted (default true)
+    before = len(bridge.commands)
+    batch2 = tool.run(action="batch_text", target="user", urls=["example.com/z", "example.com/w"])
+    assert not batch2.is_error and "errors=0" in batch2.text
+    new_cmds = bridge.commands[before:]
+    created = [p for a, p in new_cmds if a == "tabs_create"]
+    closed_ids = [str(p.get("tab_id")) for a, p in new_cmds if a == "tabs_close"]
+    assert len(created) == 1 and str(created[0].get("url", "")).startswith("https://example.com/z")
+    # batch2 closes the single tab it opened
+    assert len([a for a, _ in new_cmds if a == "tabs_update"]) == 1
+    assert closed_ids, "batch_text must close its scratch tab by default"
+
+
+def test_browser_user_open_reuses_active_tab_by_default(tmp_path: Path):
+    bridge = _TabsBridge()
+    tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "profile", "_bridge": bridge})
+    result = tool.run(action="open", target="user", url="example.com/new")
+    assert not result.is_error
+    assert not any(a == "tabs_create" for a, _ in bridge.commands)
+    assert any(a == "tabs_update" and p.get("tab_id") == 11 for a, p in bridge.commands)
+    bridge.commands.clear()
+    visible = tool.run(action="open_visible", url="example.com/visible")
+    assert not visible.is_error
+    assert any(a == "tabs_create" for a, _ in bridge.commands)
+
+
+def test_browser_own_profile_lock_falls_back_to_isolated_temp_profile(tmp_path: Path, monkeypatch):
+    tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "locked-profile", "headless": True})
+    profile = tmp_path / "locked-profile"
+    profile.mkdir()
+    calls: list[str] = []
+
+    class FakeContext:
+        def __init__(self, path):
+            self.pages = [FakePage()]
+            self.closed = False
+            self.path = path
+        def new_page(self):
+            page = FakePage()
+            self.pages.append(page)
+            return page
+        def close(self):
+            self.closed = True
+            self.pages = []
+
+    def fake_launch(path):
+        calls.append(str(path))
+        if Path(path) == profile:
+            raise RuntimeError("TargetClosedError: profile locked")
+        return FakeContext(path)
+
+    tool._launch_persistent = fake_launch  # type: ignore[method-assign]
+    page = tool._ensure_page()
+    assert page is not None
+    assert len(calls) == 2
+    assert Path(calls[0]) == profile and Path(calls[1]) != profile
+    assert tool._temp_profile_dir is not None and tool._temp_profile_dir.is_dir()
+    temp_dir = tool._temp_profile_dir
+    tool.close()
+    assert tool._context is None
+    assert not temp_dir.exists()

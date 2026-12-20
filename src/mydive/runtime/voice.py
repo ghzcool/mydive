@@ -1780,6 +1780,7 @@ def build_voice_assistant(
     overlay: Any = None,
     child_manager: Any = None,
     webui_server: Any = None,
+    mcp_manager: Any = None,
     emergency_callback: Callable[[str], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
@@ -1930,6 +1931,7 @@ def build_voice_assistant(
         overlay=overlay,
         child_manager=child_manager,
         webui_server=webui_server,
+        mcp_manager=mcp_manager,
         emergency_callback=emergency_callback,
         state_provider=state_provider,
     )

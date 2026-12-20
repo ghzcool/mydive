@@ -649,3 +649,90 @@ def test_overlay_transparent_background_and_zero_padding(qapp, tmp_path: Path):
         assert restored_win.padding() == 4 and restored_win.show_grip() is True
     finally:
         restored.close_all()
+
+
+def test_overlay_default_padding_is_4(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(kind="text", text="hello", width=240)
+        assert info["padding"] == 4
+        window = manager._blocks[info["id"]]
+        assert window.padding() == 4
+        assert window._view.document().documentMargin() == 4
+    finally:
+        manager.close_all()
+
+
+def test_overlay_update_preserves_user_geometry_and_clears_anchor(qapp, tmp_path: Path):
+    from mydive.desktop.overlay import OverlayManager
+
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(
+            kind="text",
+            block_id="hint",
+            text="old",
+            x=100,
+            y=100,
+            width=300,
+            height=160,
+            anchor="top-right",
+            monitor=1,
+            margin=20,
+            auto_height=False,
+        )
+        assert info["anchor"] == "top-right"
+        window = manager._blocks["hint"]
+        # Simulate the user dragging/resizing the block (physical screen pixels).
+        manager._set_physical_geometry(window, 40, 50, 260, 130)
+        window._last_interaction_moved = True
+        window.geometry_changed.emit()
+        qapp.processEvents()
+        assert window.anchor() == ""
+        updated = manager.update(block_id="hint", html="<b>new content</b>")
+        assert (updated["x"], updated["y"], updated["width"], updated["height"]) == (40, 50, 260, 130)
+        assert updated["anchor"] == ""
+        # Further content-only updates keep the user's geometry too.
+        updated2 = manager.update(block_id="hint", text="newer")
+        assert (updated2["x"], updated2["y"], updated2["width"], updated2["height"]) == (40, 50, 260, 130)
+    finally:
+        manager.close_all()
+
+
+def test_overlay_web_block_falls_back_to_static_html_without_webengine(qapp, tmp_path: Path, monkeypatch):
+    from mydive.desktop import overlay as overlay_mod
+    from mydive.desktop.overlay import OverlayManager
+
+    page1 = tmp_path / "one.html"
+    page2 = tmp_path / "two.html"
+    page1.write_text("<html><body><h1>Fallback One</h1></body></html>", encoding="utf-8")
+    page2.write_text("<html><body><h1>Fallback Two</h1></body></html>", encoding="utf-8")
+
+    def fake_web_view(self):
+        self._web_fallback = True
+        self._web_error = "QtWebEngine недоступен (тест)"
+        return None
+
+    monkeypatch.setattr(overlay_mod.OverlayWindow, "_ensure_web_view", fake_web_view)
+    manager = OverlayManager(root=tmp_path)
+    try:
+        info = manager.show(kind="web", block_id="site", url=str(page1), width=320, height=200)
+        qapp.processEvents()
+        window = manager._blocks["site"]
+        assert window._web_fallback is True
+        assert "недоступен" in info["web_error"]
+        assert window.kind == "web"
+        assert "Fallback One" in window._view.toPlainText()
+        nav = manager.web_control(block_id="site", web_action="navigate", url=str(page2))
+        assert nav["web_action"] == "navigate"
+        assert "Fallback Two" in window._view.toPlainText()
+        try:
+            manager.web_control(block_id="site", web_action="run_js", script="1+1")
+        except RuntimeError as exc:
+            assert "QtWebEngine" in str(exc)
+        else:
+            raise AssertionError("run_js must fail clearly in static fallback mode")
+    finally:
+        manager.close_all()

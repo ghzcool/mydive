@@ -33,12 +33,14 @@ class AssistantService:
         overlay: Any = None,
         child_manager: Any = None,
         webui_server: Any = None,
+        mcp_manager: Any = None,
         on_emergency: Callable[[str], None] | None = None,
     ):
         self.cfg = cfg
         self.overlay = overlay
         self.child_manager = child_manager
         self.webui_server = webui_server
+        self.mcp_manager = mcp_manager
         self.on_emergency = on_emergency
         self.on_state = on_state
         self.on_transcript = on_transcript
@@ -157,6 +159,8 @@ class AssistantService:
                 factory_kwargs["child_manager"] = self.child_manager
             if self.webui_server is not None:
                 factory_kwargs["webui_server"] = self.webui_server
+            if self.mcp_manager is not None:
+                factory_kwargs["mcp_manager"] = self.mcp_manager
             factory_kwargs["emergency_callback"] = self._handle_emergency
             try:
                 assistant = self._factory(self.cfg, **factory_kwargs)
