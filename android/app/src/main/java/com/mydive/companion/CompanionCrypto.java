@@ -140,7 +140,8 @@ public final class CompanionCrypto {
             throw new AuthException("missing payload");
         }
         String kind = response ? "resp" : "req";
-        byte[] key = deriveKey(secret, response);
+        // deriveKey's boolean means "request"; a response must use the response key.
+        byte[] key = deriveKey(secret, !response);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
         cipher.updateAAD(aad(kind, version, ts, nonceText));
