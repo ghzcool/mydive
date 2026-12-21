@@ -223,7 +223,7 @@ Run a terminal command in PowerShell (default) or cmd.exe, foreground or as a ba
 Delegate coding work to OpenCode CLI (`opencode run --format json`).
 
 - Args: `action` (`run`, `start`, `status`, `result`, `sessions`), `prompt`, `project_dir`, `session_id`, `new_session`, `continue_last`, `timeout_s`, `job_id`.
-- Missing project directories are created under `tools.opencode.projects_root`; sessions are stored per project in `.mydive/opencode_sessions.json` and reused automatically; background jobs notify via runtime callback (printed and spoken in voice mode).
+- Missing project directories are created under `tools.opencode.projects_root`; sessions are stored per project in `.mydive/opencode_sessions.json` and reused automatically; background jobs notify via runtime callback (printed and spoken in voice mode). On Windows, `.cmd`/`.bat`/`.ps1` CLI shims (such as npm's `opencode.cmd`) are resolved to the real executable referenced inside the shim before launching, preventing cmd.exe from truncating multi-line prompts at newlines or expanding `%VAR%`/`&` metacharacters.
 
 ### `mcp`
 Work with MCP (Model Context Protocol) servers and everything they expose: install/manage servers with mandatory trust checks and explicit confirmation, then call their tools, resources and prompts.

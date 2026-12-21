@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -176,8 +177,49 @@ class OpenCodeManager:
     def _resolve_bin(self) -> str:
         resolved = shutil.which(self.opencode_bin)
         if not resolved:
-            raise RuntimeError(f"OpenCode CLI not found on PATH: {self.opencode_bin}")
+            explicit = Path(self.opencode_bin).expanduser()
+            if explicit.is_file():
+                resolved = str(explicit)
+            else:
+                raise RuntimeError(f"OpenCode CLI not found on PATH: {self.opencode_bin}")
+        path = Path(resolved)
+        # Windows npm/pip shims are .cmd wrappers executed through cmd.exe, which
+        # truncates arguments at embedded newlines and expands %/% variables. Resolve
+        # the real executable when the wrapper points to one.
+        if os.name == "nt" and path.suffix.lower() in {".cmd", ".bat", ".ps1"}:
+            real = self._resolve_windows_shim(path)
+            if real is not None:
+                return str(real)
         return resolved
+
+    @staticmethod
+    def _resolve_windows_shim(shim: Path) -> Path | None:
+        """Find the real .exe referenced by a cmd/bat/ps1 CLI wrapper."""
+        try:
+            text = shim.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        base = shim.parent
+        pattern = re.compile(r'"[^"\r\n]+\.exe"|[^\s"<>|&]+\.exe', re.IGNORECASE)
+        for match in pattern.finditer(text):
+            raw = match.group(0).strip('"')
+            relative = False
+            for token in ("%~dp0\\", "%~dp0/", "%dp0%\\", "%dp0%/", "%~dp0", "%dp0%"):
+                if raw.lower().startswith(token.lower()):
+                    raw = raw[len(token) :]
+                    relative = True
+                    break
+            expanded = os.path.expandvars(raw.replace("/", os.sep))
+            candidate = Path(expanded)
+            if relative or not candidate.is_absolute():
+                candidate = base / str(candidate).lstrip("\\/")
+            try:
+                candidate = candidate.resolve()
+            except OSError:
+                pass
+            if candidate.is_file():
+                return candidate
+        return None
 
     def build_command(
         self,

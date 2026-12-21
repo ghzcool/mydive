@@ -792,7 +792,7 @@ wheels = [
 
 [[package]]
 name = "mydive"
-version = "0.1.38"
+version = "0.1.39"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

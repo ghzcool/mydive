@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -101,6 +102,29 @@ def test_manager_run_builds_command_and_reuses_session(tmp_path):
     manager.run("continue", "another-app", continue_last=True)
     cmd4 = calls[3]["cmd"]
     assert "-c" in cmd4 and "-s" not in cmd4
+
+
+def test_windows_cmd_shim_resolves_to_real_exe_and_keeps_multiline_prompt(tmp_path):
+    import os
+
+    if os.name != "nt":
+        return
+    exe = tmp_path / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ" + b"0" * 64)
+    shim = tmp_path / "opencode.cmd"
+    shim.write_text(
+        "@ECHO off\r\n"
+        "SET dp0=%~dp0\r\n"
+        '"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe" %*\r\n',
+        encoding="ascii",
+    )
+    manager = OpenCodeManager(root=tmp_path, opencode_bin=str(shim))
+    assert Path(manager._resolve_bin()).resolve() == exe.resolve()
+    prompt = "line 1\nline 2 with %PATH% & quotes \"x\"\nline 3"
+    cmd = manager.build_command(prompt)
+    assert cmd[0] == str(exe.resolve())
+    assert cmd[-1] == prompt
 
 
 def test_manager_run_error_and_timeout(tmp_path):
