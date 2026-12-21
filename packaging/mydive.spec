@@ -20,6 +20,35 @@ hiddenimports = collect_submodules("mydive") + [
     "greenlet",
     "pyee",
     "psutil",
+    # Stdlib modules imported dynamically by the external optional imagegen runtime
+    # (torch/diffusers/transformers) loaded from imagegen-site. PyInstaller only
+    # bundles stdlib modules it can see from static analysis, so include these
+    # explicitly (timeit is imported by torch._strobelight.cli_function_profiler).
+    "timeit",
+    "pickletools",
+    "pstats",
+    "cProfile",
+    "filecmp",
+    "doctest",
+    "unittest",
+    "decimal",
+    "numbers",
+    "fractions",
+    "statistics",
+    "binascii",
+    "cmath",
+    "mmap",
+    "select",
+    "array",
+    "struct",
+    "itertools",
+    "zlib",
+    "gzip",
+    "bz2",
+    "lzma",
+    "sqlite3",
+    "ctypes",
+    "ctypes.util",
 ]
 
 # Packages imported lazily by MyDive modules or loaded dynamically at runtime.

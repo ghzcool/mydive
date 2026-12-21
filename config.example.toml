@@ -182,6 +182,16 @@ max_pixels = 262144            # max total pixels (512x512) per image; other asp
 [images.zimage]
 model_profile = "q4_k_s"       # q3_k_s (~6.0 GB) | q4_k_s (recommended ~7.4 GB) | q4_k_m (~7.8 GB)
 models_dir = "models"          # downloaded on demand from Hugging Face into the main models folder (same as Vosk/Piper/Whisper)
+backend = "auto"               # auto (in-process diffusers, else local sd-server) | diffusers | sd_server
+runtime_dir = ""               # folder with sd-server.exe/server.bat for local sd-server fallback; empty = auto-detect sdcpp/
+server_port = 4321             # local sd-server HTTP port (0 = free port)
+server_start_timeout_s = 360   # wait up to 6 minutes for sd-server readiness after launch
+generation_timeout_s = 600     # sd-server txt2img request timeout
+sampling_method = "res_multistep"
+scheduler = "simple"
+rng = "cuda"
+sampler_rng = "cuda"
+threads = 0
 device = "auto"                # auto (CUDA if available else CPU) | cuda | cuda:0 | cpu
 dtype = "auto"                 # auto | bfloat16 | float16 | float32
 offload_to_cpu = true          # offload model parts to CPU RAM when running on CUDA
