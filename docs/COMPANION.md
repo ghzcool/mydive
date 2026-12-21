@@ -13,7 +13,7 @@ The Android companion app (`android/`, package `com.mydive.companion`, Java, min
 ## Desktop integration
 
 - `src/mydive/companion/service.py` (`CompanionService`) owns the desktop identity, local encrypted RPC server, optional tunnel, event hub and callback wiring. `DesktopController` creates it at startup, publishes state/context/progress/wait progress/transcript/answer/notifications/errors/child sessions/speech events, and stops or reloads it when settings change or the app exits.
-- Tray/indicator menu action «Подключить телефон…» opens `desktop/companion_ui.py` (`CompanionPairDialog`), which shows a QR code for the current HTTPS public URL, pairing URI, desktop name/id/key version, tunnel progress/error, connection state, «Копировать URI», «Повторить туннель» and «Новый ключ» (key rotation invalidates old QR codes).
+- Tray/indicator menu action «Подключить телефон…» opens the top-level `CompanionPairDialog` (`desktop/companion_ui.py`; parent `None` because `DesktopController` is a `QObject`, not a `QWidget`), which shows a QR code for the current HTTPS public URL, pairing URI, desktop name/id/key version, tunnel progress/error, connection state, «Копировать URI», «Повторить туннель» and «Новый ключ» (key rotation invalidates old QR codes).
 - `runtime/voice.py` adds `VoiceAssistant.transcribe_remote_audio(wav_bytes)` (active STT, max 60 s, wake-prefix stripped) and `on_speech_event` streaming hooks around normal and interruptible speech playback.
 
 ## Pairing and transport security

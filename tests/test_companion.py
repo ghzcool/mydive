@@ -648,6 +648,38 @@ def test_companion_pair_dialog_shows_qr_and_rotates_key(monkeypatch, tmp_path: P
         app.processEvents()
 
 
+def test_open_companion_dialog_does_not_pass_controller_as_qdialog_parent(monkeypatch):
+    from types import SimpleNamespace
+
+    from mydive.desktop import app as app_module
+
+    seen: list[Any] = []
+
+    class FakeDialog:
+        def __init__(self, service, parent=None):
+            seen.append(parent)
+            if parent is not None:
+                raise TypeError("DesktopController is not a QWidget")
+
+        def setWindowIcon(self, icon):
+            return None
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(app_module, "CompanionPairDialog", FakeDialog)
+    controller = SimpleNamespace(
+        _companion_dialog=None,
+        companion=object(),
+        indicator=SimpleNamespace(state=lambda: "waiting_wake"),
+        _icon=lambda state: None,
+        activity=SimpleNamespace(add=lambda line: None),
+    )
+    app_module.DesktopController.open_companion_dialog(controller)
+    assert seen == [None]
+    assert controller._companion_dialog is None
+
+
 def test_assistant_service_forwards_speech_callback_only_when_set(tmp_path: Path):
     from mydive.desktop.service import AssistantService
 

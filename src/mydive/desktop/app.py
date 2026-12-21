@@ -1592,7 +1592,9 @@ class DesktopController(QObject):
             self._companion_dialog.raise_()
             self._companion_dialog.activateWindow()
             return
-        dialog = CompanionPairDialog(self.companion, self)
+        # DesktopController is a QObject, not a QWidget; passing it as a QDialog
+        # parent raises TypeError in PySide6. Use a top-level dialog instead.
+        dialog = CompanionPairDialog(self.companion)
         dialog.setWindowIcon(self._icon(self.indicator.state()))
         self._companion_dialog = dialog
         try:
