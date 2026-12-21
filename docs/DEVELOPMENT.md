@@ -121,6 +121,15 @@ git push origin main
 
 Never commit `.env`, `config.local.toml`, `models/`, `.venv/`, logs or generated audio/images. If a secret is accidentally staged, remove it before committing and rotate the key.
 
+## Versioning
+
+Starting with the release after `v0.1.39`, versions follow semantic versioning `MAJOR.MINOR.PATCH`:
+
+- `MAJOR` increases for incompatible changes (for example, an older companion client stops working with the new desktop protocol).
+- `MINOR` increases for new backward-compatible features.
+- `PATCH` increases for backward-compatible bug fixes.
+- Whenever a higher digit increases, reset all lower digits to `0` (e.g. `0.1.39` -> `0.1.40` for a bug fix, `0.2.0` for a new feature, `1.0.0` for a breaking change).
+
 ## Live credentials (local only)
 
 Create `.env` in the repository root (untracked):

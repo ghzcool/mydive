@@ -33,6 +33,12 @@ Do not rely on memory of an earlier session: the files in `docs/` are the source
 - A stage is not finished until it is committed and pushed.
 - Never commit generated artifacts, logs, downloaded models, virtual environments, or secrets.
 
+## Versioning
+
+- Release versions follow semantic versioning `MAJOR.MINOR.PATCH`: bump `MAJOR` for incompatible changes (for example, an old companion client can no longer connect), `MINOR` for new backward-compatible features, and `PATCH` for backward-compatible bug fixes.
+- When a higher digit increases, reset all lower digits to `0` (for example `0.1.39` -> `0.2.0` for a feature or `1.0.0` for a breaking change; a bug fix goes to `0.1.40`).
+- This rule applies starting with the next release after `v0.1.39`; keep releases, tags, installers, APKs, README and `docs/INSTALLER.md` in sync.
+
 ## Secrets
 
 - **Never commit API keys, tokens, passwords or any other secrets.** They live only in the untracked `.env` file (or the user's environment).
