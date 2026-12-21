@@ -53,6 +53,7 @@ class IndicatorWindow(QWidget):
         self._actions_used: int | None = None
         self._actions_total: int | None = None
         self._wait_progress: float | None = None
+        self._input_level: float | None = None
         self._notice: str = ""
         self._phase = 0.0
         self._opacity_level = DEFAULT_INDICATOR_OPACITY
@@ -234,6 +235,23 @@ class IndicatorWindow(QWidget):
         self._wait_progress = max(0.0, min(1.0, value))
         self.update()
 
+    def input_level(self) -> float | None:
+        return self._input_level
+
+    def set_input_level(self, level: float | None) -> None:
+        """Show microphone input volume (0..1) while recording; None hides the meter."""
+        if level is None:
+            if self._input_level is not None:
+                self._input_level = None
+                self.update()
+            return
+        try:
+            value = max(0.0, min(1.0, float(level)))
+        except (TypeError, ValueError):
+            value = 0.0
+        self._input_level = value
+        self.update()
+
     def set_wake_phrase(self, phrase: str | None) -> None:
         from .state import wake_display_name
 
@@ -254,6 +272,7 @@ class IndicatorWindow(QWidget):
         self._detail = detail or ""
         if state != "listening":
             self._wait_progress = None
+            self._input_level = None
         if state != "waiting_wake":
             self._notice = ""
         info = state_info(state)
@@ -357,10 +376,43 @@ class IndicatorWindow(QWidget):
         painter.setBrush(QColor("#FFFFFF"))
         center = stop_rect.center()
         painter.drawRoundedRect(QRectF(center.x() - 3.8, center.y() - 3.8, 7.6, 7.6), 1.5, 1.5)
+        if self._input_level is not None:
+            meter_w = 25.6
+            meter_right = badge_left_limit - 4.0
+            meter_left = meter_right - meter_w
+            level_color = (
+                QColor("#2ecc71")
+                if self._input_level < 0.65
+                else QColor("#f39c12")
+                if self._input_level < 0.85
+                else QColor("#e74c3c")
+            )
+            for index, factor in enumerate((0.45, 0.75, 1.0, 0.75, 0.45)):
+                full_h = 18.0 * factor
+                bar_x_pos = meter_left + index * 5.2
+                bar_top = cy - full_h / 2.0
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 40))
+                painter.drawRoundedRect(QRectF(bar_x_pos, bar_top, 3.2, full_h), 1.6, 1.6)
+                fill_h = max(1.6, full_h * max(0.0, min(1.0, self._input_level)))
+                painter.setBrush(level_color)
+                painter.drawRoundedRect(
+                    QRectF(bar_x_pos, bar_top + full_h - fill_h, 3.2, fill_h),
+                    1.6,
+                    1.6,
+                )
+            text_right_limit = meter_left - 4.0
+        else:
+            text_right_limit = badge_left_limit
         painter.setFont(font)
         painter.setPen(QColor("#F3F6FA"))
         text_left = 37.0
-        text_rect = QRectF(text_left, -3.0, max(10.0, badge_left_limit - text_left), float(self.height()) - 3.0)
+        text_rect = QRectF(
+            text_left,
+            -3.0,
+            max(10.0, text_right_limit - text_left),
+            float(self.height()) - 3.0,
+        )
         metrics = QFontMetrics(font)
         elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(max(10.0, text_rect.width())))
         painter.drawText(

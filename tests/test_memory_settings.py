@@ -345,13 +345,22 @@ def test_settings_tool_get_and_set(tmp_path: Path, monkeypatch):
         },
     )
     assert "tts.macvox.voice = 'bob'" in result.text
-    assert changed and changed[-1] == ["tts.macvox.voice", "audio.silence_ms", "wake.vosk.phrase", "tts.piper.voice", "llm.compact_at_ratio"]
+    assert "wake.vosk.aliases = Джарвис" in result.text
+    assert changed and changed[-1] == [
+        "tts.macvox.voice",
+        "audio.silence_ms",
+        "wake.vosk.phrase",
+        "tts.piper.voice",
+        "llm.compact_at_ratio",
+        "wake.vosk.aliases",
+    ]
     from mydive.config import Config
 
     cfg = Config.load(config_path)
     assert cfg.get("tts.macvox.voice") == "bob"
     assert cfg.get("audio.silence_ms") == 1500
     assert cfg.get("wake.vosk.phrase") == "Джарвис"
+    assert cfg.get("wake.vosk.aliases") == ["Джарвис"]
     assert cfg.get("tts.piper.voice") == "ru_RU-dmitri-medium"
     assert cfg.get("llm.compact_at_ratio") == pytest.approx(0.8)
     # Switch active TTS provider and verify alias resolution for voice.
@@ -380,6 +389,13 @@ def test_settings_tool_validation(tmp_path: Path):
     from mydive.config import Config
 
     assert Config.load(config_path).get("voice.speak_replies") is False
+
+    # Changing only the phrase replaces the old phrase alias and keeps custom ones.
+    tool.run(action="set", path="wake.aliases", value="компьютер, алиса")
+    tool.run(action="set", path="wake.phrase", value="пятница")
+    cfg = Config.load(config_path)
+    assert cfg.get("wake.vosk.phrase") == "пятница"
+    assert cfg.get("wake.vosk.aliases") == ["пятница", "алиса"]
 
 
 # --- piper TTS ----------------------------------------------------------

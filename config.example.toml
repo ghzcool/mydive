@@ -13,6 +13,17 @@ compact_keep_turns = 2          # number of recent user turns kept verbatim afte
 path = ".mydive/memory.md"      # persistent memory (untracked), injected into the system prompt
 pages_dir = ".mydive/memory_pages"  # thematic memory pages kept outside the prompt (index injected, content read on demand)
 
+[companion]
+enabled = true                 # Android companion encrypted RPC + pairing QR
+host = "127.0.0.1"             # local bind address (exposed via HTTPS tunnel)
+port = 39400                   # local encrypted RPC port (falls back to a free port if busy)
+public_url = ""                # stable public HTTPS URL (reverse proxy/named tunnel); empty = automatic Cloudflare quick tunnel
+tunnel = "cloudflare"          # cloudflare (auto-download/run cloudflared quick tunnel) | none
+cloudflared_path = ""          # explicit cloudflared.exe; empty = auto-download to .mydive/bin
+name = ""                      # desktop name shown in the phone app; empty = computer name
+path = ".mydive/companion.json" # pairing identity/key store (untracked; never commit)
+max_events = 150               # bounded event history for long-polling phone clients
+
 [skills]
 path = ".mydive/skills.md"      # auto-learned general reusable skills (untracked), injected into the prompt
 auto_learn = true               # automatically extract abstract reusable skills after tool-based tasks
@@ -182,16 +193,6 @@ max_pixels = 262144            # max total pixels (512x512) per image; other asp
 [images.zimage]
 model_profile = "q4_k_s"       # q3_k_s (~6.0 GB) | q4_k_s (recommended ~7.4 GB) | q4_k_m (~7.8 GB)
 models_dir = "models"          # downloaded on demand from Hugging Face into the main models folder (same as Vosk/Piper/Whisper)
-backend = "auto"               # auto (in-process diffusers, else local sd-server) | diffusers | sd_server
-runtime_dir = ""               # folder with sd-server.exe/server.bat for local sd-server fallback; empty = auto-detect sdcpp/
-server_port = 4321             # local sd-server HTTP port (0 = free port)
-server_start_timeout_s = 360   # wait up to 6 minutes for sd-server readiness after launch
-generation_timeout_s = 600     # sd-server txt2img request timeout
-sampling_method = "res_multistep"
-scheduler = "simple"
-rng = "cuda"
-sampler_rng = "cuda"
-threads = 0
 device = "auto"                # auto (CUDA if available else CPU) | cuda | cuda:0 | cpu
 dtype = "auto"                 # auto | bfloat16 | float16 | float32
 offload_to_cpu = true          # offload model parts to CPU RAM when running on CUDA

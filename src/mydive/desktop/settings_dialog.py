@@ -2216,7 +2216,14 @@ class SettingsDialog(QDialog):
         self._wake_phrase = self._line(self._val("wake", "vosk", "phrase"))
         self._wake_phrase.setPlaceholderText("например: алиса")
         aliases = self._val("wake", "vosk", "aliases")
-        aliases_text = ", ".join(str(a) for a in aliases) if isinstance(aliases, (list, tuple)) else str(aliases or "")
+        if isinstance(aliases, (list, tuple)):
+            initial_aliases = [str(a).strip() for a in aliases if str(a).strip()]
+            aliases_text = ", ".join(initial_aliases)
+        else:
+            aliases_text = str(aliases or "")
+            initial_aliases = [a.strip() for a in aliases_text.split(",") if a.strip()]
+        self._initial_wake_phrase = str(self._val("wake", "vosk", "phrase") or "").strip()
+        self._initial_wake_aliases = initial_aliases
         self._wake_aliases = self._line(aliases_text)
         self._wake_aliases.setPlaceholderText("дополнительные варианты, через запятую")
         self._wake_model_path = self._editable_combo(
@@ -2619,10 +2626,23 @@ class SettingsDialog(QDialog):
         }
         updates["sync"] = sync_section
 
+        phrase = self._wake_phrase.text().strip()
         aliases = [a.strip() for a in self._wake_aliases.text().split(",") if a.strip()]
+        old_phrase = str(getattr(self, "_initial_wake_phrase", "") or "").strip()
+        old_aliases = list(getattr(self, "_initial_wake_aliases", []) or [])
+        if phrase and old_phrase and phrase.lower() != old_phrase.lower() and old_aliases:
+            if [a.lower() for a in aliases] == [a.lower() for a in old_aliases]:
+                replaced: list[str] = []
+                for alias in old_aliases:
+                    target = phrase if alias.lower() == old_phrase.lower() else alias
+                    if target.lower() not in [item.lower() for item in replaced]:
+                        replaced.append(target)
+                if phrase.lower() not in [item.lower() for item in replaced]:
+                    replaced.insert(0, phrase)
+                aliases = replaced
         updates["wake"] = {
             "vosk": {
-                "phrase": self._wake_phrase.text().strip(),
+                "phrase": phrase,
                 "aliases": aliases,
                 "model_path": self._text_of(self._wake_model_path),
             }

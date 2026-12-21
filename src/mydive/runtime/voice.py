@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 from ..agent import TaskCancelled, is_silent_child_report_answer
@@ -14,7 +15,7 @@ from ..app import build_agent
 from ..audio.capture import Microphone
 from ..audio.player import AudioPlayer
 from ..audio.vad import Endpointer
-from ..audio.wav import pcm16_to_float32
+from ..audio.wav import AudioClip, pcm16_to_float32
 from ..config import Config
 from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
@@ -278,6 +279,8 @@ class VoiceAssistant:
         chunk_first_max_chars: int = 90,
         chunk_max_chars: int = 220,
         emergency_callback: Callable[[str], None] | None = None,
+        on_speech_event: Callable[[dict[str, Any]], None] | None = None,
+        on_mic_level: Callable[[float | None], None] | None = None,
     ):
         self.mic = mic
         self.wake = wake
@@ -315,6 +318,9 @@ class VoiceAssistant:
         self._text_commands: list[str] = []
         self._text_commands_lock = threading.Lock()
         self.emergency_callback = emergency_callback
+        self.on_speech_event = on_speech_event
+        self.on_mic_level = on_mic_level
+        self._pending_state: tuple[str, str] | None = None
         self._current_tool_name = ""
         self._last_activity_message = ""
         self._state_name = "idle"
@@ -424,8 +430,18 @@ class VoiceAssistant:
         with self._stt_lock:
             return self.stt.transcribe(clip, language=self.language).strip()
 
+    def transcribe_remote_audio(self, wav_bytes: bytes) -> str:
+        """Transcribe a WAV command uploaded by the paired phone using the active STT."""
+        clip = AudioClip.from_wav_bytes(wav_bytes)
+        if clip.duration_s <= 0:
+            return ""
+        if clip.duration_s > 60.0:
+            raise ValueError("remote audio is too long")
+        text = self._stt_transcribe(clip)
+        return self._strip_wake_prefix(text) or str(text or "").strip()
+
     # --- callbacks ------------------------------------------------------
-    def _set_state(self, state: str, detail: str = "") -> None:
+    def _emit_state_now(self, state: str, detail: str = "") -> None:
         self._state_name = str(state or "")
         if state != "listening":
             self._report_wait(None)
@@ -434,6 +450,28 @@ class VoiceAssistant:
                 self.on_state(state, detail)
             except Exception:  # noqa: BLE001 - UI callbacks must not break audio
                 pass
+
+    def _set_state(self, state: str, detail: str = "") -> None:
+        target = str(state or "")
+        detail_text = str(detail or "")
+        with self._voice_input_lock:
+            if self._voice_input_depth > 0:
+                # While the user is recording/answering, keep the indicator in
+                # "listening" and defer any other state until input ends.
+                if target != "listening":
+                    self._pending_state = (target, detail_text)
+                    return
+                self._pending_state = None
+        self._emit_state_now(target, detail_text)
+
+    def _emit_mic_level(self, level: float | None) -> None:
+        callback = self.on_mic_level
+        if callback is None:
+            return
+        try:
+            callback(level)
+        except Exception:  # noqa: BLE001 - meter callbacks must not break audio
+            pass
 
     def _report_wait(self, progress: float | None) -> None:
         if self.on_wait_progress is None:
@@ -574,6 +612,15 @@ class VoiceAssistant:
             print(f"[speech] skipped ({reason}) owner={owner}: {str(text)[:100]}", flush=True)
             return False
         completed = False
+        utterance_id = uuid.uuid4().hex[:16]
+        chunk_count = len(chunks)
+        self._emit_speech_event(
+            "start",
+            utterance_id=utterance_id,
+            owner=owner,
+            text=text,
+            chunk_count=chunk_count,
+        )
         try:
             if len(chunks) == 1:
                 try:
@@ -584,6 +631,15 @@ class VoiceAssistant:
                         begin = getattr(self.player, "begin", None)
                         if callable(begin):
                             begin()
+                        self._emit_speech_event(
+                            "chunk",
+                            utterance_id=utterance_id,
+                            owner=owner,
+                            text=text,
+                            chunk_index=0,
+                            chunk_count=1,
+                            wav=wav,
+                        )
                         coordinator.mark_playing(lease, duration_s=wav_duration_s(wav))
                         self.player.play_wav_bytes(wav)
                     completed = not (cancel_event is not None and cancel_event.is_set())
@@ -593,6 +649,7 @@ class VoiceAssistant:
                     return False
             synth_cancel = threading.Event()
             result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
+            chunk_index = 0
             try:
                 with self._speak_lock:
                     begin = getattr(self.player, "begin", None)
@@ -611,6 +668,16 @@ class VoiceAssistant:
                             break
                         if cancel_event is not None and cancel_event.is_set():
                             break
+                        self._emit_speech_event(
+                            "chunk",
+                            utterance_id=utterance_id,
+                            owner=owner,
+                            text=text,
+                            chunk_index=chunk_index,
+                            chunk_count=chunk_count,
+                            wav=item,
+                        )
+                        chunk_index += 1
                         # play_wav_bytes blocks until this chunk has finished playing,
                         # so the next chunk never overlaps the current one.
                         coordinator.mark_playing(lease, duration_s=wav_duration_s(item))
@@ -625,6 +692,7 @@ class VoiceAssistant:
                 if synth_thread.is_alive():
                     synth_thread.join(timeout=0.2)
         finally:
+            self._emit_speech_event("end", utterance_id=utterance_id, owner=owner, text=text)
             coordinator.release(lease, completed=completed)
 
     def _handle_emergency_command(self, action: str) -> None:
@@ -983,6 +1051,7 @@ class VoiceAssistant:
                 stop()
         except Exception:  # noqa: BLE001
             pass
+        self._emit_speech_event("stop", utterance_id="", owner="voice")
 
     @staticmethod
     def _is_stop_command(text: str) -> bool:
@@ -1039,25 +1108,57 @@ class VoiceAssistant:
         return normalized == "нет" or normalized.startswith("нет ")
 
     def _strip_wake_prefix(self, text: str) -> str:
-        """Remove a leading wake word/alias from a transcript (e.g. 'алиса стоп' -> 'стоп')."""
-        aliases = []
+        """Remove leading single- or multi-word wake aliases from a transcript."""
+        alias_token_lists: list[list[str]] = []
         for alias in getattr(self.wake, "aliases", None) or []:
-            norm = str(alias).strip().lower()
-            if len(norm) >= 3:
-                aliases.append(norm)
-        if not aliases:
-            return str(text or "").strip()
-        tokens = str(text or "").strip().split()
-        while tokens:
-            first = re.sub(r"[^\w]", "", tokens[0].lower())
-            if first and any(first.startswith(alias) or alias.startswith(first) for alias in aliases):
-                tokens.pop(0)
-                continue
-            break
-        return " ".join(tokens).strip()
+            alias_tokens = [
+                re.sub(r"[^\w]", "", part.lower())
+                for part in str(alias).strip().split()
+            ]
+            alias_tokens = [part for part in alias_tokens if part]
+            if alias_tokens and len(" ".join(alias_tokens)) >= 3:
+                alias_token_lists.append(alias_tokens)
+        raw_tokens = str(text or "").strip().split()
+        if not alias_token_lists or not raw_tokens:
+            return " ".join(raw_tokens)
+        tokens = [re.sub(r"[^\w]", "", part.lower()) for part in raw_tokens]
+        consumed = 0
+        while consumed < len(tokens) and tokens[consumed]:
+            matched_span = 0
+            for alias_tokens in alias_token_lists:
+                span = len(alias_tokens)
+                if consumed + span > len(tokens):
+                    continue
+                window = tokens[consumed : consumed + span]
+                if all(
+                    bool(found)
+                    and (
+                        found == expected
+                        or expected.startswith(found)
+                        or found.startswith(expected)
+                    )
+                    for expected, found in zip(alias_tokens, window)
+                ):
+                    matched_span = span
+                    break
+            if not matched_span:
+                break
+            consumed += matched_span
+        return " ".join(raw_tokens[consumed:]).strip()
 
     def _transcribe(self, clip: Any) -> str:
         return self._stt_transcribe(clip)
+
+    def _emit_speech_event(self, action: str, **payload: Any) -> None:
+        callback = self.on_speech_event
+        if callback is None:
+            return
+        event = {"action": str(action or "")}
+        event.update(payload)
+        try:
+            callback(event)
+        except Exception:  # noqa: BLE001 - companion streaming must never break speech
+            pass
 
     def _emit_transcript(self, text: str) -> None:
         if self.on_transcript is not None:
@@ -1093,19 +1194,35 @@ class VoiceAssistant:
             rms = float((pcm * pcm).mean()) ** 0.5
             if rms >= self._rms_threshold:
                 self._last_mic_activity_at = time.monotonic()
+            if self._voice_input_depth > 0:
+                level = 0.0 if rms <= 0.0 else min(1.0, max(0.0, (rms / 0.15) ** 0.6))
+                self._emit_mic_level(level)
         except Exception:  # noqa: BLE001 - energy tracking must never break recording
             pass
 
     def _begin_voice_input(self) -> None:
+        started = False
         with self._voice_input_lock:
             self._voice_input_depth += 1
             self._voice_input_event.set()
+            started = self._voice_input_depth == 1
+        if started:
+            self._emit_mic_level(0.0)
 
     def _end_voice_input(self) -> None:
+        pending: tuple[str, str] | None = None
+        ended = False
         with self._voice_input_lock:
             self._voice_input_depth = max(0, self._voice_input_depth - 1)
             if self._voice_input_depth == 0:
                 self._voice_input_event.clear()
+                ended = True
+                pending = self._pending_state
+                self._pending_state = None
+        if ended:
+            self._emit_mic_level(None)
+            if pending is not None:
+                self._emit_state_now(pending[0], pending[1])
 
     def _wait_for_voice_input_idle(
         self, timeout: float | None = None, quiet_s: float | None = None
@@ -1409,14 +1526,29 @@ class VoiceAssistant:
             print(f"[speech] skipped ({reason}) owner={owner}: {str(text)[:100]}", flush=True)
             return ("finished", None)
         completed = False
+        utterance_id = uuid.uuid4().hex[:16]
+        self._emit_speech_event("start", utterance_id=utterance_id, owner=owner, text=text)
         try:
-            outcome, next_text = self._speak_interruptible_inner(text, lease)
+            outcome, next_text = self._speak_interruptible_inner(
+                text,
+                lease,
+                utterance_id=utterance_id,
+                owner=owner,
+            )
             completed = outcome == "finished"
             return outcome, next_text
         finally:
+            self._emit_speech_event("end", utterance_id=utterance_id, owner=owner, text=text)
             coordinator.release(lease, completed=completed)
 
-    def _speak_interruptible_inner(self, text: str, lease: Any = None) -> tuple[str, str | None]:
+    def _speak_interruptible_inner(
+        self,
+        text: str,
+        lease: Any = None,
+        *,
+        utterance_id: str = "",
+        owner: str = "voice_answer",
+    ) -> tuple[str, str | None]:
         """Play synthesized speech while listening for the wake word (barge-in).
 
         Returns (outcome, transcript):
@@ -1429,6 +1561,7 @@ class VoiceAssistant:
         chunks = self._speech_chunks(text)
         result_queue, synth_thread = self._start_synthesis_worker(chunks, synth_cancel)
         done = threading.Event()
+        chunk_counter = [0]
 
         def play_worker() -> None:
             try:
@@ -1447,6 +1580,17 @@ class VoiceAssistant:
                             break
                         if synth_cancel.is_set():
                             break
+                        chunk_index = chunk_counter[0]
+                        chunk_counter[0] += 1
+                        self._emit_speech_event(
+                            "chunk",
+                            utterance_id=utterance_id,
+                            owner=owner,
+                            text=text,
+                            chunk_index=chunk_index,
+                            chunk_count=len(chunks),
+                            wav=item,
+                        )
                         try:
                             get_speech_coordinator().mark_playing(lease, duration_s=wav_duration_s(item))
                             self.player.play_wav_bytes(item)
@@ -1782,6 +1926,8 @@ def build_voice_assistant(
     webui_server: Any = None,
     mcp_manager: Any = None,
     emergency_callback: Callable[[str], None] | None = None,
+    on_speech_event: Callable[[dict[str, Any]], None] | None = None,
+    on_mic_level: Callable[[float | None], None] | None = None,
 ) -> VoiceAssistant:
     holder: dict[str, VoiceAssistant] = {}
 
@@ -1961,6 +2107,8 @@ def build_voice_assistant(
         progress_delay_s=float(cfg.get("voice.progress_delay_s", 5.0)),
         progress_interval_s=float(cfg.get("voice.progress_interval_s", 8.0)),
         emergency_callback=emergency_callback,
+        on_speech_event=on_speech_event,
+        on_mic_level=on_mic_level,
     )
     holder["assistant"] = assistant
     return assistant

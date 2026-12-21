@@ -130,13 +130,19 @@ def _wait_until(predicate, timeout=3.0):
 def test_service_runs_pause_resume_stop(tmp_path: Path):
     states: list[tuple[str, str]] = []
     factory_calls: list[dict] = []
+    mic_levels: list[float | None] = []
 
     def factory(cfg, **kwargs):
         factory_calls.append(kwargs)
         return FakeAssistant(kwargs["should_continue"], kwargs["on_state"], [])
 
     cfg = Config({}, tmp_path)
-    service = AssistantService(cfg, on_state=lambda s, d="": states.append((s, d)), assistant_factory=factory)
+    service = AssistantService(
+        cfg,
+        on_state=lambda s, d="": states.append((s, d)),
+        on_mic_level=mic_levels.append,
+        assistant_factory=factory,
+    )
     service.start()
     try:
         assert _wait_until(lambda: len(states) >= 2)
@@ -154,6 +160,7 @@ def test_service_runs_pause_resume_stop(tmp_path: Path):
         service.stop()
     assert not service.is_running
     assert factory_calls and callable(factory_calls[0]["should_continue"])
+    assert callable(factory_calls[0]["on_mic_level"])
 
 
 def test_service_start_error_reports_state_and_error(tmp_path: Path):

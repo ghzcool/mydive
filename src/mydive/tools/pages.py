@@ -11,6 +11,8 @@ from ..memory import MemoryStore
 from ..memory_pages import DEFAULT_PAGES_DIR, MemoryPageStore
 from .base import Tool, ToolResult
 
+DEFAULT_LLM_SESSION_ID = "mydive-pages-defrag"
+
 
 class PagesTool(Tool):
     name = "pages"
@@ -78,6 +80,10 @@ class PagesTool(Tool):
         super().__init__(options)
         self._cfg = self.options.get("_cfg")
         self._llm_factory = self.options.get("_llm_factory")
+        self._llm_session_id = (
+            str(self.options.get("_session_id") or DEFAULT_LLM_SESSION_ID).strip()
+            or DEFAULT_LLM_SESSION_ID
+        )
         root = Path(str(self.options.get("_root", "."))).expanduser()
         cfg = self._cfg
         memory_path = str(self.options.get("_memory_path") or "").strip()
@@ -162,6 +168,7 @@ class PagesTool(Tool):
                 {"role": "user", "content": payload},
             ],
             tools=[],
+            session_id=self._llm_session_id,
         )
         content = str(getattr(response, "content", "") or "").strip()
         if content.startswith("```"):

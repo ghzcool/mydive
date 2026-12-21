@@ -87,7 +87,6 @@ def run_selfcheck() -> int:
         "mydive.proc",
         "mydive.images.zimage",
         "mydive.images.zimage_models",
-        "mydive.images.sd_server",
         "mydive.images.openrouter",
         "mydive.tts.openrouter",
         "mydive.wake.vosk_wake",
@@ -104,8 +103,18 @@ def run_selfcheck() -> int:
         "mydive.tts.piper",
         "mydive.memory",
         "mydive.memory_pages",
+        "mydive.companion",
+        "mydive.companion.crypto",
+        "mydive.companion.hub",
+        "mydive.companion.pairing",
+        "mydive.companion.server",
+        "mydive.companion.service",
+        "mydive.companion.tunnel",
         "mydive.tools.memory",
         "mydive.tools.pages",
+        "mydive.desktop.companion_ui",
+        "cryptography",
+        "qrcode",
         "mydive.tools.settings",
         "mydive.sync",
         "mydive.sync.folder",
@@ -182,16 +191,8 @@ def run_selfcheck() -> int:
         from .images.zimage_runtime import runtime_dependency_status
 
         runtime_info = runtime_dependency_status()
-        from .images.sd_server import find_runtime_dir as find_sd_server_runtime
-
-        sd_runtime = find_sd_server_runtime(data_dir)
         if runtime_info["available"]:
             checks["imagegen_runtime"] = "ok (diffusers in-process)"
-        elif sd_runtime is not None:
-            checks["imagegen_runtime"] = (
-                "optional missing: " + ", ".join(runtime_info["missing"])
-                + f"; sd-server fallback available: {sd_runtime}"
-            )
         else:
             checks["imagegen_runtime"] = (
                 "optional missing: " + ", ".join(runtime_info["missing"])

@@ -213,16 +213,6 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "images.max_pixels": _int_range(4096, 4194304),
     "images.zimage.model_profile": _zimage_profile,
     "images.zimage.models_dir": _nonempty_str,
-    "images.zimage.backend": _enum("auto", "diffusers", "sd_server"),
-    "images.zimage.runtime_dir": _string,
-    "images.zimage.server_port": _int_range(0, 65535),
-    "images.zimage.server_start_timeout_s": _float_range(5.0, 3600.0),
-    "images.zimage.generation_timeout_s": _float_range(5.0, 3600.0),
-    "images.zimage.sampling_method": _nonempty_str,
-    "images.zimage.scheduler": _nonempty_str,
-    "images.zimage.rng": _nonempty_str,
-    "images.zimage.sampler_rng": _nonempty_str,
-    "images.zimage.threads": _int_range(0, 1024),
     "images.zimage.device": _nonempty_str,
     "images.zimage.dtype": _enum("auto", "bfloat16", "float16", "float32"),
     "images.zimage.width": _int_range(64, 4096),
@@ -239,6 +229,16 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "memory.path": _nonempty_str,
     "memory.pages_dir": _nonempty_str,
     "skills.path": _nonempty_str,
+    # Android companion
+    "companion.enabled": _bool,
+    "companion.host": _nonempty_str,
+    "companion.port": _int_range(0, 65535),
+    "companion.public_url": _string,
+    "companion.tunnel": _string,
+    "companion.cloudflared_path": _string,
+    "companion.name": _string,
+    "companion.path": _nonempty_str,
+    "companion.max_events": _int_range(10, 1000),
     "sync.active": _nonempty_str,
     "sync.on_startup": _bool,
     "sync.on_change": _bool,
@@ -336,13 +336,12 @@ class SettingsTool(Tool):
         "images.max_pixels (4096-4194304, max total pixels width*height per image; default 262144 = 512x512; arbitrary aspect ratios are scaled to fit); "
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
-        "images.zimage.backend (auto|diffusers|sd_server; sd_server is the local stable-diffusion.cpp fallback); "
-        "images.zimage.runtime_dir (sd-server.exe folder); images.zimage.server_port (default 4321); "
-        "images.zimage.server_start_timeout_s; images.zimage.generation_timeout_s; "
-        "images.zimage.sampling_method/scheduler/rng/sampler_rng/threads; "
         "images.zimage.device (auto|cuda|cuda:N|cpu); images.zimage.dtype (auto|bfloat16|float16|float32); "
         "images.zimage.width/height/steps/cfg_scale/strength/offload_to_cpu; "
         "skills.auto_learn (bool); memory.path; memory.pages_dir (memory pages folder); skills.path; "
+        "companion.enabled (bool; Android companion); companion.host; companion.port; companion.public_url "
+        "(stable public HTTPS URL for phone access); companion.tunnel (cloudflare|none); companion.cloudflared_path; "
+        "companion.name; companion.path; companion.max_events; "
         "sync.active (local|folder|webdav|s3|git or custom module); sync.on_startup (bool); sync.on_change (bool); "
         "sync.interval_minutes (1-1440); sync.files (list of memory/skills); sync.folder.folder_path (direct folder storage, "
         "e.g. a Google Drive/OneDrive/Dropbox folder); sync.webdav.base_url/remote_dir/username/password_env/timeout_s; "
@@ -469,16 +468,6 @@ class SettingsTool(Tool):
                 "max_pixels": cfg.get("images.max_pixels", 262144),
                 "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
                 "zimage.models_dir": cfg.get("images.zimage.models_dir", "models"),
-                "zimage.backend": cfg.get("images.zimage.backend", "auto"),
-                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", ""),
-                "zimage.server_port": cfg.get("images.zimage.server_port", 4321),
-                "zimage.server_start_timeout_s": cfg.get("images.zimage.server_start_timeout_s", 360),
-                "zimage.generation_timeout_s": cfg.get("images.zimage.generation_timeout_s", 600),
-                "zimage.sampling_method": cfg.get("images.zimage.sampling_method", "res_multistep"),
-                "zimage.scheduler": cfg.get("images.zimage.scheduler", "simple"),
-                "zimage.rng": cfg.get("images.zimage.rng", "cuda"),
-                "zimage.sampler_rng": cfg.get("images.zimage.sampler_rng", "cuda"),
-                "zimage.threads": cfg.get("images.zimage.threads", 0),
                 "zimage.device": cfg.get("images.zimage.device", "auto"),
                 "zimage.dtype": cfg.get("images.zimage.dtype", "auto"),
                 "zimage.width": cfg.get("images.zimage.width", 512),
@@ -495,6 +484,17 @@ class SettingsTool(Tool):
                 "path": cfg.get("memory.path", ".mydive/memory.md"),
                 "pages_dir": cfg.get("memory.pages_dir", ".mydive/memory_pages"),
                 "skills_path": cfg.get("skills.path", ".mydive/skills.md"),
+            },
+            "companion": {
+                "enabled": cfg.get("companion.enabled", True),
+                "host": cfg.get("companion.host", "127.0.0.1"),
+                "port": cfg.get("companion.port", 39400),
+                "public_url": cfg.get("companion.public_url", ""),
+                "tunnel": cfg.get("companion.tunnel", "cloudflare"),
+                "cloudflared_path": cfg.get("companion.cloudflared_path", ""),
+                "name": cfg.get("companion.name", ""),
+                "path": cfg.get("companion.path", ".mydive/companion.json"),
+                "max_events": cfg.get("companion.max_events", 150),
             },
             "automation": {
                 "path": cfg.get("automation.path", ".mydive/automations.json"),
@@ -552,6 +552,36 @@ class SettingsTool(Tool):
             changed_paths.append(path)
             shown = ", ".join(value) if isinstance(value, list) else repr(value)
             messages.append(f"{path} = {shown}")
+        if (
+            "wake.vosk.phrase" in changed_paths
+            and "wake.vosk.aliases" not in changed_paths
+        ):
+            new_phrase = str(
+                nested.get("wake", {}).get("vosk", {}).get("phrase", "") or ""
+            ).strip()
+            old_phrase = str(cfg.get("wake.vosk.phrase", "") or "").strip()
+            old_aliases = cfg.get("wake.vosk.aliases", [])
+            if isinstance(old_aliases, str):
+                old_aliases = [part.strip() for part in old_aliases.split(",") if part.strip()]
+            old_aliases = [
+                str(alias).strip() for alias in (old_aliases or []) if str(alias).strip()
+            ]
+            if (
+                new_phrase
+                and old_phrase
+                and new_phrase.lower() != old_phrase.lower()
+                and old_aliases
+            ):
+                aliases: list[str] = []
+                for alias in old_aliases:
+                    target = new_phrase if alias.lower() == old_phrase.lower() else alias
+                    if target.lower() not in [item.lower() for item in aliases]:
+                        aliases.append(target)
+                if new_phrase.lower() not in [item.lower() for item in aliases]:
+                    aliases.insert(0, new_phrase)
+                nested.setdefault("wake", {}).setdefault("vosk", {})["aliases"] = aliases
+                changed_paths.append("wake.vosk.aliases")
+                messages.append("wake.vosk.aliases = " + ", ".join(aliases))
         save_settings(self.config_path, nested)
         if self._on_changed is not None:
             try:

@@ -40,6 +40,8 @@ Both the Settings dialog and the «Активность и журнал» (`LogW
 
 **Auto-hide/fade (`desktop.indicator_auto_hide`, default true):** the indicator appears with a short fade on every state change (listening/thinking/acting/speaking/paused/error) and, when returning to `waiting_wake`, stays briefly (`desktop.indicator_hide_delay_ms`, default 1200 ms) then fades out smoothly (`desktop.indicator_fade_ms`, default 450 ms) and hides. `paused` and `error` stay visible. Disable the option to keep the indicator permanently visible. The same checkbox is in Settings → Система, and the `settings` tool accepts `desktop.indicator_auto_hide`, `desktop.indicator_opacity`, `desktop.indicator_width`.
 
+**Voice input lock and microphone level:** while the user is recording a voice command (after the wake word, an `ask_user` answer or a confirmation answer), the indicator stays in «Слушаю…» until the input ends; any internal state change requested during active input (`_voice_input_depth > 0`) is deferred by `VoiceAssistant` and applied when `_end_voice_input` runs (wake-word-only retries clear the pending state and continue listening). During recording the right side of the pill shows a five-bar microphone volume meter (green/amber/red according to RMS-derived level) fed by `on_mic_level` callbacks from recorded mic chunks; the meter is cleared on input end or when leaving `listening` and rendered via `IndicatorWindow.set_input_level`.
+
 ## Overlay blocks («Текст» / «Картинка»)
 
 `desktop/overlay.py` adds agent-controlled on-screen overlay blocks, separate from the state indicator:
@@ -124,6 +126,10 @@ While the answer is spoken, TTS synthesis runs in a background worker and playba
 **During a running task** — status questions such as «что ты делаешь?» or «чем занимаешься?» are answered immediately by the interrupt monitor using the last `announce` message or the current tool/state phrase via asynchronous TTS; the running task is not cancelled/redirected. Agent tools `announce` and `speak` (with `background=true`) let the agent talk during long work without blocking.
 
 **During a running task** (`agent_interrupt_monitor=True` in `build_voice_assistant`): while the agent is thinking or executing tools, a monitor thread keeps the microphone open with Vosk. Stop commands require the wake phrase: «<wake>, стоп» cancels (`TaskCancelled`; shell/OpenCode/browser operations get `cancel()`), «<wake>, ещё нужно …» adds a supplement, and «<wake>, не надо … / переделай … / нет …» interrupts the current step and injects a correction. A bare «стоп» without the wake phrase is ignored everywhere (monitor, playback, ask_user). The monitor catches per-iteration mic/wake errors and keeps running, all microphone reads share a reentrant lock, microphone read errors reopen the stream automatically, STT calls are serialized, and the monitor is joined before returning to idle to avoid concurrent wake recognizer/mic state.
+
+## Android companion
+
+The tray/indicator menu action «Подключить телефон…» opens `CompanionPairDialog` (`desktop/companion_ui.py`): it shows the pairing QR code/URI (`mydive://pair?...`) for the current public HTTPS URL (Cloudflare quick tunnel or configured `companion.public_url`), desktop name/id/key version, tunnel progress/error, connection state, and buttons «Копировать URI», «Повторить туннель» and «Новый ключ» (key rotation invalidates old QR codes). `DesktopController` starts `CompanionService` at startup, publishes indicator/context/progress/wait/transcript/answer/notification/error/children/speech updates, reloads it when `[companion]` settings change, and stops it on quit. The Android app mirrors the indicator/status and sends encrypted push-to-talk voice or typed commands; details are in `docs/COMPANION.md`.
 
 ## Settings dialog
 

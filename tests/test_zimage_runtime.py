@@ -215,3 +215,21 @@ def test_diffusers_backend_load_generate_reference_cancel_unload(tmp_path: Path)
     backend.unload()
     assert backend.is_loaded() is False
     backend.unload()  # idempotent
+
+
+def test_pyinstaller_spec_bundles_timeit_and_optional_runtime_stdlib():
+    spec = Path(__file__).resolve().parents[1] / "packaging" / "mydive.spec"
+    text = spec.read_text(encoding="utf-8")
+    for name in (
+        "timeit",
+        "pickletools",
+        "pstats",
+        "cProfile",
+        "filecmp",
+        "doctest",
+        "unittest",
+        "decimal",
+        "statistics",
+    ):
+        assert f'"{name}"' in text
+    assert 'collect_submodules("mydive")' in text

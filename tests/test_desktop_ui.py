@@ -77,6 +77,27 @@ def test_indicator_renders_all_states(qapp):
     window.close()
 
 
+def test_indicator_renders_input_level_meter_and_clears_it(qapp):
+    window = IndicatorWindow()
+    window.set_state("listening")
+    window.set_input_level(0.75)
+    assert window.input_level() == pytest.approx(0.75)
+    pixmap = window.grab()
+    assert not pixmap.isNull()
+    window.set_input_level(5.0)
+    assert window.input_level() == pytest.approx(1.0)
+    window.set_input_level(-1.0)
+    assert window.input_level() == pytest.approx(0.0)
+    # Leaving listening clears the meter, and explicit None hides it.
+    window.set_state("thinking")
+    assert window.input_level() is None
+    window.set_state("listening")
+    window.set_input_level(0.4)
+    window.set_input_level(None)
+    assert window.input_level() is None
+    window.close()
+
+
 def _temp_project(tmp_path: Path) -> Path:
     repo_root = Path(__file__).resolve().parents[1]
     for name in ("config.toml", ".env.example"):
@@ -230,3 +251,22 @@ def test_settings_dialog_validation_and_tts_pages(qapp, tmp_path: Path):
     assert dialog._validate(updates) is None
     assert updates["desktop"]["pause_hotkey"] == ""
     dialog.close()
+
+
+def test_settings_dialog_changing_wake_phrase_replaces_default_alias(qapp, tmp_path: Path):
+    project = _temp_project(tmp_path)
+    config_path = project / "config.toml"
+    cfg = Config.load(config_path)
+    dialog = SettingsDialog(cfg, config_path)
+    try:
+        assert dialog._wake_phrase.text() == "компьютер"
+        assert dialog._wake_aliases.text() == "компьютер"
+        # The user edits only the phrase field; the untouched old default alias
+        # must be replaced so the previous wake phrase no longer lingers.
+        dialog._wake_phrase.setText("пятница")
+        updates, _env = dialog._collect()
+        assert dialog._validate(updates) is None
+        assert updates["wake"]["vosk"]["phrase"] == "пятница"
+        assert updates["wake"]["vosk"]["aliases"] == ["пятница"]
+    finally:
+        dialog.close()

@@ -16,7 +16,7 @@ from mydive.memory import MemoryStore, entry_id
 from mydive.memory_pages import MIN_PAGE_CHARS, MemoryPageStore, split_entries
 from mydive.tools.base import ToolRegistry
 from mydive.tools.memory import MemoryTool
-from mydive.tools.pages import PagesTool
+from mydive.tools.pages import DEFAULT_LLM_SESSION_ID, PagesTool
 
 
 BIG_ENTRIES = [
@@ -336,6 +336,8 @@ def test_defragment_llm_compresses_without_loss_and_falls_back(tmp_path: Path):
     )
     result = json.loads(tool.run(action="defragment", summarize=True).text)
     assert result["defragmented"]["mode"] == "llm"
+    # OpenCode requires x-opencode-session on every request (including utility calls).
+    assert llm.sessions == [DEFAULT_LLM_SESSION_ID]
     assert memory.load() == ["User name is Pavel", "User prefers concise answers"]
     full = pages.read_page("phoenix")
     assert full["description"] == "Phoenix project operations"
@@ -348,6 +350,7 @@ def test_defragment_llm_compresses_without_loss_and_falls_back(tmp_path: Path):
     fallback = json.loads(tool.run(action="defragment", summarize=True).text)
     assert fallback["defragmented"]["mode"] == "deterministic"
     assert "llm_error" in fallback["defragmented"]
+    assert bad_llm.sessions == [DEFAULT_LLM_SESSION_ID]
 
 
 def test_agent_injects_memory_and_page_index_without_content_and_appends_deltas(tmp_path: Path):

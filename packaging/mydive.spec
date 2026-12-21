@@ -69,6 +69,8 @@ collect_packages = [
     "mss",
     "openai",
     "tomlkit",
+    "cryptography",
+    "qrcode",
 ]
 for package in collect_packages:
     try:

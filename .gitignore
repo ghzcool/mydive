@@ -38,3 +38,7 @@ Thumbs.db
 # Local MyDive state (OpenCode session map, etc.)
 .mydive/
 out/
+
+# Gradle / Android local caches
+.gradle/
+local.properties

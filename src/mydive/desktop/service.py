@@ -29,6 +29,8 @@ class AssistantService:
         on_wait_progress: Callable[[float | None], None] | None = None,
         on_context_action: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
+        on_speech_event: Callable[[dict[str, Any]], None] | None = None,
+        on_mic_level: Callable[[float | None], None] | None = None,
         assistant_factory: Callable[..., Any] | None = None,
         overlay: Any = None,
         child_manager: Any = None,
@@ -53,6 +55,8 @@ class AssistantService:
         self.on_wait_progress = on_wait_progress
         self.on_context_action = on_context_action
         self.on_ready = on_ready
+        self.on_speech_event = on_speech_event
+        self.on_mic_level = on_mic_level
         self._factory = assistant_factory or build_voice_assistant
         self._lock = threading.RLock()
         self._stop_event: threading.Event | None = None
@@ -162,6 +166,10 @@ class AssistantService:
             if self.mcp_manager is not None:
                 factory_kwargs["mcp_manager"] = self.mcp_manager
             factory_kwargs["emergency_callback"] = self._handle_emergency
+            if self.on_speech_event is not None:
+                factory_kwargs["on_speech_event"] = self.on_speech_event
+            if self.on_mic_level is not None:
+                factory_kwargs["on_mic_level"] = self.on_mic_level
             try:
                 assistant = self._factory(self.cfg, **factory_kwargs)
             except Exception as exc:  # noqa: BLE001 - surface startup errors in the UI
@@ -339,6 +347,13 @@ class AssistantService:
             return True
         except Exception:  # noqa: BLE001
             return False
+
+    def transcribe_remote_audio(self, wav_bytes: bytes) -> str:
+        """Transcribe phone-recorded WAV audio through the active voice assistant STT."""
+        assistant = self._current_assistant()
+        if assistant is None or not hasattr(assistant, "transcribe_remote_audio"):
+            raise RuntimeError("voice assistant is not running")
+        return assistant.transcribe_remote_audio(wav_bytes)
 
     def _run_context_action(self, label: str, action: Callable[[Any], str]) -> bool:
         assistant = self._current_assistant()

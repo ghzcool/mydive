@@ -404,6 +404,43 @@ def test_voice_stop_command_while_idle():
     assert transcripts == ["стоп"]
 
 
+def test_voice_state_locked_during_input_and_mic_level_indication():
+    states: list[tuple[str, str]] = []
+    levels: list[float | None] = []
+    assistant = VoiceAssistant(
+        mic=None,
+        wake=FakeWake(triggers=0),
+        stt=FakeSTT(""),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=None,
+        on_state=lambda state, detail: states.append((state, detail)),
+        on_mic_level=levels.append,
+    )
+    assistant._set_state("listening")
+    assistant._begin_voice_input()
+    levels.clear()
+    assistant._note_mic_chunk(chunk_bytes(0.3))
+    assert levels and isinstance(levels[-1], float) and 0.0 < levels[-1] <= 1.0
+    # A state change while the user is still speaking/recording is deferred.
+    assistant._set_state("thinking")
+    assert states[-1] == ("listening", "")
+    # Nested input (e.g. capture wrapper + record window) must not end input early.
+    assistant._begin_voice_input()
+    assistant._end_voice_input()
+    assert states[-1] == ("listening", "")
+    assert levels[-1] is not None
+    assistant._end_voice_input()
+    assert levels[-1] is None
+    assert states[-1] == ("thinking", "")
+    # Outside voice input, state changes and meter updates are not shown.
+    assistant._set_state("acting", "browser")
+    assert states[-1] == ("acting", "browser")
+    levels.clear()
+    assistant._note_mic_chunk(chunk_bytes(0.3))
+    assert levels == []
+
+
 def test_voice_strip_wake_prefix():
     helper = object.__new__(VoiceAssistant)
     helper.wake = FakeWake(triggers=0)
@@ -411,6 +448,13 @@ def test_voice_strip_wake_prefix():
     assert helper._strip_wake_prefix("алис открой ютуб") == "открой ютуб"
     assert helper._strip_wake_prefix("стоп") == "стоп"
     assert helper._strip_wake_prefix("Алиса") == ""
+    # Multi-word aliases strip all of their tokens, not only the first one.
+    class MultiWake:
+        aliases = ["эй алиса", "алиса"]
+    helper.wake = MultiWake()
+    assert helper._strip_wake_prefix("Эй, Алиса, открой ютуб") == "открой ютуб"
+    assert helper._strip_wake_prefix("эй алиса стоп") == "стоп"
+    assert helper._strip_wake_prefix("Алиса, стоп") == "стоп"
     assert helper._is_stop_command("Стоп!") is True
     assert helper._is_stop_command("остановись") is True
     assert helper._is_stop_command("а стоп") is True

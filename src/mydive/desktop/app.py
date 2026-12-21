@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..automation import AutomationScheduler, AutomationTask
 from ..child_sessions import ChildSessionManager
+from ..companion.service import CompanionService
 from ..config import Config
 from ..i18n import (
     language_name,
@@ -57,6 +58,7 @@ from .activity import (
     open_folder,
     write_crash_log,
 )
+from .companion_ui import CompanionPairDialog
 from .hotkey import GlobalHotkeyMonitor
 from .indicator import (
     DEFAULT_INDICATOR_OPACITY,
@@ -68,7 +70,7 @@ from .overlay import OverlayManager
 from .service import AssistantService
 from .settings_dialog import SettingsDialog
 from .settings_store import save_settings
-from .state import display_text, state_info
+from .state import child_activity_info, display_text, state_info
 
 
 def _controller_has_active_child_sessions(controller: Any) -> bool:
@@ -141,6 +143,7 @@ class _Bridge(QObject):
     compacted = Signal(str)
     progress_changed = Signal(object)
     wait_progress_changed = Signal(object)
+    mic_level_changed = Signal(object)
     context_action = Signal(str)
     child_state_changed = Signal()
     ready = Signal()
@@ -163,6 +166,7 @@ class DesktopController(QObject):
         self._dialog: SettingsDialog | None = None
         self._log_window: LogWindow | None = None
         self._child_detail_dialogs: dict[str, ChildSessionDetailsDialog] = {}
+        self._companion_dialog: CompanionPairDialog | None = None
         self._context_percent = 0
         self._context_used = 0
         self._context_limit = 0
@@ -253,6 +257,7 @@ class DesktopController(QObject):
         self.bridge.compacted.connect(self._on_compacted)
         self.bridge.progress_changed.connect(self._on_progress)
         self.bridge.wait_progress_changed.connect(self._on_wait_progress)
+        self.bridge.mic_level_changed.connect(self._on_mic_level)
         self.bridge.context_action.connect(self._on_context_action)
         self.bridge.child_state_changed.connect(self._on_child_state_changed)
         self.bridge.ready.connect(self._on_ready_to_listen)
@@ -292,13 +297,31 @@ class DesktopController(QObject):
             on_compaction=self.bridge.compacted.emit,
             on_progress=lambda info: self.bridge.progress_changed.emit(info),
             on_wait_progress=lambda value: self.bridge.wait_progress_changed.emit(value),
+            on_mic_level=lambda value: self.bridge.mic_level_changed.emit(value),
             on_context_action=self.bridge.context_action.emit,
             on_ready=self.bridge.ready.emit,
+            on_speech_event=self._on_voice_speech_event,
             overlay=self.overlay,
             child_manager=self.child_manager,
             webui_server=self.web_server,
             mcp_manager=self.mcp_manager,
             on_emergency=lambda action: self.bridge.emergency_requested.emit(action),
+        )
+        self._companion_config_sig = self._companion_config_signature(self.cfg)
+        self.companion = CompanionService(
+            self.cfg,
+            callbacks={
+                "command": self._companion_submit_command,
+                "voice": self._companion_transcribe_voice,
+                "cancel": self._companion_cancel,
+                "pause": self.service.pause,
+                "resume": self.service.resume,
+                "toggle_pause": self.service.toggle_pause,
+                "clear_context": self.service.clear_context,
+                "compact_context": self.service.compact_context,
+                "log": self.activity.add,
+            },
+            on_log=self.activity.add,
         )
 
         self._apply_indicator_preferences()
@@ -307,7 +330,12 @@ class DesktopController(QObject):
         self._hotkey_monitor: GlobalHotkeyMonitor | None = None
         self._start_hotkey()
         self._apply_state("waiting_wake", "", initial=True)
+        self._publish_companion_children()
         self.service.start()
+        try:
+            self.companion.start()
+        except Exception as exc:  # noqa: BLE001 - companion is optional
+            self.activity.add(f"[companion] start failed: {exc}")
         try:
             from ..sync import schedule_startup_sync
 
@@ -487,6 +515,7 @@ class DesktopController(QObject):
             self._child_refresh_scheduled = False
         self._child_last_refresh_at = time.monotonic()
         self._refresh_child_dots()
+        self._publish_companion_children()
         try:
             state = self.indicator.state() if getattr(self, "indicator", None) is not None else "waiting_wake"
             self._sync_indicator(state, initial=False)
@@ -1021,6 +1050,9 @@ class DesktopController(QObject):
         self.sync_action = QAction("Синхронизация…", self)
         self.sync_action.triggered.connect(lambda: self.open_settings(tab="sync"))
 
+        self.companion_action = QAction("Подключить телефон…", self)
+        self.companion_action.triggered.connect(self.open_companion_dialog)
+
         self.children_action = QAction("Активные сессии…", self)
         self.children_action.triggered.connect(lambda: self.open_active_sessions())
 
@@ -1066,6 +1098,7 @@ class DesktopController(QObject):
                 self.settings_action,
                 self.memory_action,
                 self.sync_action,
+                self.companion_action,
                 self.children_action,
                 self.automations_action,
                 self.guide_action,
@@ -1087,6 +1120,7 @@ class DesktopController(QObject):
         menu.addAction(self.settings_action)
         menu.addAction(self.memory_action)
         menu.addAction(self.sync_action)
+        menu.addAction(self.companion_action)
         menu.addAction(self.children_action)
         menu.addAction(self.automations_action)
         menu.addAction(self.log_action)
@@ -1190,6 +1224,13 @@ class DesktopController(QObject):
         self.header_action.setText(f"MyDive — {label}")
         self.indicator.set_notice("")
         self.indicator.set_state(state, detail)
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_state(state, detail, label)
+            if state not in {"thinking", "acting"}:
+                companion.publish_progress(None)
+            if state != "listening":
+                companion.publish_wait_progress(None)
         if self._last_logged_state != (state, detail):
             self._last_logged_state = (state, detail)
             self.activity.add(f"[state] {label}")
@@ -1261,6 +1302,9 @@ class DesktopController(QObject):
         self._context_ratio = ratio
         self._context_percent = int(round(max(0.0, min(1.0, ratio)) * 100))
         self.indicator.set_context(ratio)
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_context(used_tokens, limit_tokens, ratio)
         self.context_action.setText(
             tr("Контекст сессии: {}% ({} / {} токенов)").format(
                 self._context_percent, used_tokens, limit_tokens
@@ -1276,11 +1320,17 @@ class DesktopController(QObject):
     @_guard_slot
     def _on_compacted(self, message: str) -> None:
         self.activity.add(f"[context] {message}")
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_compacted(message)
         self.tray.showMessage(tr("MyDive — контекст"), message, self._icon("waiting_wake"), 6000)
 
     @_guard_slot
     def _on_context_action(self, message: str) -> None:
         self.activity.add(f"[context] {message}")
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_context_action(message)
         self.tray.showMessage(tr("MyDive — контекст"), message[:250], self._icon("waiting_wake"), 5000)
 
     @_guard_slot
@@ -1292,6 +1342,9 @@ class DesktopController(QObject):
         if used is None or total is None:
             return
         self.indicator.set_actions(int(used), int(total))
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_progress(info)
         label = display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase)
         self.tray.setToolTip(
             f"MyDive — {label}{tr(' | Действия: {}').format(f'{int(used)}/{int(total)}')}"
@@ -1300,11 +1353,16 @@ class DesktopController(QObject):
 
     @_guard_slot
     def _on_wait_progress(self, value: Any) -> None:
+        companion = getattr(self, "companion", None)
         if value is None:
             self.indicator.set_wait_progress(None)
+            if companion is not None:
+                companion.publish_wait_progress(None)
             return
         try:
             self.indicator.set_wait_progress(float(value))
+            if companion is not None:
+                companion.publish_wait_progress(float(value))
         except (TypeError, ValueError):
             pass
 
@@ -1314,8 +1372,21 @@ class DesktopController(QObject):
         self.pause_action.setText(tr("Продолжить") if state == "paused" else tr("Пауза"))
 
     @_guard_slot
+    def _on_mic_level(self, value: Any) -> None:
+        if value is None:
+            self.indicator.set_input_level(None)
+            return
+        try:
+            self.indicator.set_input_level(float(value))
+        except (TypeError, ValueError):
+            self.indicator.set_input_level(None)
+
+    @_guard_slot
     def _on_transcript(self, text: str) -> None:
         self._last_transcript = text
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_transcript(text)
         self.tray.setToolTip(tr("MyDive — команда: {}").format(text[:60]))
         if self._log_window is not None:
             self._log_window.set_transcript(text)
@@ -1323,16 +1394,25 @@ class DesktopController(QObject):
     @_guard_slot
     def _on_answer(self, text: str) -> None:
         self._last_answer = text
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_answer(text)
         self.tray.setToolTip(tr("MyDive — ответ: {}").format(text[:60]))
         if self._log_window is not None:
             self._log_window.set_answer(text)
 
     @_guard_slot
     def _on_notification(self, text: str) -> None:
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_notification(text)
         self.tray.showMessage("MyDive", text[:250], self._icon("waiting_wake"), 6000)
 
     @_guard_slot
     def _on_error(self, text: str) -> None:
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_error(text)
         self.tray.showMessage(tr("MyDive — ошибка"), text[:300], QSystemTrayIcon.MessageIcon.Warning, 8000)
 
     @_guard_slot
@@ -1432,6 +1512,94 @@ class DesktopController(QObject):
                 4000,
             )
 
+    # --- Android companion -------------------------------------------------
+    @staticmethod
+    def _companion_config_signature(cfg: Config) -> tuple[Any, ...]:
+        return (
+            bool(cfg.get("companion.enabled", True)),
+            str(cfg.get("companion.host", "127.0.0.1") or ""),
+            str(cfg.get("companion.port", 39400) or ""),
+            str(cfg.get("companion.public_url", "") or ""),
+            str(cfg.get("companion.tunnel", "cloudflare") or ""),
+            str(cfg.get("companion.cloudflared_path", "") or ""),
+            str(cfg.get("companion.name", "") or ""),
+            str(cfg.get("companion.path", ".mydive/companion.json") or ""),
+        )
+
+    def _on_voice_speech_event(self, event: dict[str, Any]) -> None:
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.publish_speech_event(event)
+
+    def _companion_submit_command(self, text: str) -> bool:
+        message = str(text or "").strip()
+        if not message:
+            return False
+        self.activity.add(f"[companion] phone command: {message[:200]}")
+        try:
+            return bool(self.service.submit_text_command(message))
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[companion] submit command failed: {exc}")
+            return False
+
+    def _companion_transcribe_voice(self, wav_bytes: bytes) -> str:
+        self.activity.add(f"[companion] phone voice clip: {len(wav_bytes)} bytes")
+        try:
+            return str(self.service.transcribe_remote_audio(wav_bytes) or "")
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[companion] voice transcription failed: {type(exc).__name__}: {exc}")
+            raise
+
+    def _companion_cancel(self) -> bool:
+        self.activity.add("[companion] phone cancel requested")
+        try:
+            return bool(self.service.request_cancel())
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[companion] cancel failed: {exc}")
+            return False
+
+    def _publish_companion_children(self) -> None:
+        companion = getattr(self, "companion", None)
+        if companion is None:
+            return
+        sessions: list[dict[str, Any]] = []
+        manager = getattr(self, "child_manager", None)
+        if manager is not None:
+            try:
+                for item in manager.list_active_sessions():
+                    if not isinstance(item, dict) or item.get("state") != "running":
+                        continue
+                    activity = child_activity_info(item)
+                    sessions.append(
+                        {
+                            "id": str(item.get("id") or ""),
+                            "name": str(item.get("name") or ""),
+                            "role": str(item.get("role") or ""),
+                            "state": str(item.get("state") or ""),
+                            "current_tool": str(item.get("current_tool") or ""),
+                            "phase": str(item.get("phase") or ""),
+                            "activity": activity,
+                            "context_percent": float(item.get("context_percent", 0.0) or 0.0),
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                sessions = []
+        companion.publish_children(sessions)
+
+    @_guard_slot
+    def open_companion_dialog(self) -> None:
+        if self._companion_dialog is not None and self._companion_dialog.isVisible():
+            self._companion_dialog.raise_()
+            self._companion_dialog.activateWindow()
+            return
+        dialog = CompanionPairDialog(self.companion, self)
+        dialog.setWindowIcon(self._icon(self.indicator.state()))
+        self._companion_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._companion_dialog = None
+
     @_guard_slot
     def _set_hidden_browser(self, hidden: bool) -> None:
         try:
@@ -1528,6 +1696,15 @@ class DesktopController(QObject):
             self._start_hotkey()
             self._apply_sync_timer()
             self.service.restart(self.cfg)
+            new_companion_sig = self._companion_config_signature(self.cfg)
+            if new_companion_sig != getattr(self, "_companion_config_sig", None):
+                self._companion_config_sig = new_companion_sig
+                companion = getattr(self, "companion", None)
+                if companion is not None:
+                    try:
+                        companion.reload(self.cfg)
+                    except Exception as exc:  # noqa: BLE001
+                        self.activity.add(f"[companion] reload failed: {exc}")
             try:
                 from ..sync import schedule_startup_sync
 
@@ -1676,6 +1853,12 @@ class DesktopController(QObject):
                 self._automation_scheduler.stop()
             if self._hotkey_monitor is not None:
                 self._hotkey_monitor.stop()
+            companion = getattr(self, "companion", None)
+            if companion is not None:
+                try:
+                    companion.stop()
+                except Exception:  # noqa: BLE001
+                    pass
             self.service.stop(timeout=3.0)
         finally:
             self.qsettings.sync()

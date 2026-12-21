@@ -28,7 +28,6 @@ from .zimage_runtime import (
     DiffusersZImageBackend,
     runtime_dependency_status,
 )
-from .sd_server import SdServerBackend
 
 
 def _normalize_dimension(value: Any, default: int, label: str) -> int:
@@ -80,55 +79,15 @@ class ZImageClient(ImageClient):
         self.default_strength = max(
             0.0, min(1.0, float(self.options.get("strength", 0.6) or 0.6))
         )
-        self.backend_preference = str(self.options.get("backend", "auto") or "auto").strip().lower()
-        self.runtime_dir = str(self.options.get("runtime_dir", "") or "").strip()
-        self._sd_backend: SdServerBackend | None = None
-        injected = self.options.get("_backend")
-        self._backend = injected if injected is not None else self._select_backend()
+        self._backend = self.options.get("_backend") or DiffusersZImageBackend(
+            self.options, self.model_profile, self.models_dir
+        )
         self._gen_lock = threading.Lock()
         self._queue_lock = threading.Lock()
         self._queue_waiting = 0
         self._queue_active = False
         self._cancel_event = threading.Event()
         self._state_lock = threading.RLock()
-
-    def _new_sd_backend(self) -> SdServerBackend:
-        if self._sd_backend is None:
-            self._sd_backend = SdServerBackend(
-                self.options, self.model_profile, self.models_dir, self.root
-            )
-        return self._sd_backend
-
-    def _select_backend(self) -> Any:
-        pref = self.backend_preference.replace("-", "_")
-        if pref in {"sd_server", "sdserver", "server", "stable_diffusion"}:
-            return self._new_sd_backend()
-        if pref in {"diffusers", "inprocess", "in_process", "torch"}:
-            return DiffusersZImageBackend(self.options, self.model_profile, self.models_dir)
-        # auto: prefer the in-process diffusers runtime; if its optional packages are
-        # absent (common in a frozen install) and a local sd-server runtime exists,
-        # use that instead of failing with a missing-module error.
-        if runtime_dependency_status().get("missing"):
-            sd_backend = self._new_sd_backend()
-            if sd_backend.runtime_available():
-                return sd_backend
-        return DiffusersZImageBackend(self.options, self.model_profile, self.models_dir)
-
-    def _fallback_to_sd_server(self) -> bool:
-        if not isinstance(self._backend, DiffusersZImageBackend):
-            return False
-        if self.backend_preference.replace("-", "_") not in {"auto", ""}:
-            return False
-        sd_backend = self._new_sd_backend()
-        if not sd_backend.runtime_available():
-            return False
-        self._backend = sd_backend
-        print(
-            "[imagegen] diffusers runtime failed to import; falling back to local sd-server "
-            f"({sd_backend.runtime_dir})",
-            flush=True,
-        )
-        return True
 
     # --- status / paths ------------------------------------------------
     def capabilities(self) -> dict[str, Any]:
@@ -193,21 +152,15 @@ class ZImageClient(ImageClient):
             backend_status = {}
         with self._state_lock:
             loaded = bool(self._backend.is_loaded())
-        error = str(model.get("error", "") or "")
-        runtime_error = str(runtime.get("error", "") or "")
-        if not error and runtime_error:
-            error = runtime_error
         return {
             "provider": "zimage",
-            "backend": str(getattr(self._backend, "name", "") or ""),
             "model_profile": self.model_profile,
             "models_dir": str(self.models_dir),
-            "runtime_dir": str(runtime.get("runtime_dir", "") or backend_status.get("runtime_dir", "") or ""),
             "model_ready": bool(model.get("state") == "ready"),
             "model_state": model.get("state", "missing"),
             "downloaded_bytes": int(model.get("downloaded", 0) or 0),
             "total_bytes": int(model.get("total", 0) or 0),
-            "error": error,
+            "error": str(model.get("error", "") or ""),
             "loaded": loaded,
             "busy": active,
             "queue_length": waiting,
@@ -217,9 +170,6 @@ class ZImageClient(ImageClient):
             "install_hint": str(runtime.get("install_hint", "") or ""),
             "device": backend_status.get("device", ""),
             "dtype": backend_status.get("dtype", ""),
-            "server_url": str(backend_status.get("server_url", "") or runtime.get("base_url", "") or ""),
-            "server_port": backend_status.get("server_port", runtime.get("port") or None),
-            "server_pid": backend_status.get("server_pid"),
             "capabilities": self.capabilities(),
             "mode": "loaded" if loaded else "one_off",
             "modes": ["one_off", "loaded", "auto"],
@@ -251,41 +201,21 @@ class ZImageClient(ImageClient):
             f"({format_bytes(state.get('downloaded', total))}) to {self.models_dir}."
         )
 
-    def _prepare_and_load_backend(self) -> None:
-        self._check_backend_ready()
-        if not is_model_ready(self.models_dir, self.model_profile):
-            self.download_model()
-        self._backend.load(cancel_event=self._cancel_event)
-
     def _load_locked(self) -> str:
         if self._backend.is_loaded():
             return (
                 f"Z-Image model '{self.model_profile}' is already loaded in memory."
             )
-        try:
-            self._prepare_and_load_backend()
-        except Exception as exc:  # noqa: BLE001 - optional diffusers runtime may fail to import
-            if not self._fallback_to_sd_server():
-                raise
-            print(f"[imagegen] diffusers backend error: {type(exc).__name__}: {exc}", flush=True)
-            self._prepare_and_load_backend()
+        self._check_backend_ready()
+        if not is_model_ready(self.models_dir, self.model_profile):
+            self.download_model()
+        self._backend.load(cancel_event=self._cancel_event)
         device = ""
         try:
             device = str(self._backend.status().get("device") or "")
         except Exception:  # noqa: BLE001
             pass
         suffix = f" on {device}" if device else ""
-        if isinstance(self._backend, SdServerBackend):
-            server = ""
-            try:
-                server = str(self._backend.status().get("server_url") or "")
-            except Exception:  # noqa: BLE001
-                pass
-            where = f" via local sd-server {server}" if server else " via local sd-server"
-            return (
-                f"Z-Image model '{self.model_profile}' loaded in memory{suffix}{where}; "
-                "repeated generations reuse it. Call imagegen action='unload' when finished to free memory."
-            )
         return (
             f"Z-Image model '{self.model_profile}' loaded in memory{suffix}; "
             "repeated generations reuse it. Call imagegen action='unload' when finished to free memory."
@@ -376,11 +306,7 @@ class ZImageClient(ImageClient):
                 self._queue_active = True
             try:
                 self._cancel_event.clear()
-                if isinstance(self._backend, SdServerBackend):
-                    # Keep the local sd-server warm across auto/loaded generations;
-                    # only an explicit one_off request stops it after generation.
-                    keep_loaded = chosen_mode != "one_off"
-                elif chosen_mode == "auto":
+                if chosen_mode == "auto":
                     keep_loaded = bool(self._backend.is_loaded())
                 else:
                     keep_loaded = chosen_mode == "loaded"
@@ -389,10 +315,6 @@ class ZImageClient(ImageClient):
                 was_loaded = bool(self._backend.is_loaded())
                 if not was_loaded:
                     self._load_locked()
-                if isinstance(self._backend, SdServerBackend) and reference_path is not None:
-                    raise ValueError(
-                        "Provider 'zimage' local sd-server fallback does not support reference_image."
-                    )
                 request = LocalGenerationRequest(
                     prompt=text,
                     width=w,

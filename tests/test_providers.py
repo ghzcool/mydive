@@ -4,6 +4,7 @@ import types
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import numpy as np
@@ -337,6 +338,87 @@ def test_vosk_wake_detection(monkeypatch, tmp_path: Path):
     assert detector.feed(b"\x00\x00") is True
     assert detector._matches("Привет, Алиса!") is True
     assert detector._matches("привет") is False
+
+
+def test_vosk_wake_multiword_fuzzy_vocab_grammar_and_unsupported_phrase(monkeypatch, tmp_path: Path):
+    model_dir = tmp_path / "models" / "vosk-test"
+    model_dir.mkdir(parents=True)
+    (model_dir / "conf").mkdir()
+    created: list[Any] = []
+
+    class FakeModel:
+        def vosk_model_find_word(self, word: str) -> int:
+            return {"эй": 1, "алиса": 2, "компьютер": 3, "алис": 4}.get(word, -1)
+
+    class FakeRecognizer:
+        def __init__(self, model, rate, grammar=None):
+            self.grammar = grammar
+            self.last = ""
+            created.append(self)
+
+        def AcceptWaveform(self, chunk):
+            return False
+
+        def PartialResult(self):
+            return json.dumps({"partial": self.last})
+
+        def Result(self):
+            return json.dumps({"text": self.last})
+
+    fake_vosk = types.ModuleType("vosk")
+    fake_vosk.SetLogLevel = lambda level: None
+    fake_vosk.Model = lambda path: FakeModel()
+    fake_vosk.KaldiRecognizer = FakeRecognizer
+    monkeypatch.setitem(sys.modules, "vosk", fake_vosk)
+
+    detector = VoskWakeDetector(
+        {
+            "model_path": "models/vosk-test",
+            "_root": str(tmp_path),
+            "phrase": "эй алиса",
+            "aliases": ["компьютер", "алиса"],
+            "sample_rate": 16000,
+        }
+    )
+    assert detector.aliases == ["эй алиса", "компьютер", "алиса"]
+    assert detector.unsupported_words == []
+    assert detector._grammar == ["эй алиса", "компьютер", "алиса"]
+    assert json.loads(created[-1].grammar) == ["эй алиса", "компьютер", "алиса", "[unk]"]
+    assert detector._matches("эй, Алиса, открой ютуб") is True
+    assert detector._matches("Алиса, включи музыку") is True
+    assert detector._matches("Алисы, привет") is True  # one-edit fuzzy match
+    assert detector._matches("эй привет") is False
+
+    # If the new phrase contains a word unknown to the Vosk model, do not lock
+    # the recognizer to the old supported alias (otherwise only it would work).
+    detector2 = VoskWakeDetector(
+        {
+            "model_path": "models/vosk-test",
+            "_root": str(tmp_path),
+            "phrase": "джарвис",
+            "aliases": ["компьютер"],
+            "sample_rate": 16000,
+        }
+    )
+    assert detector2.unsupported_words == ["джарвис"]
+    assert detector2._grammar == []
+    assert created[-1].grammar is None
+    assert detector2._matches("Джарвис, открой ютуб") is True
+    assert detector2._matches("компьютер") is True
+
+
+def test_voice_strip_multiword_wake_prefix_and_first_letter_alias():
+    from mydive.runtime.voice import VoiceAssistant
+
+    class MultiWake:
+        aliases = ["эй алиса", "компьютер"]
+
+    helper = object.__new__(VoiceAssistant)
+    helper.wake = MultiWake()
+    assert helper._strip_wake_prefix("Эй, Алиса, открой ютуб") == "открой ютуб"
+    assert helper._strip_wake_prefix("эй алиса стоп") == "стоп"
+    assert helper._strip_wake_prefix("компьютер, стоп") == "стоп"
+    assert helper._strip_wake_prefix("открой ютуб") == "открой ютуб"
 
 
 def test_vosk_wake_missing_model(tmp_path: Path):
