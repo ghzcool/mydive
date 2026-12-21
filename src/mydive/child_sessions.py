@@ -52,6 +52,12 @@ Rules for child sessions:
   * If a tool needs confirmation, the runtime automatically asks the parent and waits for its
     decision before running it.
 - Use only the tools allocated to you for this task. Work autonomously and efficiently.
+- Search discipline: never run recursive content searches over broad roots (whole drives, `C:\\`,
+  `C:\\fun`, user profile/home, Program Files). Search only narrow project folders for the task,
+  prefer filename/extension masks first and content second, and read only targeted line ranges.
+- If two searches/searches with the same approach return no results, stop repeating them: change
+  approach (narrower folder, filename mask, list_dir/read_file) or report the blocker. If a tool
+  returns a truncated-output notice, narrow the request instead of retrying it unchanged.
 - You may be reused for similar follow-up tasks; use your earlier history when relevant, but focus on the current task.
 - If something is ambiguous, choose the most reasonable assumption and state it in your report
   (ask the parent first only when the choice matters or is risky).

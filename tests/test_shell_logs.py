@@ -31,6 +31,21 @@ def test_hidden_process_kwargs_hide_console_on_windows():
         assert hidden_process_kwargs() == {}
 
 
+def test_shell_default_output_cap_and_long_line_clipping(tmp_path):
+    import os
+    if os.name != "nt":
+        return
+    default_tool = ShellTool({"_root": str(tmp_path)})
+    assert default_tool.max_output_chars == 6000
+    tool = ShellTool(
+        {"_root": str(tmp_path), "shell": "powershell", "timeout_s": 20, "max_output_chars": 1200}
+    )
+    result = tool.run("Write-Output ('x' * 3000)")
+    assert not result.is_error
+    assert "[line truncated:" in result.text
+    assert len(result.text) < 2200
+
+
 def test_shell_powershell_utf8_and_explicit_truncation(tmp_path):
     tool = ShellTool({"_root": str(tmp_path), "shell": "powershell", "timeout_s": 20, "max_output_chars": 80})
     result = tool.run("Write-Output 'Привет, UTF-8'")

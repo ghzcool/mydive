@@ -296,11 +296,15 @@ def test_companion_service_identity_pairing_rpc_events_and_replay(tmp_path: Path
 
         health_status, health_body = _http_json(base_url, "/health")
         assert health_status == 200
-        assert health_body == {"ok": True, "service": "mydive-companion", "protocol": 1}
+        assert health_body["ok"] is True
+        assert health_body["service"] == "mydive-companion" and health_body["protocol"] == 1
+        assert isinstance(health_body["time"], int) and abs(health_body["time"] - int(time.time())) <= 5
 
         # Unauthenticated / tampered / replayed requests are refused.
         bad = seal_envelope(generate_key(), {"op": "snapshot"}, direction="request")
-        assert _http_json(base_url, "/api/v1/rpc", bad)[0] == 401
+        bad_status, bad_body = _http_json(base_url, "/api/v1/rpc", bad)
+        assert bad_status == 401
+        assert bad_body["error"] == "unauthorized" and bad_body.get("reason")
         assert _http_json(base_url, "/api/v1/rpc", {"v": 1})[0] == 401
         envelope = seal_envelope(secret, {"op": "ping"}, direction="request")
         first_status, first_body = _http_json(base_url, "/api/v1/rpc", envelope)

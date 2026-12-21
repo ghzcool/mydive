@@ -110,6 +110,10 @@ class CompanionServer:
                                 "ok": True,
                                 "service": _SERVER_NAME,
                                 "protocol": PROTOCOL_VERSION,
+                                # Unauthenticated server time (epoch seconds) lets the
+                                # phone synchronize envelope timestamps when its clock
+                                # differs from the computer clock.
+                                "time": int(time.time()),
                             },
                         )
                         return
@@ -141,14 +145,22 @@ class CompanionServer:
                             raise AuthError("replayed envelope")
                         with server_ref._fail_lock:
                             server_ref._consecutive_failures = 0
-                    except AuthError:
+                    except AuthError as exc:
+                        server_ref._log(f"[companion] rpc unauthorized: {exc}")
                         with server_ref._fail_lock:
                             server_ref._consecutive_failures = min(
                                 10, server_ref._consecutive_failures + 1
                             )
                             delay = min(0.5, 0.02 * server_ref._consecutive_failures)
                         time.sleep(delay)
-                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        self._send_json(
+                            401,
+                            {
+                                "ok": False,
+                                "error": "unauthorized",
+                                "reason": str(exc),
+                            },
+                        )
                         return
                     except Exception as exc:  # noqa: BLE001
                         server_ref._log(f"[companion] rpc open failed: {type(exc).__name__}: {exc}")

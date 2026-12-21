@@ -23,7 +23,7 @@ public final class CompanionClient {
     public interface Listener {
         void onConnectionState(boolean connected, String message);
 
-        void onAuthFailed();
+        void onAuthFailed(String reason);
 
         void onSnapshot(JSONObject snapshot);
 
@@ -113,7 +113,39 @@ public final class CompanionClient {
         });
     }
 
+    private void syncServerClock() {
+        HttpURLConnection connection = null;
+        try {
+            URL url = new URL(profile.url + "/health");
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            connection.setReadTimeout(CONNECT_TIMEOUT_MS);
+            connection.setRequestMethod("GET");
+            connection.setUseCaches(false);
+            connection.setRequestProperty("Accept", "application/json");
+            if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
+                String text = readAll(connection.getInputStream());
+                JSONObject body = new JSONObject(text);
+                long serverTime = body.optLong("time", 0L);
+                if (serverTime > 0L) {
+                    CompanionCrypto.setServerTimeSeconds(serverTime);
+                }
+            }
+        } catch (Exception ignored) {
+            // Keep the current clock offset; the request envelope still carries a timestamp.
+        } finally {
+            if (connection != null) {
+                try {
+                    connection.disconnect();
+                } catch (Exception ignored) {
+                    // ignore
+                }
+            }
+        }
+    }
+
     private void pollLoop() {
+        syncServerClock();
         long since = -1;
         long backoffMs = 1000;
         boolean hadConnection = false;
@@ -169,8 +201,9 @@ public final class CompanionClient {
                     }
                     post(() -> listener.onConnectionState(true, ""));
                 } catch (CompanionCrypto.AuthException auth) {
+                    final String reason = auth.getMessage() == null ? "unauthorized" : auth.getMessage();
                     if (running) {
-                        postTerminal(() -> listener.onAuthFailed());
+                        postTerminal(() -> listener.onAuthFailed(reason));
                     }
                     running = false;
                     break;
@@ -258,7 +291,15 @@ public final class CompanionClient {
             }
             int code = connection.getResponseCode();
             if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                throw new CompanionCrypto.AuthException("unauthorized");
+                String reason = "unauthorized";
+                try {
+                    String errorText = readAll(connection.getErrorStream());
+                    JSONObject errorBody = new JSONObject(errorText);
+                    reason = errorBody.optString("reason", errorBody.optString("error", reason));
+                } catch (Exception ignored) {
+                    // keep generic reason
+                }
+                throw new CompanionCrypto.AuthException(reason);
             }
             InputStream stream = code >= 200 && code < 300
                     ? connection.getInputStream() : connection.getErrorStream();
@@ -307,7 +348,8 @@ public final class CompanionClient {
                 boolean accepted = response.optBoolean("accepted", true);
                 post(() -> listener.onCommandResult(accepted, accepted ? "" : response.optString("error", "")));
             } catch (CompanionCrypto.AuthException auth) {
-                postTerminal(() -> listener.onAuthFailed());
+                final String reason = auth.getMessage() == null ? "unauthorized" : auth.getMessage();
+                postTerminal(() -> listener.onAuthFailed(reason));
             } catch (Exception exc) {
                 String message = exc.getMessage() == null ? exc.getClass().getSimpleName() : exc.getMessage();
                 post(() -> listener.onCommandResult(false, message));
@@ -328,7 +370,8 @@ public final class CompanionClient {
                 boolean accepted = response.optBoolean("accepted", false);
                 post(() -> listener.onVoiceResult(true, transcript, accepted, ""));
             } catch (CompanionCrypto.AuthException auth) {
-                postTerminal(() -> listener.onAuthFailed());
+                final String reason = auth.getMessage() == null ? "unauthorized" : auth.getMessage();
+                postTerminal(() -> listener.onAuthFailed(reason));
             } catch (Exception exc) {
                 String message = exc.getMessage() == null ? exc.getClass().getSimpleName() : exc.getMessage();
                 post(() -> listener.onVoiceResult(false, "", false, message));
@@ -348,7 +391,8 @@ public final class CompanionClient {
                 boolean ok = response.optBoolean("ok", false);
                 post(() -> listener.onControlResult(operation, ok));
             } catch (CompanionCrypto.AuthException auth) {
-                postTerminal(() -> listener.onAuthFailed());
+                final String reason = auth.getMessage() == null ? "unauthorized" : auth.getMessage();
+                postTerminal(() -> listener.onAuthFailed(reason));
             } catch (Exception exc) {
                 post(() -> listener.onControlResult(operation, false));
             }

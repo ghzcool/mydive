@@ -72,6 +72,47 @@ def test_search_files_by_mask_and_content_then_read_range(tmp_path):
 
 
 
+def test_search_files_clips_lines_total_output_and_skips_large_binary_files(tmp_path):
+    from mydive.tools.file_tools import SearchFilesTool
+
+    (tmp_path / "many.txt").write_text(
+        "\n".join(f"needle line {i} " + ("x" * 1000) for i in range(80)),
+        encoding="utf-8",
+    )
+    (tmp_path / "huge.log").write_text("needle huge\n" * 100000, encoding="utf-8")
+    (tmp_path / "binary.dat").write_bytes(b"\x00needle\x00")
+    tool = SearchFilesTool(
+        {
+            "_root": str(tmp_path),
+            "max_file_bytes": 200_000,
+            "max_line_chars": 120,
+            "max_output_chars": 3000,
+        }
+    )
+    result = tool.run(query="needle", max_results=40)
+    assert len(result.text) <= 3000
+    assert "Results: " in result.text and "shown of 80 found" in result.text
+    assert "output budget 3000 chars" in result.text or "max_results 40" in result.text
+    assert "skipped_large_files=1" in result.text
+    assert "skipped_binary_files=1" in result.text
+    assert "huge.log" not in result.text
+    # Individual matching lines are clipped (not the full 1000-char lines).
+    data_lines = [line for line in result.text.splitlines() if "many.txt:" in line]
+    assert data_lines and all(len(line) < 500 for line in data_lines)
+    assert any("chars]" in line for line in data_lines)
+
+    limited = SearchFilesTool({"_root": str(tmp_path), "max_file_bytes": 200_000}).run(
+        query="needle", max_results=2
+    )
+    assert "2 shown of 80 found" in limited.text and "max_results 2 reached" in limited.text
+
+
+def test_search_files_empty_result_header(tmp_path):
+    (tmp_path / "a.txt").write_text("nothing here\n", encoding="utf-8")
+    result = SearchFilesTool({"_root": str(tmp_path)}).run(query="absent_token")
+    assert "Results: 0 shown of 0 found" in result.text
+
+
 def test_list_dir_and_file_info_tools(tmp_path):
     from mydive.tools.file_tools import FileInfoTool, ListDirTool
 

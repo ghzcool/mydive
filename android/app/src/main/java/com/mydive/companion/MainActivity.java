@@ -402,8 +402,12 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     }
 
     @Override
-    public void onAuthFailed() {
-        setConnectionUi(false, getString(R.string.connection_auth_failed), R.color.danger);
+    public void onAuthFailed(String reason) {
+        String text = getString(R.string.connection_auth_failed);
+        if (reason != null && !reason.trim().isEmpty() && !"unauthorized".equalsIgnoreCase(reason.trim())) {
+            text = text + " [" + reason.trim() + "]";
+        }
+        setConnectionUi(false, text, R.color.danger);
     }
 
     @Override

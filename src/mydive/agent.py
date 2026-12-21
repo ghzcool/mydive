@@ -20,6 +20,30 @@ from .tools.base import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
 
+# Hard runtime cap for any single tool result before it enters the LLM context.
+# Individual tools have their own smaller budgets; this is the last line of
+# defense against one giant result (dumps, giant JSON, recursive search, etc.).
+MAX_TOOL_RESULT_CHARS = 24000
+_SEARCH_EMPTY_RE = re.compile(r"(?m)^Results:\s*0\b")
+_SEARCH_EMPTY_HINT = (
+    "Hint: two consecutive search_files calls returned no matches. Change approach "
+    "(narrower project folder, filename/extension mask, list_dir/read_file) or report the blocker; "
+    "do not repeat broad or identical empty searches."
+)
+
+
+def _cap_tool_result_text(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
+    raw = str(text or "")
+    if len(raw) <= limit:
+        return raw
+    marker = (
+        f"\n... [tool result truncated to {limit} chars (~{limit // 1024} KB); "
+        f"original {len(raw)} chars] ..."
+    )
+    keep = max(0, limit - len(marker))
+    return raw[:keep] + marker
+
+
 # The main coordinator session intentionally receives only standalone one-step
 # tools plus child_sessions. Multi-step/computer-use tools stay available to child
 # sessions, and the main prompt lists them so the model knows what to delegate.
@@ -1048,6 +1072,7 @@ class Agent:
         self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_text})
         tools_used: list[str] = []
+        empty_search_streak = 0
 
         for _step in range(self.max_steps):
             step_number = _step + 1
@@ -1101,10 +1126,23 @@ class Agent:
                 if self.on_tool_call:
                     self.on_tool_call(call)
                 self.current_tool_name = str(call.name)
-                try:
-                    result, status = self._execute_interruptible(call)
-                finally:
+                blocked_search = call.name == "search_files" and empty_search_streak >= 2
+                if blocked_search:
+                    result = ToolResult(
+                        text=(
+                            "Error: two consecutive search_files calls returned no matches. "
+                            "Do not repeat empty/broad searches; change approach (narrower project folder, "
+                            "filename/extension mask, list_dir/read_file) or report the blocker."
+                        ),
+                        is_error=True,
+                    )
+                    status = "done"
                     self.current_tool_name = ""
+                else:
+                    try:
+                        result, status = self._execute_interruptible(call)
+                    finally:
+                        self.current_tool_name = ""
                 if status in {"cancelled", "interrupt"}:
                     reason = (
                         "Task cancelled by user."
@@ -1129,6 +1167,27 @@ class Agent:
                         interrupted = True
                         self._interrupt_event.clear()
                     break
+                if status == "done":
+                    if call.name == "search_files" and not result.is_error:
+                        if _SEARCH_EMPTY_RE.search(str(result.text)):
+                            empty_search_streak += 1
+                            if empty_search_streak >= 2:
+                                result = ToolResult(
+                                    text=str(result.text) + "\n" + _SEARCH_EMPTY_HINT,
+                                    images=result.images,
+                                    is_error=result.is_error,
+                                )
+                        else:
+                            empty_search_streak = 0
+                    elif call.name != "search_files":
+                        empty_search_streak = 0
+                    capped_text = _cap_tool_result_text(str(result.text))
+                    if capped_text != result.text:
+                        result = ToolResult(
+                            text=capped_text,
+                            images=result.images,
+                            is_error=result.is_error,
+                        )
                 if self.on_tool_result:
                     self.on_tool_result(call, result)
                 self.messages.append(

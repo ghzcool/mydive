@@ -14,7 +14,33 @@ from typing import Any
 from .base import Tool, ToolResult
 
 _TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp1251", "cp866", "koi8-r")
-_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache"}
+_SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".gradle",
+    ".idea",
+    "build",
+    "dist",
+    "target",
+    "out",
+}
+SEARCH_DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
+SEARCH_DEFAULT_MAX_LINE_CHARS = 300
+SEARCH_DEFAULT_MAX_OUTPUT_CHARS = 24000
+SEARCH_OUTPUT_HEADER_RESERVE = 900
+
+
+def _clip_search_line(value: str, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return text[: max(0, limit - 24)] + f" ...[+{omitted} chars]"
 
 
 def _resolve(root: Path, path: str) -> Path:
@@ -392,7 +418,10 @@ class SearchFilesTool(Tool):
     description = (
         "Search files by filename mask (glob pattern) and/or by text content (substring or regex), returning "
         "file paths or matching line numbers without reading whole files. Use the returned line numbers with "
-        "read_file start_line/end_line to read only the relevant fragment."
+        "read_file start_line/end_line to read only the relevant fragment. Search only narrow project folders "
+        "(never entire drives or broad multi-project roots); prefer filename masks/extensions first, then content. "
+        "Large/binary files are skipped and each line/output is clipped to a small budget with an explicit "
+        "truncation notice."
     )
     parameters = {
         "type": "object",
@@ -412,6 +441,16 @@ class SearchFilesTool(Tool):
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
         self._root = Path(str(self.options.get("_root", "."))).expanduser()
+        self.max_file_bytes = max(
+            1024, int(self.options.get("max_file_bytes", SEARCH_DEFAULT_MAX_FILE_BYTES) or SEARCH_DEFAULT_MAX_FILE_BYTES)
+        )
+        self.max_line_chars = max(
+            80, int(self.options.get("max_line_chars", SEARCH_DEFAULT_MAX_LINE_CHARS) or SEARCH_DEFAULT_MAX_LINE_CHARS)
+        )
+        self.max_output_chars = max(
+            1000,
+            int(self.options.get("max_output_chars", SEARCH_DEFAULT_MAX_OUTPUT_CHARS) or SEARCH_DEFAULT_MAX_OUTPUT_CHARS),
+        )
 
     def run(
         self,
@@ -432,6 +471,7 @@ class SearchFilesTool(Tool):
         limit = max(1, min(5000, int(max_results or 200)))
         flags = 0 if case_sensitive else re.IGNORECASE
         compiled = None
+        text_needle: str | None = None
         if needle is not None and str(needle) != "":
             if regex:
                 try:
@@ -442,9 +482,6 @@ class SearchFilesTool(Tool):
                 text_needle = str(needle)
                 if not case_sensitive:
                     text_needle = text_needle.lower()
-        else:
-            text_needle = None
-        files = []
         if root.is_file():
             candidates = [root]
         else:
@@ -461,20 +498,53 @@ class SearchFilesTool(Tool):
                         continue
                     if fnmatch.fnmatch(filename.lower(), glob_mask.lower()):
                         candidates.append(current / filename)
+
         results: list[str] = []
-        match_count = 0
+        stored_chars = 0
+        body_budget = max(500, self.max_output_chars - SEARCH_OUTPUT_HEADER_RESERVE)
+        found_total = 0
+        output_truncated = False
+        skipped_large = 0
+        skipped_binary = 0
+        files_scanned = 0
+
+        def store_result(candidate: Path, line_no: int | None, line_text: str | None) -> None:
+            nonlocal stored_chars, output_truncated
+            if len(results) >= limit or output_truncated:
+                return
+            if line_no is None:
+                entry = str(candidate)
+            else:
+                clean = " ".join(str(line_text or "").strip().split())
+                clean = _clip_search_line(clean, self.max_line_chars)
+                entry = f"{candidate}:{line_no}: {clean}"
+            entry = _clip_search_line(entry, max(self.max_line_chars + 80, 400))
+            cost = len(entry) + 1
+            if stored_chars + cost > body_budget:
+                output_truncated = True
+                return
+            results.append(entry)
+            stored_chars += cost
+
         for candidate in candidates:
-            if len(results) >= limit:
-                break
             if needle is None or str(needle) == "":
-                results.append(str(candidate))
-                match_count += 1
+                found_total += 1
+                store_result(candidate, None, None)
                 continue
+            try:
+                size = candidate.stat().st_size
+            except OSError:
+                continue
+            if size > self.max_file_bytes:
+                skipped_large += 1
+                continue
+            files_scanned += 1
             try:
                 raw = candidate.read_bytes()
             except OSError:
                 continue
             if b"\x00" in raw:
+                skipped_binary += 1
                 continue
             text, _enc = _decode_bytes(raw, "auto")
             for line_no, line in enumerate(text.splitlines(), start=1):
@@ -484,17 +554,30 @@ class SearchFilesTool(Tool):
                     haystack = line if case_sensitive else line.lower()
                     found = bool(text_needle) and text_needle in haystack
                 if found:
-                    results.append(f"{candidate}:{line_no}: {line.strip()}")
-                    match_count += 1
-                    if len(results) >= limit:
-                        break
+                    found_total += 1
+                    store_result(candidate, line_no, line)
+
+        truncated_limit = found_total > len(results)
+        limit_hit = len(results) >= limit and found_total >= limit and not output_truncated
         header = [
             f"Search root: {root}",
             f"Mask: {glob_mask}",
             f"Query: {needle!r}" if needle is not None and str(needle) != "" else "Query: (filename mask only)",
-            f"Results: {len(results)}" + (f" (limit {limit} reached)" if len(results) >= limit else ""),
+            f"Results: {len(results)} shown of {found_total} found"
+            + (f" (max_results {limit} reached)" if limit_hit else "")
+            + (f" (output budget {self.max_output_chars} chars reached)" if output_truncated else ""),
+            f"Limits: files <= {self.max_file_bytes} bytes, lines <= {self.max_line_chars} chars, output <= {self.max_output_chars} chars; "
+            f"skipped_large_files={skipped_large}, skipped_binary_files={skipped_binary}, files_scanned={files_scanned}",
         ]
-        return ToolResult(text="\n".join(header + ["---"] + results))
+        if truncated_limit or output_truncated:
+            header.append(
+                "Hint: narrow the folder/extension mask or use read_file on a specific found path; do not run broad recursive searches."
+            )
+        text = "\n".join(header + ["---"] + results)
+        if len(text) > self.max_output_chars:
+            marker = "\n... [search output truncated]"
+            text = text[: max(0, self.max_output_chars - len(marker))] + marker
+        return ToolResult(text=text)
 
 
 

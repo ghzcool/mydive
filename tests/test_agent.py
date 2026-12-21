@@ -1,6 +1,6 @@
 from typing import Any
 
-from mydive.agent import Agent
+from mydive.agent import Agent, MAX_TOOL_RESULT_CHARS
 from mydive.llm.base import LLMClient, LLMResponse, ToolCall
 from mydive.tools.base import ImageAttachment, Tool, ToolRegistry, ToolResult
 
@@ -104,6 +104,60 @@ def test_agent_attaches_images_as_user_message():
     assert isinstance(image_msg["content"], list)
     assert image_msg["content"][1]["type"] == "image_url"
     assert image_msg["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_agent_caps_giant_tool_result_before_context_and_blocks_repeated_empty_searches():
+    class HugeTool(Tool):
+        name = "huge"
+        description = "huge"
+
+        def run(self) -> ToolResult:  # type: ignore[override]
+            return ToolResult(text="start " + ("Z" * 100000) + " end")
+
+    class EmptySearchTool(Tool):
+        name = "search_files"
+        description = "search"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def run(self) -> ToolResult:  # type: ignore[override]
+            self.calls += 1
+            return ToolResult(text="Search root: .\nResults: 0 shown of 0 found\n---")
+
+    registry = ToolRegistry()
+    registry.register(HugeTool())
+    search = EmptySearchTool()
+    registry.register(search)
+    registry.register(EchoTool())
+    llm = FakeLLM(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="h1", name="huge", arguments={})]),
+            LLMResponse(tool_calls=[ToolCall(id="s1", name="search_files", arguments={})]),
+            LLMResponse(tool_calls=[ToolCall(id="s2", name="search_files", arguments={})]),
+            LLMResponse(tool_calls=[ToolCall(id="s3", name="search_files", arguments={})]),
+            LLMResponse(tool_calls=[ToolCall(id="e1", name="echo", arguments={"text": "reset"})]),
+            LLMResponse(tool_calls=[ToolCall(id="s4", name="search_files", arguments={})]),
+            LLMResponse(content="done"),
+        ]
+    )
+    agent = Agent(llm, registry, max_steps=10)
+    assert agent.run("work") == "done"
+    # Giant result is capped at runtime before entering the conversation.
+    tool_messages = [
+        m for messages in llm.seen_messages for m in messages if m.get("role") == "tool"
+    ]
+    huge = next(m for m in tool_messages if m.get("tool_call_id") == "h1")
+    assert len(huge["content"]) <= MAX_TOOL_RESULT_CHARS
+    assert "tool result truncated" in huge["content"]
+    # Third consecutive empty search is refused; another tool resets the guard.
+    assert search.calls == 3  # s1, s2, s4; s3 blocked
+    refused = next(m for m in tool_messages if m.get("tool_call_id") == "s3")
+    assert "two consecutive search_files calls returned no matches" in refused["content"]
+    second = next(m for m in tool_messages if m.get("tool_call_id") == "s2")
+    assert "two consecutive search_files calls returned no matches" in second["content"]
 
 
 def test_unknown_tool_reports_error_to_model():

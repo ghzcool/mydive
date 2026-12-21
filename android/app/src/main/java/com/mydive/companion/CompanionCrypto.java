@@ -27,8 +27,21 @@ public final class CompanionCrypto {
     private static final byte[] REQUEST_INFO = "request".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RESPONSE_INFO = "response".getBytes(StandardCharsets.US_ASCII);
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static volatile long clockOffsetMs = 0L;
 
     private CompanionCrypto() {
+    }
+
+    /** Synchronize envelope timestamps with the desktop server clock (from GET /health). */
+    public static void setServerTimeSeconds(long serverTimeSeconds) {
+        if (serverTimeSeconds <= 0) {
+            return;
+        }
+        clockOffsetMs = serverTimeSeconds * 1000L - System.currentTimeMillis();
+    }
+
+    public static long nowSeconds() {
+        return (System.currentTimeMillis() + clockOffsetMs) / 1000L;
     }
 
     public static final class AuthException extends Exception {
@@ -86,7 +99,7 @@ public final class CompanionCrypto {
     }
 
     public static JSONObject seal(byte[] secret, JSONObject payload, boolean request) throws Exception {
-        long ts = System.currentTimeMillis() / 1000L;
+        long ts = nowSeconds();
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(nonce);
         String nonceText = encodeB64u(nonce);
@@ -113,7 +126,7 @@ public final class CompanionCrypto {
         if (version != PROTOCOL_VERSION) {
             throw new AuthException("unsupported protocol version");
         }
-        long now = System.currentTimeMillis() / 1000L;
+        long now = nowSeconds();
         if (Math.abs(now - ts) > MAX_CLOCK_SKEW_S) {
             throw new AuthException("envelope timestamp outside window");
         }

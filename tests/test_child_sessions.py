@@ -397,6 +397,9 @@ def test_prompt_and_tool_require_immediate_reusable_child_delegation():
     assert "reused" in CHILD_SYSTEM_PROMPT
     assert "concise factual report" in CHILD_SYSTEM_PROMPT
     assert "Do not restate the task" in CHILD_SYSTEM_PROMPT
+    assert "never run recursive content searches over broad roots" in CHILD_SYSTEM_PROMPT
+    assert "narrow project folders" in CHILD_SYSTEM_PROMPT
+    assert "two searches/searches with the same approach return no results" in CHILD_SYSTEM_PROMPT
     task_schema = ChildSessionsTool().parameters["properties"]["task"]["description"]
     assert "Do NOT include memory/skills entries" in task_schema
 

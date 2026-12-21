@@ -19,6 +19,21 @@ from ..proc import hidden_process_kwargs
 from ..temp_paths import tool_temp_root
 from .base import Tool, ToolResult
 
+SHELL_DEFAULT_MAX_OUTPUT_CHARS = 6000
+SHELL_MAX_LINE_CHARS = 500
+
+
+def _clip_long_lines(text: str, max_line_chars: int = SHELL_MAX_LINE_CHARS) -> str:
+    limit = max(80, int(max_line_chars))
+    lines: list[str] = []
+    for line in str(text or "").splitlines():
+        if len(line) > limit:
+            omitted = len(line) - limit
+            lines.append(line[: max(0, limit - 24)] + f" ...[line truncated: {omitted} chars]")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
 DANGEROUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("recursive/forced delete", re.compile(r"\brm\s+(-[a-z]*[rf][a-z]*\s+)+", re.IGNORECASE)),
     ("PowerShell recursive delete", re.compile(r"\bremove-item\b.*(?:\s)(-recurse|-r)\b", re.IGNORECASE)),
@@ -193,7 +208,10 @@ class ShellTool(Tool):
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
         self.default_timeout = int(self.options.get("timeout_s", 60))
-        self.max_output_chars = int(self.options.get("max_output_chars", 8000))
+        self.max_output_chars = int(self.options.get("max_output_chars", SHELL_DEFAULT_MAX_OUTPUT_CHARS))
+        self.max_line_chars = max(
+            80, int(self.options.get("max_line_chars", SHELL_MAX_LINE_CHARS) or SHELL_MAX_LINE_CHARS)
+        )
         self.default_shell = str(self.options.get("shell", "powershell") or "powershell").strip().lower()
         self.encoding = str(self.options.get("encoding", "utf-8") or "utf-8").strip() or "utf-8"
         self._root = Path(str(self.options.get("_root", "."))).expanduser()
@@ -346,16 +364,20 @@ class ShellTool(Tool):
             tail_count = 200 if tail is None else int(tail)
             if tail_count > 0:
                 lines = lines[-tail_count:]
+            shown = len(lines)
+            clipped = _clip_long_lines("\n".join(lines), self.max_line_chars) if lines else ""
+            body, body_meta = _truncate(clipped, self.max_output_chars) if clipped else ("", {"truncated": False})
             header = [
                 f"job_id: {job['job_id']}",
                 f"status: {job.get('status', 'unknown')}",
                 f"exit_code: {job.get('exit_code') if job.get('exit_code') is not None else 'running'}",
                 f"log_path: {path}",
-                f"lines_total: {total}; matched: {matched}; shown: {len(lines)}"
+                f"lines_total: {total}; matched: {matched}; shown: {shown}"
                 + (f"; filter={filter!r}" if filter else "")
-                + (f"; tail={tail_count}" if tail_count > 0 else "; tail=all"),
+                + (f"; tail={tail_count}" if tail_count > 0 else "; tail=all")
+                + (f"; truncated={body_meta.get('original_chars', 0)}->{body_meta.get('shown_chars', 0)} chars" if body_meta.get("truncated") else ""),
             ]
-            return ToolResult(text="\n".join(header + ["---"] + lines))
+            return ToolResult(text="\n".join(header + ["---"] + ([body] if body else [])))
         if op in {"stop", "kill"}:
             job = self._job_info(str(job_id or "").strip())
             proc = job.get("proc")
@@ -431,6 +453,7 @@ class ShellTool(Tool):
                             _decode(stderr_b, self.encoding),
                             self.max_output_chars,
                             prefix="Cancelled by user.",
+                            max_line_chars=self.max_line_chars,
                         ),
                         is_error=True,
                     )
@@ -448,6 +471,7 @@ class ShellTool(Tool):
                                 _decode(stderr_b, self.encoding),
                                 self.max_output_chars,
                                 prefix=f"Timed out after {timeout}s.",
+                                max_line_chars=self.max_line_chars,
                             ),
                             is_error=True,
                         )
@@ -457,6 +481,7 @@ class ShellTool(Tool):
                     _decode(stdout_b, self.encoding),
                     _decode(stderr_b, self.encoding),
                     self.max_output_chars,
+                    max_line_chars=self.max_line_chars,
                 )
             )
         finally:
@@ -513,11 +538,14 @@ def _format_result(
     stderr: str,
     limit: int,
     prefix: str = "",
+    max_line_chars: int = SHELL_MAX_LINE_CHARS,
 ) -> str:
     lines: list[str] = []
     if prefix:
         lines.append(prefix)
     lines.append(f"exit_code: {code}")
+    stdout = _clip_long_lines(stdout, max_line_chars)
+    stderr = _clip_long_lines(stderr, max_line_chars)
     stdout_text, stdout_meta = _truncate(stdout, limit) if stdout.strip() else ("", {"truncated": False})
     stderr_text, stderr_meta = _truncate(stderr, limit) if stderr.strip() else ("", {"truncated": False})
     if stdout_meta.get("truncated") or stderr_meta.get("truncated"):
