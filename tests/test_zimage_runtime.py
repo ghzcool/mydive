@@ -217,6 +217,51 @@ def test_diffusers_backend_load_generate_reference_cancel_unload(tmp_path: Path)
     backend.unload()  # idempotent
 
 
+def test_remove_frozen_stub_modules_removes_av_stub_and_keeps_real_modules(monkeypatch):
+    import sys
+
+    from mydive.stt.compat import remove_frozen_stub_modules
+
+    stub = types.ModuleType("av")
+    stub.__file__ = ""
+    stub.__spec__ = None
+    stub.__loader__ = None
+    stub.__path__ = []
+    monkeypatch.setitem(sys.modules, "av", stub)
+    real = types.ModuleType("demo_real_module")
+    real.__file__ = "C:/demo/real.py"
+    real.__spec__ = object()
+    monkeypatch.setitem(sys.modules, "demo_real_module", real)
+    removed = remove_frozen_stub_modules()
+    assert "av" in removed and "av" not in sys.modules
+    assert "demo_real_module" not in removed and "demo_real_module" in sys.modules
+
+
+def test_import_runtime_removes_frozen_stubs_before_importing_torch(tmp_path: Path, monkeypatch):
+    import sys
+
+    import mydive.images.zimage_runtime as zr
+
+    stub = types.ModuleType("av")
+    stub.__file__ = ""
+    stub.__spec__ = None
+    stub.__loader__ = None
+    stub.__path__ = []
+    monkeypatch.setitem(sys.modules, "av", stub)
+    monkeypatch.setattr(zr, "missing_runtime_modules", lambda: [])
+    seen: list[tuple[str, bool]] = []
+
+    def fake_import(name: str):
+        seen.append((name, "av" in sys.modules))
+        return types.SimpleNamespace(name=name)
+
+    monkeypatch.setattr(zr.importlib, "import_module", fake_import)
+    backend = zr.DiffusersZImageBackend({}, "q4_k_s", tmp_path / "models")
+    backend._import_runtime()
+    assert seen == [("torch", False), ("diffusers", False), ("transformers", False)]
+    assert "av" not in sys.modules
+
+
 def test_pyinstaller_spec_bundles_timeit_and_optional_runtime_stdlib():
     spec = Path(__file__).resolve().parents[1] / "packaging" / "mydive.spec"
     text = spec.read_text(encoding="utf-8")
@@ -233,3 +278,4 @@ def test_pyinstaller_spec_bundles_timeit_and_optional_runtime_stdlib():
     ):
         assert f'"{name}"' in text
     assert 'collect_submodules("mydive")' in text
+    assert '"tqdm"' in text  # tqdm.contrib is imported dynamically by transformers

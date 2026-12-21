@@ -71,6 +71,7 @@ collect_packages = [
     "tomlkit",
     "cryptography",
     "qrcode",
+    "tqdm",
 ]
 for package in collect_packages:
     try:

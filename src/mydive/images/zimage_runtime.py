@@ -103,6 +103,11 @@ class DiffusersZImageBackend(LocalImageBackend):
             )
 
     def _import_runtime(self):
+        # PyInstaller/torch inspect init breaks on synthetic frozen stubs with
+        # __file__ == "" (notably the optional PyAV stub); remove them first.
+        from ..stt.compat import remove_frozen_stub_modules
+
+        remove_frozen_stub_modules()
         self.ensure_dependencies()
         _prepare_extra_site()
         torch = importlib.import_module("torch")

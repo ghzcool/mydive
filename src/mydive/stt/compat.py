@@ -46,3 +46,28 @@ def ensure_pyav_compat() -> None:
 
     stub.__getattr__ = _stub_getattr  # type: ignore[attr-defined]
     sys.modules["av"] = stub
+
+
+def remove_frozen_stub_modules() -> list[str]:
+    """Remove synthetic frozen-build stubs with empty ``__file__`` from ``sys.modules``.
+
+    PyInstaller/torch initialization runs ``inspect`` against loaded modules. A
+    synthetic stub (notably ``av``) with ``__file__ == ""`` and no spec/loader
+    makes inspect/PyInstaller hooks fail with misleading circular-import errors.
+    Remove such stubs before importing torch; PyAV is only optional for audio-file
+    decoding and MyDive passes numpy audio directly.
+    """
+    removed: list[str] = []
+    for name, module in list(sys.modules.items()):
+        if module is None:
+            continue
+        try:
+            origin = getattr(module, "__file__", None)
+            spec = getattr(module, "__spec__", None)
+            loader = getattr(module, "__loader__", None)
+        except Exception:  # noqa: BLE001 - broken modules must not block cleanup
+            continue
+        if origin == "" and (spec is None or name == "av") and (loader is None or name == "av"):
+            sys.modules.pop(name, None)
+            removed.append(name)
+    return removed

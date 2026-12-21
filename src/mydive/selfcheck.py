@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -197,6 +199,60 @@ def run_selfcheck() -> int:
             checks["imagegen_runtime"] = (
                 "optional missing: " + ", ".join(runtime_info["missing"])
             )
+        if str(os.environ.get("MYDIVE_IMAGEGEN_CHECK", "") or "").strip() in {"1", "true", "yes"}:
+            if not runtime_info["available"]:
+                checks["imagegen_generation"] = (
+                    "FAIL: runtime missing: " + ", ".join(runtime_info["missing"])
+                )
+                ok = False
+            else:
+                try:
+                    from .config import Config
+                    from .images.local_model import LocalGenerationRequest
+                    from .images.zimage_runtime import DiffusersZImageBackend
+
+                    smoke_cfg = Config.load(cfg_path)
+                    options = dict(smoke_cfg.section("images.zimage") or {})
+                    profile = str(
+                        options.get("model_profile")
+                        or smoke_cfg.get("images.zimage.model_profile", "q4_k_s")
+                        or "q4_k_s"
+                    )
+                    models_dir = smoke_cfg.resolve_path(
+                        str(options.get("models_dir") or smoke_cfg.get("images.zimage.models_dir", "models"))
+                    )
+                    backend = DiffusersZImageBackend(options, profile, models_dir)
+                    started = time.monotonic()
+                    backend.load()
+                    try:
+                        result = backend.generate(
+                            LocalGenerationRequest(
+                                prompt="a red apple on a wooden table, selfcheck",
+                                width=256,
+                                height=256,
+                                steps=2,
+                                seed=12345,
+                            )
+                        )
+                    finally:
+                        backend.unload()
+                    elapsed = round(time.monotonic() - started, 1)
+                    data = bytes(result.data or b"")
+                    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise RuntimeError("generated image is not a valid PNG")
+                    out_path = data_dir / "artifacts" / "images" / "imagegen-selfcheck.png"
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(data)
+                    checks["imagegen_generation"] = (
+                        f"ok: {result.width}x{result.height}, {len(data)} bytes, "
+                        f"elapsed={elapsed}s, saved={out_path}"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    detail = traceback.format_exc()
+                    checks["imagegen_generation"] = (
+                        f"FAIL: {type(exc).__name__}: {exc}\n{detail[-4000:]}"
+                    )
+                    ok = False
         from .tools.imagemagick import find_magick_executable
 
         magick_exe = find_magick_executable(data_dir)
