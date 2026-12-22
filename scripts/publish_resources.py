@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,15 +23,38 @@ API = "https://api.github.com"
 BASE_URL = f"https://github.com/{REPO}/releases/download/{RESOURCES_TAG}/"
 
 
-def main() -> int:
+def _token() -> str:
     token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
-        print("GITHUB_TOKEN is required")
-        return 2
+    if token:
+        return token
+    proc = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError("no GitHub token in GITHUB_TOKEN or git credentials")
+
+
+def _chunks(path: Path, size: int = 1024 * 1024):
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(size)
+            if not block:
+                break
+            yield block
+
+
+def main() -> int:
+    token = _token()
     version = sys.argv[1] if len(sys.argv) > 1 else "1.0.0"
     root = Path(__file__).resolve().parents[1]
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "mydive-publish-resources", "Accept": "application/vnd.github+json"}
-    client = httpx.Client(headers=headers, timeout=1800.0, follow_redirects=True)
+    client = httpx.Client(headers=headers, timeout=httpx.Timeout(connect=30.0, read=3600.0, write=3600.0, pool=30.0), follow_redirects=True)
 
     rel_resp = client.get(f"{API}/repos/{REPO}/releases/tags/{RESOURCES_TAG}")
     if rel_resp.status_code == 404:
@@ -75,12 +99,11 @@ def main() -> int:
         file_path = root / entry["path"]
         upload_url = f"https://uploads.github.com/repos/{REPO}/releases/{release['id']}/assets?name={asset_name}"
         print(f"uploading {entry['path']} ({entry['size']} bytes) ...")
-        with file_path.open("rb") as fh:
-            up = client.post(
-                upload_url,
-                headers={"Content-Type": "application/octet-stream", "Content-Length": str(entry["size"])},
-                content=fh,
-            )
+        up = client.post(
+            upload_url,
+            headers={"Content-Type": "application/octet-stream", "Content-Length": str(entry["size"])},
+            content=_chunks(file_path),
+        )
         up.raise_for_status()
         data = up.json()
         if data.get("state") != "uploaded":

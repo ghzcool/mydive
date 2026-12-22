@@ -233,24 +233,77 @@ def test_resources_manifest_skips_legacy_sdcpp_entries():
             {"path": "sdcpp/sd-server.exe", "sha256": "b", "size": 2},
             {"path": "sdcpp/stable-diffusion.dll", "sha256": "c", "size": 3},
             {"path": "deps/playwright.zip", "sha256": "d", "size": 4},
+            {"path": "deps/sdcpp.zip", "sha256": "e", "size": 5},
         ],
     }
     _version, _base, files = parse_manifest(manifest)
     paths = [item.path for item in files]
     assert "sdcpp/sd-server.exe" not in paths and "sdcpp/stable-diffusion.dll" not in paths
     assert "models/vosk-model-small-ru-0.22/file" in paths
-    assert "deps/playwright.zip" in paths
+    assert "deps/playwright.zip" in paths and "deps/sdcpp.zip" in paths
 
 
-def test_distribution_bundles_sdcpp_runtime():
+def test_sdcpp_runtime_discovered_from_extracted_resource_pack(tmp_path: Path):
+    root = tmp_path / "data"
+    pack_dir = root / "deps" / "_extracted" / "sdcpp-123-456"
+    runtime = _write_runtime(pack_dir)
+    (pack_dir / ".ready").write_text("ok", encoding="utf-8")
+    info = sdcpp_runtime_status(root)
+    assert find_runtime_dir(root) == runtime
+    assert info["available"] is True and info["runtime_dir"] == str(runtime)
+    assert "deps/sdcpp.zip" in info.get("install_hint", "") or not info.get("install_hint")
+
+
+def test_build_dependency_packs_creates_root_level_sdcpp_zip(tmp_path: Path, monkeypatch):
+    import importlib.util
+    import shutil
+    import sys
+    import zipfile
+
+    from mydive.deps import extract_dependency_packs
+
+    script = ROOT_SRC / "scripts" / "build_dependency_packs.py"
+    spec = importlib.util.spec_from_file_location("mydive_build_dependency_packs", script)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = tmp_path / "sdcpp"
+    source.mkdir()
+    for name in module.SDCPP_FILES:
+        (source / name).write_bytes(b"MZ" + name.encode("utf-8"))
+    (source / "ggml.txt").write_text("info", encoding="utf-8")
+    (source / "index.html").write_text("not packed", encoding="utf-8")
+    target = module.build_sdcpp_pack(source, tmp_path / "deps")
+    with zipfile.ZipFile(target) as archive:
+        names = set(archive.namelist())
+    assert names == set(module.SDCPP_FILES) | {"ggml.txt"}
+    assert "index.html" not in names
+
+    data = tmp_path / "data"
+    deps_dir = data / "deps"
+    deps_dir.mkdir(parents=True)
+    shutil.copyfile(target, deps_dir / "sdcpp.zip")
+    old_path = list(sys.path)
+    try:
+        extracted = extract_dependency_packs(deps_dir)
+        assert extracted and find_runtime_dir(data) == extracted[0]
+        assert sdcpp_runtime_status(data)["available"] is True
+    finally:
+        sys.path[:] = old_path
+
+
+def test_distribution_publishes_sdcpp_runtime_as_resource_pack():
     builder = (ROOT_SRC / "scripts" / "build_installer.ps1").read_text(encoding="utf-8")
     assert "runtimeStage = Join-Path $root \"sdcpp\"" in builder
     assert "MYDIVE_SDCPP_DIR" in builder
     assert "sd-server.exe" in builder and "stable-diffusion.dll" in builder
-    assert "dist\\MyDive\\_internal\\sdcpp" in builder
-    assert "Copy-Item -Path (Join-Path $runtimeStage" in builder
+    assert "dist\\MyDive\\_internal\\sdcpp" not in builder
+    assert "Copy-Item -Path (Join-Path $runtimeStage" not in builder
+    assert "scripts\\build_dependency_packs.py" in builder
     spec = (ROOT_SRC / "packaging" / "mydive.spec").read_text(encoding="utf-8")
     assert '(str(runtime_dir), "sdcpp")' not in spec
+    packs = (ROOT_SRC / "scripts" / "build_dependency_packs.py").read_text(encoding="utf-8")
+    assert '"sdcpp"' in packs and "build_sdcpp_pack" in packs and "sdcpp.zip" in packs
 
 
 def test_zimage_model_catalog_urls_are_pinned_to_verified_hf_revisions():

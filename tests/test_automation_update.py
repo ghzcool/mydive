@@ -316,12 +316,25 @@ def test_desktop_update_resources_ensures_missing_media_tools(tmp_path: Path, mo
         }
 
     monkeypatch.setattr(desktop_app, "ensure_portable_media_tools", fake_ensure)
+    import zipfile
+
+    from mydive.images.sdcpp_runtime import RUNTIME_FILES, find_runtime_dir, sdcpp_runtime_status
+
+    deps_dir = tmp_path / "deps"
+    deps_dir.mkdir()
+    with zipfile.ZipFile(deps_dir / "sdcpp.zip", "w") as archive:
+        for name in RUNTIME_FILES:
+            archive.writestr(name, b"MZ" + b"0" * 16)
     desktop_app.DesktopController.update_resources(controller, manual=False)
     assert done.wait(3.0)
     payload = payloads[0]
     assert payload["error"] == ""
     assert payload["result"]["media_installed"] == ["imagemagick", "ffmpeg"]
     assert media_calls == [tmp_path]
+    runtime_dir = find_runtime_dir(tmp_path)
+    assert runtime_dir is not None and runtime_dir.parent.name == "_extracted"
+    assert sdcpp_runtime_status(tmp_path)["available"] is True
+    assert payload["result"]["extracted_packs"]
 
 
 def test_installer_resources_shows_download_progress(tmp_path: Path):

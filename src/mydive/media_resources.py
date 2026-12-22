@@ -27,6 +27,9 @@ IMAGEMAGICK_SHA256 = "19fa9c5a02bbcb3f980f47b27d2fc3170dc94839dcd412661526676fd9
 IMAGEMAGICK_SIZE = 12325936
 
 FFMPEG_ASSET_NAME = "ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+SEVENZIP_URL = "https://www.7-zip.org/a/7zr.exe"
+SEVENZIP_SHA256 = "256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282"
+SEVENZIP_SIZE = 602624
 FFMPEG_FALLBACK_URL = (
     "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/"
     + FFMPEG_ASSET_NAME
@@ -79,15 +82,61 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
         zf.extractall(dest)
 
 
-def _find_tar_executable() -> str:
-    found = shutil.which("tar.exe") or shutil.which("tar")
-    if found:
-        return found
+def _reset_extract_dir(dest: Path) -> None:
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True, exist_ok=True)
+
+
+def _extract_7z_with_tool(tool: Path, archive: Path, dest: Path) -> None:
+    from .proc import hidden_process_kwargs
+
+    _reset_extract_dir(dest)
+    proc = subprocess.run(
+        [str(tool), "x", str(archive), f"-o{dest}", "-y"],
+        capture_output=True,
+        timeout=300,
+        **hidden_process_kwargs(),
+    )
+    if int(proc.returncode or 0) != 0:
+        detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(f"{tool.name} failed to extract {archive.name}: {detail[:300]}")
+    if not any(dest.iterdir()):
+        raise RuntimeError(f"{tool.name} extracted no files from {archive.name}")
+
+
+def _extract_7z_with_7zr(archive: Path, dest: Path) -> None:
+    tool = dest.parent / "7zr.exe"
+    _download_file(
+        SEVENZIP_URL,
+        tool,
+        expected_sha256=SEVENZIP_SHA256,
+        expected_size=SEVENZIP_SIZE,
+        timeout=60.0,
+    )
+    _extract_7z_with_tool(tool, archive, dest)
+
+
+def _extract_7z_with_system_tar(archive: Path, dest: Path) -> None:
+    from .proc import hidden_process_kwargs
+
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
-    candidate = Path(system_root) / "System32" / "tar.exe"
-    if candidate.is_file():
-        return str(candidate)
-    raise RuntimeError("Windows tar.exe is required to extract ImageMagick .7z archive")
+    tar = Path(system_root) / "System32" / "tar.exe"
+    if not tar.is_file():
+        found = shutil.which("tar.exe")
+        if not found:
+            raise RuntimeError("System32 tar.exe is not available")
+        tar = Path(found)
+    _reset_extract_dir(dest)
+    proc = subprocess.run(
+        [str(tar), "-xf", str(archive), "-C", str(dest)],
+        capture_output=True,
+        timeout=300,
+        **hidden_process_kwargs(),
+    )
+    if int(proc.returncode or 0) != 0:
+        detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(f"{tar.name} failed to extract {archive.name}: {detail[:300]}")
 
 
 def _extract_archive(archive: Path, dest: Path) -> None:
@@ -98,19 +147,18 @@ def _extract_archive(archive: Path, dest: Path) -> None:
         _safe_extract_zip(archive, dest)
         return
     if suffix == ".7z":
-        tar = _find_tar_executable()
-        from .proc import hidden_process_kwargs
-
-        proc = subprocess.run(
-            [tar, "-xf", str(archive), "-C", str(dest)],
-            capture_output=True,
-            timeout=300,
-            **hidden_process_kwargs(),
-        )
-        if int(proc.returncode or 0) != 0:
-            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
-            raise RuntimeError(f"failed to extract {archive.name}: {detail[:300]}")
-        return
+        errors: list[str] = []
+        try:
+            _extract_7z_with_7zr(archive, dest)
+            return
+        except Exception as exc:  # noqa: BLE001 - fall back to the OS extractor
+            errors.append(f"7zr: {type(exc).__name__}: {exc}")
+        try:
+            _extract_7z_with_system_tar(archive, dest)
+            return
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"tar.exe: {type(exc).__name__}: {exc}")
+        raise RuntimeError(f"failed to extract {archive.name}: " + "; ".join(errors))
     raise RuntimeError(f"unsupported archive format: {archive.name}")
 
 

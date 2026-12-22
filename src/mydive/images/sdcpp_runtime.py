@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..deps import extracted_pack_dirs
 from ..log_files import tail_lines, trim_log_file
 from .base import ImageGenerationResult
 from .local_model import LocalGenerationRequest, LocalImageBackend
@@ -43,7 +44,7 @@ def _is_runtime_dir(path: Path) -> bool:
 
 
 def runtime_candidates(root: str | Path) -> list[Path]:
-    """Return bundled stable-diffusion.cpp runtime folders only (never external local paths)."""
+    """Return bundled and extracted resource-pack runtime folders (never external local paths)."""
     root_path = Path(root).expanduser()
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
@@ -57,6 +58,11 @@ def runtime_candidates(root: str | Path) -> list[Path]:
         if exe_dir is not None:
             candidates.append(exe_dir / "_internal" / "sdcpp")
             candidates.append(exe_dir / "sdcpp")
+    # Stable-diffusion.cpp is delivered as the deps/sdcpp.zip resource pack and
+    # extracted by mydive.deps into <data_dir>/deps/_extracted/sdcpp-<key>/.
+    for pack_dir in extracted_pack_dirs("sdcpp", root_path / "deps"):
+        candidates.append(pack_dir)
+        candidates.append(pack_dir / "sdcpp")
     candidates.extend(
         [
             root_path / "sdcpp",
@@ -106,9 +112,10 @@ def sdcpp_runtime_status(root: str | Path) -> dict[str, Any]:
         "missing": missing,
         "runtime_dir": "",
         "install_hint": (
-            "Reinstall or update MyDive: the stable-diffusion.cpp runtime is bundled "
-            "in the application distribution (sd-server.exe, stable-diffusion.dll, "
-            "CUDA/cuBLAS DLLs)."
+            "Update MyDive resources (installer or «Обновить ресурсы…»): the "
+            "stable-diffusion.cpp runtime is downloaded as deps/sdcpp.zip from "
+            "resources-v1 and extracted under the user data folder "
+            "(sd-server.exe, stable-diffusion.dll, CUDA/cuBLAS DLLs)."
         ),
     }
 

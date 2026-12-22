@@ -269,8 +269,35 @@ try {
             if ($actualImSha -ne $imSha256) { throw "sha256 mismatch for ImageMagick portable: $actualImSha" }
             Write-InstallProgress -Percent -1 -Label "extracting ImageMagick portable"
             New-Item -ItemType Directory -Path $imExtract -Force | Out-Null
-            & tar.exe -xf $imArchive -C $imExtract
-            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract ImageMagick portable (exit $LASTEXITCODE)" }
+            $sevenZip = Join-Path $env:TEMP ("mydive-7zr-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".exe")
+            $sevenZipUrl = "https://www.7-zip.org/a/7zr.exe"
+            $sevenZipSha = "256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282"
+            $imExtractErrors = @()
+            try {
+                $imExtracted = $false
+                try {
+                    Download-WithRetry -Url $sevenZipUrl -OutFile $sevenZip -Label "7-Zip extractor" -AddToTotal:$false
+                    $actualSevenZip = (Get-FileHash -LiteralPath $sevenZip -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualSevenZip -ne $sevenZipSha) { throw "sha256 mismatch for 7zr.exe: $actualSevenZip" }
+                    & $sevenZip x $imArchive ("-o" + $imExtract) -y | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "7zr.exe failed to extract ImageMagick portable (exit $LASTEXITCODE)" }
+                    $imExtracted = $true
+                } catch {
+                    $imExtractErrors += ("7zr: " + $_.Exception.Message)
+                    Write-Log ("ImageMagick 7zr extraction failed, trying System32 tar.exe: " + $_.Exception.Message)
+                }
+                if (-not $imExtracted) {
+                    if (Test-Path -LiteralPath $imExtract) { Remove-Item -LiteralPath $imExtract -Recurse -Force -ErrorAction SilentlyContinue }
+                    New-Item -ItemType Directory -Path $imExtract -Force | Out-Null
+                    $sysTar = Join-Path $env:SystemRoot "System32\tar.exe"
+                    if (-not (Test-Path -LiteralPath $sysTar)) { throw ("System32 tar.exe not found; " + ($imExtractErrors -join "; ")) }
+                    & $sysTar -xf $imArchive -C $imExtract
+                    if ($LASTEXITCODE -ne 0) { throw ("System32 tar.exe failed to extract ImageMagick portable (exit $LASTEXITCODE); " + ($imExtractErrors -join "; ")) }
+                    $imExtracted = $true
+                }
+            } finally {
+                if (Test-Path -LiteralPath $sevenZip) { Remove-Item -LiteralPath $sevenZip -Force -ErrorAction SilentlyContinue }
+            }
             $imMagick = Get-ChildItem -LiteralPath $imExtract -Recurse -Filter "magick.exe" -File | Select-Object -First 1
             if (-not $imMagick) { throw "magick.exe not found after extracting ImageMagick portable" }
             $imRoot = Split-Path -Parent $imMagick.FullName
@@ -330,8 +357,7 @@ try {
             }
             Write-InstallProgress -Percent -1 -Label "extracting FFmpeg portable"
             New-Item -ItemType Directory -Path $ffExtract -Force | Out-Null
-            & tar.exe -xf $ffArchive -C $ffExtract
-            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract FFmpeg portable (exit $LASTEXITCODE)" }
+            Expand-Archive -LiteralPath $ffArchive -DestinationPath $ffExtract -Force
             $ffFound = Get-ChildItem -LiteralPath $ffExtract -Recurse -Filter "ffmpeg.exe" -File | Select-Object -First 1
             if (-not $ffFound) { throw "ffmpeg.exe not found after extracting FFmpeg portable" }
             $ffBin = Split-Path -Parent $ffFound.FullName

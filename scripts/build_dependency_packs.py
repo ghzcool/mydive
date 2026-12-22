@@ -1,4 +1,4 @@
-"""Build zipped dependency packs (playwright/vosk/onnxruntime/ctranslate2/piper_tts) for resources-v1."""
+"""Build zipped dependency packs (playwright/vosk/onnxruntime/ctranslate2/piper_tts/pyside6/sdcpp) for resources-v1."""
 
 from __future__ import annotations
 
@@ -11,7 +11,59 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "deps"
-PACKAGES = ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6"]
+PACKAGES = ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6", "sdcpp"]
+SDCPP_FILES = (
+    "sd-server.exe",
+    "sd-cli.exe",
+    "stable-diffusion.dll",
+    "cublas64_12.dll",
+    "cublasLt64_12.dll",
+    "cudart64_12.dll",
+)
+SDCPP_OPTIONAL_FILES = ("ggml.txt", "stable-diffusion.cpp.txt")
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+def build_sdcpp_pack(source_dir: Path | None = None, out_dir: Path | None = None) -> Path:
+    """Pack the stable-diffusion.cpp runtime at the zip root for resources-v1."""
+    source = Path(source_dir) if source_dir is not None else ROOT / "sdcpp"
+    out = Path(out_dir) if out_dir is not None else OUT_DIR
+    missing = [name for name in SDCPP_FILES if not (source / name).is_file()]
+    if missing:
+        raise RuntimeError(
+            f"stable-diffusion.cpp runtime incomplete in {source}: missing {', '.join(missing)} "
+            "(stage sdcpp/ in the repo or set MYDIVE_SDCPP_DIR before building packs)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "sdcpp.zip"
+    tmp = target.with_suffix(".zip.tmp")
+    if tmp.exists():
+        tmp.unlink()
+    names = list(SDCPP_FILES) + [name for name in SDCPP_OPTIONAL_FILES if (source / name).is_file()]
+    count = 0
+    raw = 0
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name in names:
+                file = source / name
+                archive.write(file, name)
+                count += 1
+                raw += file.stat().st_size
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    print(
+        f"built {_display_path(target)}: {count} files, "
+        f"{raw / (1024 * 1024):.1f} MB -> {target.stat().st_size / (1024 * 1024):.1f} MB"
+    )
+    return target
 
 
 def package_dir(name: str) -> Path:
@@ -113,7 +165,7 @@ def build_pyside6_pack() -> Path:
                 raw += file.stat().st_size
     os.replace(tmp, target)
     print(
-        f"built {target.relative_to(ROOT)}: {count} files, "
+        f"built {_display_path(target)}: {count} files, "
         f"{raw / (1024 * 1024):.1f} MB -> {target.stat().st_size / (1024 * 1024):.1f} MB"
     )
     return target
@@ -122,6 +174,8 @@ def build_pyside6_pack() -> Path:
 def build_pack(name: str) -> Path:
     if name == "pyside6":
         return build_pyside6_pack()
+    if name == "sdcpp":
+        return build_sdcpp_pack()
     source = package_dir(name)
     top = source.parent
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,7 +198,7 @@ def build_pack(name: str) -> Path:
             raw += file.stat().st_size
     os.replace(tmp, target)
     print(
-        f"built {target.relative_to(ROOT)}: {count} files, "
+        f"built {_display_path(target)}: {count} files, "
         f"{raw / (1024 * 1024):.1f} MB -> {target.stat().st_size / (1024 * 1024):.1f} MB"
     )
     return target

@@ -87,6 +87,21 @@ def extract_dependency_packs(deps_dir: str | Path) -> list[Path]:
     return extracted
 
 
+def extracted_pack_dirs(pack_name: str, deps_dir: str | Path | None = None) -> list[Path]:
+    """Return extracted, ready pack directories for one dependency pack (newest first)."""
+    root = Path(deps_dir) if deps_dir is not None else deps_root_dir()
+    extracted_root = root / "_extracted"
+    if not extracted_root.is_dir():
+        return []
+    prefix = f"{pack_name}-"
+    found: list[Path] = []
+    for child in extracted_root.iterdir():
+        if child.is_dir() and child.name.startswith(prefix) and (child / ".ready").is_file():
+            found.append(child)
+    found.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+    return found
+
+
 def setup_resource_dependencies(deps_dir: str | Path | None = None, *, force: bool = False) -> list[Path]:
     """Load dependency packs for the frozen app (no-op in development unless force/deps_dir is given)."""
     if deps_dir is None:
@@ -97,4 +112,4 @@ def setup_resource_dependencies(deps_dir: str | Path | None = None, *, force: bo
 
 
 def dependency_pack_names() -> list[str]:
-    return ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6"]
+    return ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6", "sdcpp"]

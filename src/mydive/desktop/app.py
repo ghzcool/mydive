@@ -639,6 +639,14 @@ class DesktopController(QObject):
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
                 write_crash_log("[resources] update failed: " + traceback.format_exc())
+            try:
+                from ..deps import extract_dependency_packs
+
+                extracted = extract_dependency_packs(Path(root) / "deps")
+                result["extracted_packs"] = [path.name for path in extracted]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"dependency packs: {exc}")
+                write_crash_log("[resources] dependency extraction failed: " + traceback.format_exc())
             # Portable ImageMagick/FFmpeg are not in resources-v1. Install them
             # independently here so updates, older installs and installer
             # resource failures are repaired automatically.

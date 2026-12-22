@@ -21,6 +21,14 @@ def _client_for(files: dict[str, bytes]):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+def test_local_resource_paths_includes_dependency_packs(tmp_path: Path):
+    from mydive.resources import local_resource_paths
+
+    (tmp_path / "deps").mkdir()
+    (tmp_path / "deps" / "sdcpp.zip").write_bytes(b"zip")
+    assert local_resource_paths(tmp_path) == ["deps/sdcpp.zip"]
+
+
 def test_resources_manifest_plan_and_incremental_sync(tmp_path: Path):
     src = tmp_path / "source"
     (src / "models" / "piper").mkdir(parents=True)

@@ -163,3 +163,52 @@ def test_ffmpeg_archive_info_lookup_and_fallback():
     fallback = media_resources.ffmpeg_archive_info(client2)
     assert fallback["url"] == media_resources.FFMPEG_FALLBACK_URL
     assert fallback["sha256"] == ""
+
+
+def test_7z_extraction_prefers_7zr_and_falls_back_to_tar(tmp_path: Path, monkeypatch):
+    archive = tmp_path / "ImageMagick.7z"
+    archive.write_bytes(b"7z")
+    dest = tmp_path / "extract"
+    calls: list[str] = []
+
+    def fake_7zr_download(url, dest_path, **kwargs):
+        calls.append(url)
+        Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest_path).write_bytes(b"MZ7zr")
+        assert kwargs["expected_sha256"] == media_resources.SEVENZIP_SHA256
+        assert kwargs["expected_size"] == media_resources.SEVENZIP_SIZE
+        return Path(dest_path)
+
+    def fake_tool(tool, arch, out):
+        calls.append(f"tool:{Path(tool).name}")
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "magick.exe").write_bytes(b"MZ")
+
+    monkeypatch.setattr(media_resources, "_download_file", fake_7zr_download)
+    monkeypatch.setattr(media_resources, "_extract_7z_with_tool", fake_tool)
+    media_resources._extract_archive(archive, dest)
+    assert calls == [media_resources.SEVENZIP_URL, "tool:7zr.exe"]
+    assert (dest / "magick.exe").is_file()
+
+    calls.clear()
+
+    def fail_7zr(tool, arch, out):
+        raise RuntimeError("7zr failed")
+
+    def fake_tar(arch, out):
+        calls.append("tar")
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "magick.exe").write_bytes(b"MZ")
+
+    monkeypatch.setattr(media_resources, "_download_file", fake_7zr_download)
+    monkeypatch.setattr(media_resources, "_extract_7z_with_tool", fail_7zr)
+    monkeypatch.setattr(media_resources, "_extract_7z_with_system_tar", fake_tar)
+    dest2 = tmp_path / "extract2"
+    media_resources._extract_archive(archive, dest2)
+    assert calls == [media_resources.SEVENZIP_URL, "tar"] and (dest2 / "magick.exe").is_file()
+
+    ps = (Path(__file__).resolve().parents[1] / "installer" / "install_resources.ps1").read_text(encoding="utf-8")
+    assert "https://www.7-zip.org/a/7zr.exe" in ps
+    assert media_resources.SEVENZIP_SHA256 in ps
+    assert 'Join-Path $env:SystemRoot "System32\\tar.exe"' in ps
+    assert "Expand-Archive -LiteralPath $ffArchive" in ps

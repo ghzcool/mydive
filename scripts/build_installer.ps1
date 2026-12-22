@@ -55,7 +55,7 @@ if ($missingRuntime.Count -gt 0) {
     }
 }
 
-Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts)..."
+Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts/pyside6/sdcpp)..."
 & uv run python scripts\build_dependency_packs.py
 if ($LASTEXITCODE -ne 0) { throw "Failed to build dependency packs" }
 
@@ -70,11 +70,6 @@ if (Test-Path -LiteralPath $distApp) { Remove-Item -LiteralPath $distApp -Recurs
 & uv run pyinstaller --noconfirm --clean packaging\mydive.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 if (-not (Test-Path "dist\MyDive\MyDive.exe")) { throw "dist\MyDive\MyDive.exe was not produced" }
-$runtimeDest = Join-Path $root "dist\MyDive\_internal\sdcpp"
-if (Test-Path -LiteralPath $runtimeDest) { Remove-Item -LiteralPath $runtimeDest -Recurse -Force }
-New-Item -ItemType Directory -Path $runtimeDest -Force | Out-Null
-Copy-Item -Path (Join-Path $runtimeStage "*") -Destination $runtimeDest -Recurse -Force
-Write-Host "Bundled stable-diffusion.cpp runtime into $runtimeDest"
 
 $candidates = @(
     @(

@@ -56,7 +56,7 @@ Name: "autostart"; Description: "Запускать MyDive при входе в 
 [Files]
 ; Application bundle (PyInstaller onedir build)
 Source: "..\dist\MyDive\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Resources (Vosk/Piper models) are NOT bundled: install_resources.ps1 downloads only missing/changed files during setup.
+; Resources (Vosk/Piper models, dependency packs, media tools) are NOT bundled: install_resources.ps1 downloads only missing/changed files during setup.
 Source: "install_resources.ps1"; DestDir: "{tmp}"; DestName: "mydive-install-resources.ps1"; Flags: deleteafterinstall
 ; Default config seed (never overwrites an existing user config; kept on uninstall)
 Source: "..\config.example.toml"; DestDir: "{localappdata}\MyDive"; DestName: "config.toml"; Flags: onlyifdoesntexist uninsneveruninstall
@@ -95,6 +95,7 @@ Type: filesandordirs; Name: "{localappdata}\MyDive\models"
 Type: filesandordirs; Name: "{localappdata}\MyDive\imagemagick"
 Type: filesandordirs; Name: "{localappdata}\MyDive\ffmpeg"
 Type: filesandordirs; Name: "{localappdata}\MyDive\sdcpp"
+Type: filesandordirs; Name: "{localappdata}\MyDive\deps"
 
 [Code]
 var
