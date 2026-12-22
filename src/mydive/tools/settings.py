@@ -293,6 +293,8 @@ SPECS: dict[str, Callable[[Any], Any]] = {
 ALIASES = {
     "wake.phrase": "wake.vosk.phrase",
     "wake.aliases": "wake.vosk.aliases",
+    "wake.model": "wake.vosk.model_path",
+    "wake.model_path": "wake.vosk.model_path",
     "audio.pause": "audio.silence_ms",
     "audio.pause_ms": "audio.silence_ms",
     "voice.pause": "audio.silence_ms",
@@ -330,6 +332,8 @@ class SettingsTool(Tool):
         "audio.input_device (microphone name; empty = system default microphone that automatically follows Windows default changes); "
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
+        "wake.vosk.model_path (Vosk wake-word model folder: models/vosk-model-small-ru-0.22 fast default, "
+        "models/vosk-model-ru-0.22 or models/vosk-model-ru-0.42 full models with fewer false wake-word triggers); "
         "voice.speak_replies (bool); voice.language; voice.speak_progress (bool); "
         "llm.active; llm.opencode.model; llm.openrouter.model; "
         "llm.local.model; llm.local.base_url; llm.max_steps (1-20000, actions budget per request); "
@@ -446,6 +450,7 @@ class SettingsTool(Tool):
             "wake": {
                 "phrase": cfg.get("wake.vosk.phrase", ""),
                 "aliases": cfg.get("wake.vosk.aliases", []),
+                "model_path": cfg.get("wake.vosk.model_path", "models/vosk-model-small-ru-0.22"),
             },
             "voice": {
                 "speak_replies": cfg.get("voice.speak_replies", True),

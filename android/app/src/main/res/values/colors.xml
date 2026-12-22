@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#0B1220</color>
-    <color name="card">#142038</color>
-    <color name="card_alt">#1B2A45</color>
-    <color name="text">#E8EEF8</color>
-    <color name="muted">#9FB0C8</color>
-    <color name="accent">#4A90D9</color>
-    <color name="success">#2ECC71</color>
-    <color name="warning">#F39C12</color>
-    <color name="danger">#E74C3C</color>
-    <color name="purple">#9B59B6</color>
-    <color name="teal">#1ABC9C</color>
+    <color name="bg">#0A0F14</color>
+    <color name="card">#121922</color>
+    <color name="card_alt">#1A222D</color>
+    <color name="border">#26313E</color>
+    <color name="text">#E6EDF3</color>
+    <color name="muted">#8A98A8</color>
+    <color name="accent">#5B84D6</color>
+    <color name="success">#3FA776</color>
+    <color name="warning">#CF9B4A</color>
+    <color name="danger">#CC5C5C</color>
+    <color name="purple">#8C73C4</color>
+    <color name="teal">#3D9995</color>
 </resources>

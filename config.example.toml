@@ -220,6 +220,9 @@ timeout_s = 300
 active = "vosk"
 
 [wake.vosk]
+# Model options: models/vosk-model-small-ru-0.22 (~46 MB, fast default),
+# models/vosk-model-ru-0.22 (~1.5 GB, fewer false triggers),
+# models/vosk-model-ru-0.42 (~1.9 GB, newest full model, best accuracy).
 model_path = "models/vosk-model-small-ru-0.22"
 phrase = "компьютер"
 aliases = ["компьютер"]

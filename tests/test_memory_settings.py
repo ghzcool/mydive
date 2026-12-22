@@ -450,6 +450,9 @@ def test_settings_tool_validation(tmp_path: Path):
     assert Config.load(config_path).get("voice.speak_replies") is False
     tool.run(action="set", path="desktop.notifications", value="false")
     assert Config.load(config_path).get("desktop.notifications") is False
+    tool.run(action="set", path="wake.model", value="models/vosk-model-ru-0.22")
+    assert Config.load(config_path).get("wake.vosk.model_path") == "models/vosk-model-ru-0.22"
+    assert 'model_path": "models/vosk-model-ru-0.22"' in tool.run(action="get").text
 
     # Changing only the phrase replaces the old phrase alias and keeps custom ones.
     tool.run(action="set", path="wake.aliases", value="компьютер, алиса")

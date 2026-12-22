@@ -35,7 +35,7 @@ public final class IndicatorView extends View {
 
     private String label = "Ждёт команду";
     private String detail = "";
-    private int stateColor = Color.parseColor("#4A90D9");
+    private int stateColor = Color.parseColor("#5B84D6");
     private boolean pulse = false;
     private String actionsText = "";
     private float waitProgress = -1f;
@@ -47,29 +47,29 @@ public final class IndicatorView extends View {
         super(context, attrs);
         float scaled = getResources().getDisplayMetrics().scaledDensity;
 
-        labelPaint.setColor(Color.parseColor("#F3F6FA"));
-        labelPaint.setTextSize(16.5f * scaled);
+        labelPaint.setColor(Color.parseColor("#E6EDF3"));
+        labelPaint.setTextSize(15f * scaled);
         labelPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
 
-        detailPaint.setColor(Color.parseColor("#AEBBCB"));
-        detailPaint.setTextSize(12f * scaled);
+        detailPaint.setColor(Color.parseColor("#8A98A8"));
+        detailPaint.setTextSize(11f * scaled);
 
-        badgeTextPaint.setColor(Color.parseColor("#AEBBCB"));
-        badgeTextPaint.setTextSize(11f * scaled);
+        badgeTextPaint.setColor(Color.parseColor("#9FB0C2"));
+        badgeTextPaint.setTextSize(10f * scaled);
 
         bgPaint.setStyle(Paint.Style.FILL);
-        bgPaint.setColor(Color.argb(236, 17, 22, 31));
+        bgPaint.setColor(Color.argb(246, 18, 25, 34));
 
         borderPaint.setStyle(Paint.Style.STROKE);
         borderPaint.setStrokeWidth(dp(1f));
-        borderPaint.setColor(Color.argb(45, 255, 255, 255));
+        borderPaint.setColor(Color.parseColor("#26313E"));
 
         haloPaint.setStyle(Paint.Style.FILL);
         dotPaint.setStyle(Paint.Style.FILL);
         badgeBgPaint.setStyle(Paint.Style.FILL);
-        badgeBgPaint.setColor(Color.argb(28, 255, 255, 255));
+        badgeBgPaint.setColor(Color.parseColor("#1A2430"));
         barBgPaint.setStyle(Paint.Style.FILL);
-        barBgPaint.setColor(Color.argb(38, 255, 255, 255));
+        barBgPaint.setColor(Color.parseColor("#26313E"));
         barFillPaint.setStyle(Paint.Style.FILL);
 
         setClickable(true);
@@ -154,36 +154,36 @@ public final class IndicatorView extends View {
             return;
         }
         float inset = dp(1f);
-        float radius = dp(22f);
+        float radius = dp(18f);
         pillRect.set(inset, inset, width - inset, height - inset);
         canvas.drawRoundRect(pillRect, radius, radius, bgPaint);
         canvas.drawRoundRect(pillRect, radius, radius, borderPaint);
 
-        float cy = (height - dp(10f)) / 2f;
-        float cx = dp(20f);
+        float cy = (height - dp(8f)) / 2f;
+        float cx = dp(18f);
         float wave = 0.5f + 0.5f * (float) Math.sin(phase * 2.0 * Math.PI);
         if (pulse) {
-            haloPaint.setColor(withAlpha(stateColor, (int) (35 + 70 * wave)));
-            canvas.drawCircle(cx, cy, dp(14f) + dp(3f) * wave, haloPaint);
+            haloPaint.setColor(withAlpha(stateColor, (int) (35 + 65 * wave)));
+            canvas.drawCircle(cx, cy, dp(11f) + dp(2.5f) * wave, haloPaint);
         }
-        float dotRadius = dp(7f) + (pulse ? dp(1f) * wave : 0f);
+        float dotRadius = dp(5.8f) + (pulse ? dp(0.8f) * wave : 0f);
         dotPaint.setColor(stateColor);
         canvas.drawCircle(cx, cy, dotRadius, dotPaint);
 
         boolean hasDetail = detail != null && !detail.trim().isEmpty();
         float labelBaseline = hasDetail
-                ? cy - dp(4f)
+                ? cy - dp(3f)
                 : cy - (labelPaint.ascent() + labelPaint.descent()) / 2f;
-        float detailBaseline = cy + dp(16f);
+        float detailBaseline = cy + dp(14f);
 
-        float rightLimit = width - dp(14f);
+        float rightLimit = width - dp(12f);
         if (!actionsText.isEmpty()) {
             float textWidth = badgeTextPaint.measureText(actionsText);
-            float badgeHeight = dp(20f);
-            float badgeWidth = Math.max(dp(34f), textWidth + dp(16f));
-            float badgeTop = hasDetail ? labelBaseline - dp(14f) : cy - badgeHeight / 2f;
+            float badgeHeight = dp(18f);
+            float badgeWidth = Math.max(dp(32f), textWidth + dp(14f));
+            float badgeTop = hasDetail ? labelBaseline - dp(12f) : cy - badgeHeight / 2f;
             badgeRect.set(rightLimit - badgeWidth, badgeTop, rightLimit, badgeTop + badgeHeight);
-            canvas.drawRoundRect(badgeRect, dp(10f), dp(10f), badgeBgPaint);
+            canvas.drawRoundRect(badgeRect, dp(8f), dp(8f), badgeBgPaint);
             float badgeTextY = badgeRect.centerY()
                     - (badgeTextPaint.ascent() + badgeTextPaint.descent()) / 2f;
             canvas.drawText(
@@ -191,10 +191,10 @@ public final class IndicatorView extends View {
                     badgeRect.centerX() - textWidth / 2f,
                     badgeTextY,
                     badgeTextPaint);
-            rightLimit = badgeRect.left - dp(8f);
+            rightLimit = badgeRect.left - dp(7f);
         }
 
-        float textLeft = dp(40f);
+        float textLeft = dp(34f);
         float maxWidth = Math.max(dp(10f), rightLimit - textLeft);
         CharSequence elidedLabel = TextUtils.ellipsize(
                 label, labelPaint, maxWidth, TextUtils.TruncateAt.END);
@@ -205,26 +205,26 @@ public final class IndicatorView extends View {
             canvas.drawText(elidedDetail.toString(), textLeft, detailBaseline, detailPaint);
         }
 
-        float barX = dp(14f);
-        float barRight = width - dp(14f);
+        float barX = dp(12f);
+        float barRight = width - dp(12f);
         float barWidth = Math.max(0f, barRight - barX);
-        float barHeight = dp(4f);
-        float barTop = height - dp(10f);
+        float barHeight = dp(3.5f);
+        float barTop = height - dp(8f);
         if (barWidth > 0f) {
             barRect.set(barX, barTop, barRight, barTop + barHeight);
             canvas.drawRoundRect(barRect, barHeight / 2f, barHeight / 2f, barBgPaint);
             float ratio = -1f;
-            int color = Color.parseColor("#56B6F7");
+            int color = Color.parseColor("#5B84D6");
             if (waitProgress >= 0f) {
                 ratio = clamp(waitProgress);
             } else if (contextRatio > 0f) {
                 ratio = clamp(contextRatio);
                 if (ratio < 0.5f) {
-                    color = Color.parseColor("#2ECC71");
+                    color = Color.parseColor("#3FA776");
                 } else if (ratio < 0.75f) {
-                    color = Color.parseColor("#F39C12");
+                    color = Color.parseColor("#CF9B4A");
                 } else {
-                    color = Color.parseColor("#E74C3C");
+                    color = Color.parseColor("#CC5C5C");
                 }
             }
             if (ratio > 0f) {

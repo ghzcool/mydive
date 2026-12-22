@@ -19,8 +19,16 @@ def test_android_companion_main_screen_and_separate_screens():
     assert 'android:background="@drawable/bg_talk_button"' in layout
     assert 'android:id="@+id/transcript_text"' in layout
     assert 'android:id="@+id/answer_text"' in layout
+    assert 'android:id="@+id/transcript_scroll"' in layout
+    assert 'android:id="@+id/answer_scroll"' in layout
     assert 'android:id="@+id/answer_stop_button"' in layout
     assert 'android:id="@+id/answer_replay_button"' in layout
+    # Main screen fits one screen (no outer ScrollView); request/answer scroll inside their cards.
+    main_start = layout.index('android:id="@+id/main_screen"')
+    main_end = layout.index('android:id="@+id/journal_screen"')
+    main_xml = layout[main_start:main_end]
+    # Only the two in-card text scrolls; the main screen itself is not scrollable.
+    assert main_xml.count("<ScrollView") == 2
     # Journal, child sessions and extra controls live on their own screens.
     for screen in ("journal_screen", "children_screen", "more_screen"):
         assert f'android:id="@+id/{screen}"' in layout

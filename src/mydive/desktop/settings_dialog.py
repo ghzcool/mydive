@@ -69,6 +69,12 @@ from ..images.zimage_models import (
 )
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
 from ..memory import MemoryStore, SkillStore
+from ..models import (
+    VOSK_WAKE_MODELS,
+    start_wake_model_download,
+    wake_model_download_state,
+    wake_model_preset,
+)
 from ..mcp import MCPManager, MCPTrustError
 from ..sync import SYNC_CHOICES, resolve_store_paths, sync_all, sync_status
 from ..tts import piper_voices as piper_voice_store
@@ -368,6 +374,10 @@ class SettingsDialog(QDialog):
         self._sync_timer.setInterval(300)
         self._sync_timer.timeout.connect(self._update_sync_status_from_worker)
         self._sync_timer.start()
+        self._wake_timer = QTimer(self)
+        self._wake_timer.setInterval(300)
+        self._wake_timer.timeout.connect(self._update_wake_model_status)
+        self._wake_timer.start()
         if initial_tab:
             self.select_tab(initial_tab)
 
@@ -1325,6 +1335,101 @@ class SettingsDialog(QDialog):
             return
         self.tabs.setCurrentIndex(index)
 
+    def _wake_model_choice(self) -> str:
+        combo = getattr(self, "_wake_model_path", None)
+        return self._text_of(combo) if combo is not None else ""
+
+    def _start_wake_model_download(self) -> None:
+        chosen = self._wake_model_choice()
+        status_label = getattr(self, "_wake_model_status", None)
+        if not chosen:
+            if status_label is not None:
+                status_label.setText(tr("Укажите путь или выберите модель Vosk."))
+                status_label.setStyleSheet("color: #c62828;")
+            return
+        try:
+            start_wake_model_download(self.cfg, chosen)
+        except Exception as exc:  # noqa: BLE001
+            if status_label is not None:
+                status_label.setText(tr("Ошибка запуска загрузки модели Vosk: {}").format(exc))
+                status_label.setStyleSheet("color: #c62828;")
+            return
+        self._update_wake_model_status()
+
+    def _update_wake_model_status(self) -> None:
+        combo = getattr(self, "_wake_model_path", None)
+        status_label = getattr(self, "_wake_model_status", None)
+        progress = getattr(self, "_wake_model_progress", None)
+        button = getattr(self, "_wake_download_button", None)
+        if combo is None or status_label is None or progress is None:
+            return
+        chosen = self._text_of(combo)
+        if not chosen:
+            status_label.setText(tr("Укажите путь или выберите модель Vosk."))
+            status_label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+            if button is not None:
+                button.setEnabled(True)
+                button.setText(tr("Скачать модель"))
+            return
+        state = wake_model_download_state(self.cfg, chosen)
+        status = str(state.get("state") or "missing")
+        preset = wake_model_preset(chosen)
+        name = str(preset["name"]) if preset else chosen
+        if status == "downloading":
+            downloaded = int(state.get("downloaded") or 0)
+            total = int(state.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(downloaded * 100 / total)))
+                progress.setRange(0, 100)
+                progress.setValue(percent)
+                status_label.setText(
+                    tr("Скачивается модель Vosk «{}»: {}% ({} из {})").format(
+                        name, percent, format_bytes(downloaded), format_bytes(total)
+                    )
+                )
+            else:
+                progress.setRange(0, 0)
+                status_label.setText(
+                    tr("Скачивается модель Vosk «{}»: {}").format(name, format_bytes(downloaded))
+                )
+            status_label.setStyleSheet("color: #1565c0;")
+            progress.setVisible(True)
+            if button is not None:
+                button.setEnabled(False)
+                button.setText(tr("Скачивается…"))
+        elif status == "ready":
+            resolved = str(state.get("path") or self.cfg.resolve_path(chosen))
+            status_label.setText(tr("Модель Vosk установлена: {}").format(resolved))
+            status_label.setStyleSheet("color: #2e7d32;")
+            progress.setVisible(False)
+            if button is not None:
+                button.setEnabled(False)
+                button.setText(tr("Модель установлена"))
+        elif status == "error":
+            status_label.setText(
+                tr("Ошибка загрузки модели Vosk «{}»: {}").format(
+                    name, state.get("error") or tr("неизвестная ошибка")
+                )
+            )
+            status_label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+            if button is not None:
+                button.setEnabled(True)
+                button.setText(tr("Скачать модель"))
+        else:
+            status_label.setText(
+                tr(
+                    "Модель Vosk не найдена. Нажмите «Скачать модель» или выполните: "
+                    "uv run python -m mydive download-models wake {}"
+                ).format(name)
+            )
+            status_label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+            if button is not None:
+                button.setEnabled(True)
+                button.setText(tr("Скачать модель"))
+
     def _update_piper_download_status(self) -> None:
         page = self._tts_pages.get("piper")
         if not isinstance(page, dict):
@@ -2130,23 +2235,50 @@ class SettingsDialog(QDialog):
         self._wake_aliases = self._line(aliases_text)
         self._wake_aliases.setPlaceholderText("дополнительные варианты, через запятую")
         self._wake_model_path = self._editable_combo(
-            ["models/vosk-model-small-ru-0.22"], self._val("wake", "vosk", "model_path")
+            [str(item["path"]) for item in VOSK_WAKE_MODELS],
+            self._val("wake", "vosk", "model_path"),
         )
-        model_status = QLabel(tab)
-        resolved = self.cfg.resolve_path(str(self._text_of(self._wake_model_path)))
-        if resolved.exists():
-            model_status.setText(tr("Модель найдена: {}").format(resolved))
-            model_status.setStyleSheet("color: #2e7d32;")
-        else:
-            model_status.setText(
-                tr("Модель не найдена. Скачайте: uv run python -m mydive download-models wake")
+        self._wake_model_path.setToolTip(
+            tr(
+                "Модель Vosk для распознавания кодового слова. Полные модели ru-0.22 и ru-0.42 точнее "
+                "и реже дают ложные срабатывания, но занимают больше места и оперативной памяти. "
+                "Можно выбрать вариант из списка или указать свой путь к папке модели."
             )
-            model_status.setStyleSheet("color: #c62828;")
-        model_status.setWordWrap(True)
+        )
+        wake_models_note = QLabel(
+            tr(
+                "Доступные модели: small-ru-0.22 (~46 МБ) — быстрая, по умолчанию; "
+                "ru-0.22 (~1.5 ГБ) — полная, меньше ложных срабатываний; "
+                "ru-0.42 (~1.9 ГБ) — новая полная, максимальная точность. "
+                "Большие модели требуют 2–3 ГБ ОЗУ и дольше загружаются при старте."
+            ),
+            tab,
+        )
+        wake_models_note.setWordWrap(True)
+        wake_models_note.setStyleSheet("color: #666;")
+        wake_download_row = QWidget(tab)
+        wake_dl_layout = QHBoxLayout(wake_download_row)
+        wake_dl_layout.setContentsMargins(0, 0, 0, 0)
+        self._wake_download_button = QPushButton(tr("Скачать модель"), wake_download_row)
+        self._wake_download_button.clicked.connect(self._start_wake_model_download)
+        wake_dl_layout.addWidget(self._wake_download_button)
+        wake_dl_layout.addStretch(1)
+        self._wake_model_status = QLabel(tab)
+        self._wake_model_status.setWordWrap(True)
+        self._wake_model_progress = QProgressBar(tab)
+        self._wake_model_progress.setRange(0, 100)
+        self._wake_model_progress.setTextVisible(False)
+        self._wake_model_progress.setFixedHeight(12)
+        self._wake_model_progress.setVisible(False)
+        self._wake_model_path.currentTextChanged.connect(lambda _text: self._update_wake_model_status())
+        self._update_wake_model_status()
         form.addRow("Кодовое слово:", self._wake_phrase)
         form.addRow("Доп. варианты (через запятую):", self._wake_aliases)
         form.addRow("Модель распознавания Vosk:", self._wake_model_path)
-        form.addRow("", model_status)
+        form.addRow("", wake_models_note)
+        form.addRow("Загрузка модели:", wake_download_row)
+        form.addRow("", self._wake_model_status)
+        form.addRow("", self._wake_model_progress)
 
         self._speak_replies = QCheckBox("Озвучивать ответы ассистента голосом", tab)
         self._speak_replies.setChecked(bool(self.cfg.get("voice.speak_replies", True)))
@@ -2642,6 +2774,8 @@ class SettingsDialog(QDialog):
                     return "Выберите модель и Base URL для генерации изображений через OpenRouter."
         if not updates["wake"]["vosk"].get("phrase"):
             return "Укажите кодовое слово для пробуждения."
+        if not str(updates["wake"]["vosk"].get("model_path", "") or "").strip():
+            return "Выберите модель распознавания Vosk."
         sync = updates.get("sync", {})
         sync_active = str(sync.get("active", "local") or "local")
         if sync_active != "local":

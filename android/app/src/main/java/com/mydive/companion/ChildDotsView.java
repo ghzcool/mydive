@@ -108,7 +108,7 @@ public final class ChildDotsView extends View {
         float startX = Math.max(dp(4), (getWidth() - total) / 2f);
         float centerY = getHeight() / 2f;
         float wave = 0.5f + 0.5f * (float) Math.sin(phase * 2.0 * Math.PI);
-        int fallback = Color.parseColor("#9B59B6");
+        int fallback = Color.parseColor("#8C73C4");
         for (int i = 0; i < count; i++) {
             ChildSessionInfo info = sessions.get(i);
             int color = info.colorInt(fallback);

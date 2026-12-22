@@ -167,11 +167,12 @@ def _cmd_voice(cfg: Config, _args: argparse.Namespace) -> int:
 
 
 def _cmd_download_models(cfg: Config, args: argparse.Namespace) -> int:
-    from .models import download_piper_voices, download_wake_model
+    from .models import download_piper_voices, download_wake_model, resolve_wake_model_path
 
     what = args.what
+    wake_model = resolve_wake_model_path(getattr(args, "wake_model", None)) or None
     if what in {"all", "wake"}:
-        code = download_wake_model(cfg, target="wake")
+        code = download_wake_model(cfg, target="wake", model_path=wake_model)
         if code:
             return code
         if what == "wake":
@@ -239,6 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("download-models", help="Download local models (wake word, fast Piper TTS voice)")
     p.add_argument("what", nargs="?", default="all", choices=["all", "wake", "piper"])
+    p.add_argument(
+        "wake_model",
+        nargs="?",
+        default=None,
+        help="Vosk wake-word model for 'wake': small (default), ru-0.22 or ru-0.42 (or a model path)",
+    )
     p.set_defaults(func=_cmd_download_models)
 
     p = sub.add_parser("desktop", help="Run the Windows desktop app (tray icon, indicator, settings)")

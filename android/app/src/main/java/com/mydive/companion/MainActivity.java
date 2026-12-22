@@ -80,6 +80,8 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private LinearLayout journalContainer;
     private TextView childrenEmptyText;
     private LinearLayout childrenContainer;
+    private ScrollView transcriptScroll;
+    private ScrollView answerScroll;
 
     private ActivityResultLauncher<ScanOptions> scanLauncher;
     private ActivityResultLauncher<String> micPermissionLauncher;
@@ -241,6 +243,8 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         journalContainer = findViewById(R.id.journal_container);
         childrenEmptyText = findViewById(R.id.children_empty_text);
         childrenContainer = findViewById(R.id.children_container);
+        transcriptScroll = findViewById(R.id.transcript_scroll);
+        answerScroll = findViewById(R.id.answer_scroll);
     }
 
     @Override
@@ -737,7 +741,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             case "speaking":
                 return getColor(R.color.teal);
             case "paused":
-                return Color.parseColor("#7F8C8D");
+                return Color.parseColor("#7D8A99");
             case "error":
                 return getColor(R.color.danger);
             default:
@@ -793,20 +797,20 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setBackgroundResource(R.drawable.bg_card);
-            int pad = dp(14);
-            card.setPadding(pad, dp(12), pad, dp(12));
+            int pad = dp(10);
+            card.setPadding(pad, dp(8), pad, dp(8));
             LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            cardParams.bottomMargin = dp(8);
+            cardParams.bottomMargin = dp(6);
             card.setLayoutParams(cardParams);
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             View dot = new View(this);
-            LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(12), dp(12));
-            dotParams.setMarginEnd(dp(10));
+            LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(10), dp(10));
+            dotParams.setMarginEnd(dp(8));
             dot.setLayoutParams(dotParams);
             setDotColor(dot, child.colorInt(fallbackColor));
             row.addView(dot);
@@ -818,14 +822,14 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             TextView nameView = new TextView(this);
             nameView.setText(child.name == null || child.name.trim().isEmpty() ? child.id : child.name);
             nameView.setTextColor(getColor(R.color.text));
-            nameView.setTextSize(15f);
+            nameView.setTextSize(14f);
             nameView.setTypeface(null, Typeface.BOLD);
             titleCol.addView(nameView);
             if (child.role != null && !child.role.trim().isEmpty()) {
                 TextView roleView = new TextView(this);
                 roleView.setText(child.role);
                 roleView.setTextColor(getColor(R.color.muted));
-                roleView.setTextSize(12f);
+                roleView.setTextSize(11f);
                 titleCol.addView(roleView);
             }
             row.addView(titleCol);
@@ -834,7 +838,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
                 TextView contextView = new TextView(this);
                 contextView.setText(getString(R.string.child_context, child.contextPercent));
                 contextView.setTextColor(getColor(R.color.muted));
-                contextView.setTextSize(12f);
+                contextView.setTextSize(11f);
                 row.addView(contextView);
             }
             card.addView(row);
@@ -847,8 +851,8 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
                 TextView activityView = new TextView(this);
                 activityView.setText(activity);
                 activityView.setTextColor(getColor(R.color.text));
-                activityView.setTextSize(13f);
-                activityView.setPadding(0, dp(7), 0, 0);
+                activityView.setTextSize(12f);
+                activityView.setPadding(0, dp(5), 0, 0);
                 card.addView(activityView);
             }
             childrenContainer.addView(card);
@@ -882,11 +886,17 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private void renderTranscript() {
         String text = transcript == null ? "" : transcript.trim();
         transcriptText.setText(text.isEmpty() ? "—" : text);
+        if (transcriptScroll != null) {
+            transcriptScroll.post(() -> transcriptScroll.scrollTo(0, 0));
+        }
     }
 
     private void renderAnswer() {
         String text = answer == null ? "" : answer.trim();
         answerText.setText(text.isEmpty() ? getString(R.string.answer_empty) : text);
+        if (answerScroll != null) {
+            answerScroll.post(() -> answerScroll.scrollTo(0, 0));
+        }
         updateAnswerControls();
     }
 
@@ -971,12 +981,12 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setBackgroundResource(R.drawable.bg_card);
-            int pad = dp(12);
-            card.setPadding(pad, dp(10), pad, dp(10));
+            int pad = dp(10);
+            card.setPadding(pad, dp(8), pad, dp(8));
             LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            cardParams.bottomMargin = dp(8);
+            cardParams.bottomMargin = dp(6);
             card.setLayoutParams(cardParams);
 
             LinearLayout header = new LinearLayout(this);
@@ -985,24 +995,24 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             TextView kindView = new TextView(this);
             kindView.setText(journalTitle(entry.kind));
             kindView.setTextColor(journalColor(entry.kind));
-            kindView.setTextSize(12f);
+            kindView.setTextSize(11f);
             kindView.setTypeface(null, Typeface.BOLD);
             header.addView(kindView, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             TextView timeView = new TextView(this);
             timeView.setText(format.format(new Date(entry.timeMs)));
             timeView.setTextColor(getColor(R.color.muted));
-            timeView.setTextSize(11f);
+            timeView.setTextSize(10f);
             header.addView(timeView);
             card.addView(header);
 
             TextView body = new TextView(this);
             body.setText(entry.text);
             body.setTextColor(getColor(R.color.text));
-            body.setTextSize(14f);
-            body.setLineSpacing(0f, 1.08f);
+            body.setTextSize(13f);
+            body.setLineSpacing(0f, 1.06f);
             body.setTextIsSelectable(true);
-            body.setPadding(0, dp(4), 0, 0);
+            body.setPadding(0, dp(3), 0, 0);
             card.addView(body);
             journalContainer.addView(card);
         }

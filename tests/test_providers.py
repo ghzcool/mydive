@@ -449,3 +449,70 @@ def test_install_wake_model_from_zip(tmp_path: Path):
     assert (dest / "conf" / "model.conf").is_file()
     # Second call is a no-op.
     assert install_wake_model_from_zip(cfg, zip_path) == dest
+
+
+def test_wake_model_presets_download_and_state(tmp_path: Path, monkeypatch):
+    import io
+
+    from mydive import models as wake_models
+
+    cfg = Config({"wake": {"vosk": {"model_path": "models/vosk-model-small-ru-0.22"}}}, tmp_path)
+    # Presets expose both full Russian models alongside the fast default.
+    paths = [item["path"] for item in wake_models.VOSK_WAKE_MODELS]
+    assert "models/vosk-model-small-ru-0.22" in paths
+    assert "models/vosk-model-ru-0.22" in paths
+    assert "models/vosk-model-ru-0.42" in paths
+    assert wake_models.wake_model_preset("models/vosk-model-ru-0.42")["name"] == "vosk-model-ru-0.42"
+    assert wake_models.resolve_wake_model_path("ru-0.42") == "models/vosk-model-ru-0.42"
+    assert wake_models.resolve_wake_model_path("small") == "models/vosk-model-small-ru-0.22"
+    assert wake_models.wake_model_download_state(cfg, "models/vosk-model-ru-0.42")["state"] == "missing"
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("vosk-model-ru-0.42/conf/model.conf", "x")
+        zf.writestr("vosk-model-ru-0.42/am/final.mdl", "x")
+    zip_bytes = buffer.getvalue()
+    requested: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, data: bytes):
+            self.data = data
+            self.headers = {"content-length": str(len(data))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, chunk_size: int = 0):
+            step = chunk_size or len(self.data)
+            for offset in range(0, len(self.data), step):
+                yield self.data[offset : offset + step]
+
+    def fake_stream(method: str, url: str, **kwargs):
+        requested.append(url)
+        return FakeResponse(zip_bytes)
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    progress: list[tuple[int, int]] = []
+    assert wake_models.download_wake_model(
+        cfg,
+        target="wake",
+        model_path="models/vosk-model-ru-0.42",
+        quiet=True,
+        progress=lambda done, total: progress.append((done, total)),
+    ) == 0
+    assert requested == ["https://alphacephei.com/vosk/models/vosk-model-ru-0.42.zip"]
+    assert progress[-1] == (len(zip_bytes), len(zip_bytes))
+    installed = tmp_path / "models" / "vosk-model-ru-0.42"
+    assert (installed / "conf" / "model.conf").is_file()
+    state = wake_models.wake_model_download_state(cfg, "models/vosk-model-ru-0.42")
+    assert state["state"] == "ready" and state["path"] == str(installed)
+    # The existing default model stays untouched when downloading another preset.
+    assert not (tmp_path / "models" / "vosk-model-small-ru-0.22").exists()

@@ -298,3 +298,38 @@ def test_settings_dialog_changing_wake_phrase_replaces_default_alias(qapp, tmp_p
         assert updates["wake"]["vosk"]["aliases"] == ["пятница"]
     finally:
         dialog.close()
+
+
+def test_settings_dialog_wake_model_presets_and_status(qapp, tmp_path: Path, monkeypatch):
+    project = _temp_project(tmp_path)
+    config_path = project / "config.toml"
+    cfg = Config.load(config_path)
+    dialog = SettingsDialog(cfg, config_path)
+    try:
+        combo = dialog._wake_model_path
+        choices = [combo.itemText(i) for i in range(combo.count())]
+        assert "models/vosk-model-small-ru-0.22" in choices
+        assert "models/vosk-model-ru-0.22" in choices
+        assert "models/vosk-model-ru-0.42" in choices
+        combo.setCurrentText("models/vosk-model-ru-0.42")
+        dialog._update_wake_model_status()
+        assert "не найдена" in dialog._wake_model_status.text().lower()
+        updates, _env = dialog._collect()
+        assert updates["wake"]["vosk"]["model_path"] == "models/vosk-model-ru-0.42"
+        assert dialog._validate(updates) is None
+
+        started: list[str] = []
+        monkeypatch.setattr(
+            "mydive.desktop.settings_dialog.start_wake_model_download",
+            lambda cfg_arg, chosen: started.append(str(chosen)),
+        )
+        dialog._start_wake_model_download()
+        assert started == ["models/vosk-model-ru-0.42"]
+
+        target = project / "models" / "vosk-model-ru-0.42"
+        (target / "conf").mkdir(parents=True)
+        dialog._update_wake_model_status()
+        assert "установлена" in dialog._wake_model_status.text().lower()
+        assert not dialog._wake_download_button.isEnabled()
+    finally:
+        dialog.close()
