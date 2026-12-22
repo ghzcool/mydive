@@ -219,6 +219,52 @@ def test_service_reloads_when_settings_change_requested(tmp_path: Path):
         service.stop()
 
 
+def test_service_mute_state_updates_assistant_and_persists_across_restart(tmp_path: Path):
+    created: list[FakeAssistant] = []
+
+    class MuteAssistant(FakeAssistant):
+        def __init__(self, should_continue, on_state, script):
+            super().__init__(should_continue, on_state, script)
+            self.muted = False
+            self.mute_calls: list[bool] = []
+
+        def set_muted(self, value):
+            self.muted = bool(value)
+            self.mute_calls.append(self.muted)
+
+        def run_once(self):
+            if not self.should_continue():
+                return False
+            time.sleep(0.02)
+            return True
+
+        def close(self):
+            pass
+
+    def factory(cfg, **kwargs):
+        inst = MuteAssistant(kwargs["should_continue"], kwargs["on_state"], [])
+        created.append(inst)
+        return inst
+
+    service = AssistantService(Config({}, tmp_path / "a"), assistant_factory=factory)
+    service.start()
+    try:
+        assert _wait_until(lambda: len(created) == 1)
+        assert service.is_muted is False
+        assert service.set_muted(True) is True
+        assert service.is_muted is True
+        assert _wait_until(lambda: created[0].muted)
+        service.restart(Config({}, tmp_path / "b"))
+        assert _wait_until(lambda: len(created) == 2)
+        assert _wait_until(lambda: created[1].muted)
+        assert service.toggle_muted() is False
+        assert service.is_muted is False
+        assert _wait_until(lambda: not created[1].muted)
+    finally:
+        service.stop()
+    assert not service.is_running
+
+
 def test_service_restart_uses_new_config(tmp_path: Path):
     created: list[Path] = []
 

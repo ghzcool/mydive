@@ -61,6 +61,7 @@ class AssistantService:
         self._lock = threading.RLock()
         self._stop_event: threading.Event | None = None
         self._paused = threading.Event()
+        self._muted = False
         self._thread: threading.Thread | None = None
         self._assistant: Any = None
         self._pending_parent_events: list[str] = []
@@ -104,6 +105,27 @@ class AssistantService:
     def is_running(self) -> bool:
         thread = self._thread
         return bool(thread and thread.is_alive())
+
+    @property
+    def is_muted(self) -> bool:
+        with self._lock:
+            return bool(self._muted)
+
+    def set_muted(self, muted: bool) -> bool:
+        """Temporarily mute wake-word listening; companion/text commands still execute."""
+        value = bool(muted)
+        with self._lock:
+            self._muted = value
+            assistant = self._assistant
+        if assistant is not None and hasattr(assistant, "set_muted"):
+            try:
+                assistant.set_muted(value)
+            except Exception:  # noqa: BLE001
+                pass
+        return value
+
+    def toggle_muted(self) -> bool:
+        return self.set_muted(not self.is_muted)
 
     @property
     def is_paused(self) -> bool:
@@ -207,6 +229,11 @@ class AssistantService:
                     except Exception:  # noqa: BLE001
                         pass
             self._assistant = assistant
+            if self.is_muted and hasattr(assistant, "set_muted"):
+                try:
+                    assistant.set_muted(True)
+                except Exception:  # noqa: BLE001
+                    pass
             reload_requested = False
             try:
                 while not stop_event.is_set():

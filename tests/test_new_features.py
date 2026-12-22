@@ -1052,9 +1052,24 @@ def test_indicator_stop_and_log_buttons_and_paint(tmp_path: Path):
     assert not window.grab().isNull()
     stops: list[bool] = []
     logs: list[bool] = []
+    mutes: list[bool] = []
     window.stop_requested.connect(lambda: stops.append(True))
     window.log_requested.connect(lambda: logs.append(True))
+    window.mute_requested.connect(lambda: mutes.append(True))
     assert not hasattr(window, "log_button_rect")
+    assert not window.muted()
+    mute_event = FakeMouseEvent(window.mute_button_rect().center())
+    window.mousePressEvent(mute_event)
+    assert mutes == [True] and window._drag_offset is None
+    window.set_muted(True)
+    assert window.muted() is True
+    assert "мьют" in window.toolTip().lower()
+    assert not window.grab().isNull()
+    window.mouseDoubleClickEvent(mute_event)
+    assert window._drag_offset is None
+    window.set_muted(False)
+    assert window.muted() is False
+    assert "левый кружок" in window.toolTip().lower()
     badge = window.actions_badge_rect()
     assert badge is not None
     stop_event = FakeMouseEvent(window.stop_button_rect().center())
@@ -1501,12 +1516,21 @@ def test_indicator_stays_visible_while_child_sessions_active(monkeypatch):
 def test_screen_lock_detection_and_voice_ignores_wake_word_when_locked(monkeypatch):
     from mydive.desktop import screen_lock
 
+    monkeypatch.setattr(screen_lock, "_wts_session_locked", lambda: None)
     monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: "Default")
     assert screen_lock.is_screen_locked() is False
     monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: "Winlogon")
     assert screen_lock.is_screen_locked() is True
     monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: None)
     assert screen_lock.is_screen_locked() is True
+    # WTS session lock flag catches lock screens where the input desktop still reports Default.
+    monkeypatch.setattr(screen_lock, "_input_desktop_name", lambda: "Default")
+    monkeypatch.setattr(screen_lock, "_wts_session_locked", lambda: True)
+    assert screen_lock.is_screen_locked() is True
+    monkeypatch.setattr(screen_lock, "_wts_session_locked", lambda: False)
+    assert screen_lock.is_screen_locked() is False
+    info = screen_lock.screen_lock_info()
+    assert info["locked"] is False and info["desktop"] == "Default" and info["wts_locked"] is False
 
     state = {"locked": True}
     feeds = {"count": 0}
@@ -1530,6 +1554,14 @@ def test_screen_lock_detection_and_voice_ignores_wake_word_when_locked(monkeypat
         is_locked=lambda: state["locked"],
         screen_lock_check_interval_s=0.0,
     )
+    checks: list[bool] = []
+    original_lock_check = assistant._is_screen_locked
+
+    def spy_lock_check(force: bool = False) -> bool:
+        checks.append(bool(force))
+        return original_lock_check(force=force)
+
+    monkeypatch.setattr(assistant, "_is_screen_locked", spy_lock_check)
     outcome: dict[str, Any] = {}
     thread = threading.Thread(target=lambda: outcome.setdefault("text", assistant._listen_command()))
     thread.start()
@@ -1540,8 +1572,182 @@ def test_screen_lock_detection_and_voice_ignores_wake_word_when_locked(monkeypat
     thread.join(timeout=2.0)
     assert not thread.is_alive()
     assert feeds["count"] >= 1
+    assert True in checks  # wake detection re-checks the lock state with force=True
     assert outcome.get("text") == ""
     assistant.close()
+
+
+def test_voice_mute_toggle_ignores_wake_word_and_keeps_text_commands():
+    from mydive.llm.base import LLMClient, LLMResponse
+    from mydive.runtime.voice import TEXT_COMMAND_MARK
+
+    state = {"feeds": 0}
+
+    class CountingWake(FakeWake):
+        def feed(self, pcm16):
+            state["feeds"] += 1
+            return True
+
+    class TextLLM(LLMClient):
+        def __init__(self):
+            self.prompts: list[str] = []
+
+        def complete(self, messages, tools=None, session_id=None):
+            self.prompts.append(str(messages[-1].get("content") or ""))
+            return LLMResponse(content="Ответ.")
+
+    llm = TextLLM()
+    agent = DummyAgent()
+    assistant = VoiceAssistant(
+        mic=FakeMic([_chunk_bytes(0.0)]),
+        wake=CountingWake(),
+        stt=FakeSTT(""),
+        tts=FakeTTS(),
+        player=FakePlayer(),
+        agent=agent,
+        audio_options={"start_timeout_s": 0.05, "min_command_ms": 10, "silence_ms": 50},
+    )
+    assert assistant.is_muted() is False
+    assistant.set_muted(True)
+    assert assistant.is_muted() is True
+    feeds_before = state["feeds"]
+    outcome: dict[str, Any] = {}
+    thread = threading.Thread(target=lambda: outcome.setdefault("text", assistant._listen_command()))
+    thread.start()
+    time.sleep(0.1)
+    assert thread.is_alive()
+    assert state["feeds"] == feeds_before  # muted: wake word is never fed/recognized
+    assistant.enqueue_text_command("команда текстом")
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert outcome.get("text") == TEXT_COMMAND_MARK + "команда текстом"
+    assistant.set_muted(False)
+    assert assistant.is_muted() is False
+    thread2 = threading.Thread(target=lambda: outcome.setdefault("text2", assistant._listen_command()))
+    thread2.start()
+    thread2.join(timeout=2.0)
+    assert not thread2.is_alive()
+    assert state["feeds"] >= feeds_before + 1
+    assistant.close()
+
+
+def test_muted_indicator_stays_visible_with_auto_hide(monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from mydive.desktop.app import DesktopController
+
+    calls: list[tuple[Any, ...]] = []
+
+    class FakeIndicator:
+        def __init__(self):
+            self._visible = False
+            self._ratio = 0.85
+
+        def isVisible(self):
+            return self._visible
+
+        def is_fading_out(self):
+            return False
+
+        def windowOpacity(self):
+            return self._ratio
+
+        def opacity_level(self):
+            return self._ratio
+
+        def cancel_fade(self):
+            calls.append(("cancel_fade",))
+
+        def show_with_fade(self, duration=180):
+            self._visible = True
+            calls.append(("show", duration))
+
+        def fade_out(self, delay=0, duration=450):
+            calls.append(("fade_out", delay, duration))
+
+        def hide_now(self):
+            calls.append(("hide_now",))
+
+    controller = types.SimpleNamespace(
+        activity=types.SimpleNamespace(add=lambda line: None),
+        indicator=FakeIndicator(),
+        child_manager=types.SimpleNamespace(list_active_sessions=lambda: []),
+        _indicator_enabled=True,
+        _indicator_auto_hide=True,
+        _indicator_hide_delay_ms=1200,
+        _indicator_fade_ms=450,
+        _muted=True,
+    )
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert not any(call[0] in {"fade_out", "hide_now"} for call in calls)
+    assert ("show", 180) in calls
+    # Unmuting restores the normal auto-hide fade-out while waiting for the wake word.
+    calls.clear()
+    controller._muted = False
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("fade_out", 1200, 450) in calls
+
+
+def test_desktop_controller_mute_toggle_updates_indicator_and_service():
+    from mydive.desktop.app import DesktopController
+
+    events: list[Any] = []
+
+    def indicator_set_muted(value):
+        events.append(("indicator_mute", value))
+
+    controller = types.SimpleNamespace(
+        _muted=False,
+        _indicator_enabled=True,
+        _context_percent=0,
+        _wake_phrase="Алиса",
+        service=types.SimpleNamespace(
+            set_muted=lambda value: events.append(("service_mute", value)) or value
+        ),
+        activity=types.SimpleNamespace(add=events.append),
+        mute_action=types.SimpleNamespace(
+            blockSignals=lambda value: None,
+            setChecked=lambda value: events.append(("action", value)),
+        ),
+        indicator=types.SimpleNamespace(
+            set_muted=indicator_set_muted,
+            cancel_fade=lambda: events.append(("cancel_fade",)),
+            set_notice=lambda text: events.append(("notice", text)),
+            show_with_fade=lambda duration=180: events.append(("show", duration)),
+            state=lambda: "waiting_wake",
+            detail=lambda: "",
+            actions_text=lambda: "",
+        ),
+        tray=types.SimpleNamespace(setToolTip=lambda text: events.append(("tooltip", text))),
+        header_action=types.SimpleNamespace(setText=lambda text: events.append(("header", text))),
+        companion=types.SimpleNamespace(
+            publish_state=lambda state, detail, label: events.append(("companion", state, detail, label))
+        ),
+        _sync_indicator=lambda state, initial=False: events.append(("sync", state, initial)),
+    )
+    controller._state_display_label = lambda state, detail="": DesktopController._state_display_label(
+        controller, state, detail
+    )
+    DesktopController._set_muted(controller, True)
+    assert controller._muted is True
+    assert ("service_mute", True) in events
+    assert ("indicator_mute", True) in events
+    assert ("action", True) in events
+    assert ("cancel_fade",) in events
+    assert ("show", 180) in events
+    assert ("companion", "waiting_wake", "", "Мьют — не слушаю") in events
+    assert any(call[0] == "tooltip" and "Мьют — не слушаю" in call[1] for call in events)
+    events.clear()
+    DesktopController._set_muted(controller, False)
+    assert controller._muted is False
+    assert ("service_mute", False) in events
+    assert ("indicator_mute", False) in events
+    assert ("action", False) in events
+    assert ("companion", "waiting_wake", "", "Жду «Алиса»") in events
+    assert any(call == "[desktop] unmuted; wake word enabled" for call in events)
 
 
 def test_dependency_packs_extract_and_add_to_sys_path(tmp_path: Path, monkeypatch):

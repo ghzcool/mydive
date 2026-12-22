@@ -308,6 +308,7 @@ class VoiceAssistant:
         self.screen_lock_check_interval_s = max(0.0, float(screen_lock_check_interval_s))
         self._lock_state = False
         self._lock_checked_at = 0.0
+        self._muted = threading.Event()
         self.agent_interrupt_monitor = bool(agent_interrupt_monitor)
         self.speak_progress = bool(speak_progress)
         self.progress_delay_s = float(progress_delay_s)
@@ -818,6 +819,34 @@ class VoiceAssistant:
             except Exception:  # noqa: BLE001
                 pass
 
+    def is_muted(self) -> bool:
+        return self._muted.is_set()
+
+    def set_muted(self, muted: bool) -> None:
+        """Temporarily disable wake-word/microphone input (companion/text commands keep working)."""
+        value = bool(muted)
+        previous = self._muted.is_set()
+        if value:
+            self._muted.set()
+        else:
+            self._muted.clear()
+        if value == previous:
+            return
+        print(
+            "[voice] muted; ignoring wake word until unmuted."
+            if value
+            else "[voice] unmuted; listening resumed.",
+            flush=True,
+        )
+        try:
+            self.wake.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def toggle_muted(self) -> bool:
+        self.set_muted(not self.is_muted())
+        return self.is_muted()
+
     def close(self) -> None:
         """Release tool resources and stop any playback."""
         try:
@@ -934,7 +963,12 @@ class VoiceAssistant:
         try:
             try:
                 while not endpointer.finished:
-                    if not self._continue() or self._stop_task_event.is_set() or self._is_screen_locked():
+                    if (
+                        not self._continue()
+                        or self._stop_task_event.is_set()
+                        or self.is_muted()
+                        or self._is_screen_locked()
+                    ):
                         return None
                     self._report_wait(endpointer.wait_progress)
                     chunk = self._read_chunk()
@@ -1256,7 +1290,7 @@ class VoiceAssistant:
         try:
             try:
                 while not endpointer.finished:
-                    if not self._can_continue(extra_continue) or self._is_screen_locked():
+                    if not self._can_continue(extra_continue) or self.is_muted() or self._is_screen_locked():
                         return None
                     self._report_wait(endpointer.wait_progress)
                     endpointer.feed(pcm16_to_float32(self._read_chunk()))
@@ -1290,13 +1324,13 @@ class VoiceAssistant:
         transcript. In that case listening continues for the real command instead of
         dropping back to waiting for the wake word again.
         """
-        if self._is_screen_locked():
+        if self.is_muted() or self._is_screen_locked(force=True):
             self._set_state("waiting_wake")
             return ""
         self._set_state("listening")
         for _attempt in range(4):
-            if not self._can_continue(extra_continue) or self._is_screen_locked():
-                if self._is_screen_locked():
+            if not self._can_continue(extra_continue) or self.is_muted() or self._is_screen_locked(force=True):
+                if self.is_muted() or self._is_screen_locked(force=True):
                     self._set_state("waiting_wake")
                 return ""
             endpointer = self._make_endpointer()
@@ -1304,7 +1338,7 @@ class VoiceAssistant:
             if clip is None:
                 if not self._can_continue(extra_continue):
                     return ""
-                if self._is_screen_locked():
+                if self.is_muted() or self._is_screen_locked(force=True):
                     self._set_state("waiting_wake")
                     return ""
                 if endpointer.state == "timeout":
@@ -1399,12 +1433,18 @@ class VoiceAssistant:
                     continue
                 if stop_event.is_set() or monitor_state["suspend"].is_set():
                     continue
-                if self._is_screen_locked():
+                if self.is_muted() or self._is_screen_locked():
                     continue
                 try:
                     hit = self.wake.feed(chunk)
                 except Exception as exc:  # noqa: BLE001
                     log_monitor_error("wake error", exc)
+                    try:
+                        self.wake.reset()
+                    except Exception:
+                        pass
+                    continue
+                if hit and (self.is_muted() or self._is_screen_locked(force=True)):
                     try:
                         self.wake.reset()
                     except Exception:
@@ -1637,7 +1677,14 @@ class VoiceAssistant:
                 if self._stop_task_event.is_set():
                     stop_pipeline()
                     return ("stopped", None)
-                if not self._is_screen_locked() and self.wake.feed(chunk):
+                if (
+                    not self.is_muted()
+                    and not self._is_screen_locked()
+                    and self.wake.feed(chunk)
+                ):
+                    if self.is_muted() or self._is_screen_locked(force=True):
+                        self.wake.reset()
+                        continue
                     # The wake word interrupts speech immediately; then record the new command.
                     stop_pipeline()
                     print("[voice] playback interrupted by wake word.", flush=True)
@@ -1740,10 +1787,10 @@ class VoiceAssistant:
                     flush=True,
                 )
                 continue
-            if self._is_screen_locked():
+            if self.is_muted() or self._is_screen_locked():
                 continue
             if self.wake.feed(chunk):
-                if self._is_screen_locked():
+                if self.is_muted() or self._is_screen_locked(force=True):
                     self.wake.reset()
                     continue
                 # Interrupt background notification speech if it was playing.
@@ -1776,7 +1823,7 @@ class VoiceAssistant:
             text = raw_text
         if not text:
             return False
-        if not is_parent_event and not is_text_command and self._is_screen_locked():
+        if not is_parent_event and not is_text_command and (self.is_muted() or self._is_screen_locked(force=True)):
             self._set_state("waiting_wake")
             return False
         self._stop_task_event.clear()
@@ -1802,8 +1849,13 @@ class VoiceAssistant:
                     self._stop_task_event.clear()
                     self._set_state("waiting_wake")
                     return True
-                if not is_text_command and self._is_screen_locked():
-                    print("[voice] screen locked; ignoring command.", flush=True)
+                if not is_text_command and (self.is_muted() or self._is_screen_locked(force=True)):
+                    print(
+                        "[voice] input muted; ignoring command."
+                        if self.is_muted()
+                        else "[voice] screen locked; ignoring command.",
+                        flush=True,
+                    )
                     self._stop_task_event.clear()
                     self._set_state("waiting_wake")
                     return processed
@@ -1855,18 +1907,27 @@ class VoiceAssistant:
                 answer = ""
                 answer_silent = True
             if captured_text:
-                kind, captured_clean = self._handle_post_task_monitor_text(self.agent, captured_text)
-                if kind == "command" and captured_clean:
-                    print(f"[voice] voice input finished after task; processing: {captured_clean}", flush=True)
-                    text = captured_clean
-                    is_parent_event = False
-                    is_text_command = False
-                    self._stop_task_event.clear()
-                    continue
-                if kind in {"emergency", "stop"}:
-                    self._stop_task_event.clear()
-                    self._set_state("waiting_wake")
-                    return True
+                if self.is_muted() or self._is_screen_locked(force=True):
+                    print(
+                        "[voice] input muted; dropping captured voice follow-up."
+                        if self.is_muted()
+                        else "[voice] screen locked; dropping captured voice follow-up.",
+                        flush=True,
+                    )
+                    captured_text = ""
+                else:
+                    kind, captured_clean = self._handle_post_task_monitor_text(self.agent, captured_text)
+                    if kind == "command" and captured_clean:
+                        print(f"[voice] voice input finished after task; processing: {captured_clean}", flush=True)
+                        text = captured_clean
+                        is_parent_event = False
+                        is_text_command = False
+                        self._stop_task_event.clear()
+                        continue
+                    if kind in {"emergency", "stop"}:
+                        self._stop_task_event.clear()
+                        self._set_state("waiting_wake")
+                        return True
             if answer:
                 self._emit_answer(answer)
                 if answer_silent:
@@ -1880,6 +1941,16 @@ class VoiceAssistant:
                         answer, recent_window_s=15.0 if is_parent_event else None
                     )
                     if outcome == "command" and next_text:
+                        if self.is_muted() or self._is_screen_locked(force=True):
+                            print(
+                                "[voice] input muted; ignoring wake command after answer."
+                                if self.is_muted()
+                                else "[voice] screen locked; ignoring wake command after answer.",
+                                flush=True,
+                            )
+                            self._stop_task_event.clear()
+                            self._set_state("waiting_wake")
+                            return processed
                         cleaned_next = self._strip_wake_prefix(next_text)
                         if not cleaned_next:
                             self._stop_task_event.clear()

@@ -97,7 +97,7 @@ def test_log_window_command_field_emits_text_command(qapp, tmp_path: Path):
         window.close()
 
 
-def test_voice_typed_command_works_when_microphone_unavailable():
+def test_voice_text_command_works_when_microphone_unavailable():
     llm = _TextLLM()
     agent = Agent(llm, ToolRegistry())
     mic = _BrokenMic()
@@ -122,6 +122,52 @@ def test_voice_typed_command_works_when_microphone_unavailable():
         assert llm.prompts and "сделай что-то текстом" in llm.prompts[0]
         assert transcripts == ["сделай что-то текстом"]
         assert answers == ["Ответ на текстовую команду."]
+    finally:
+        assistant.close()
+
+
+def test_voice_text_command_works_while_screen_locked():
+    llm = _TextLLM()
+    agent = Agent(llm, ToolRegistry())
+    assistant = VoiceAssistant(
+        mic=_BrokenMic(),
+        wake=_Wake(),
+        stt=_STT(),
+        tts=_TTS(),
+        player=_Player(),
+        agent=agent,
+        speak_replies=False,
+        is_locked=lambda: True,
+        screen_lock_check_interval_s=0.0,
+    )
+    try:
+        # Companion voice commands are transcribed on the desktop and queued as text
+        # commands; they must still execute while the workstation is locked.
+        assistant.enqueue_text_command("команда с телефона")
+        assert assistant.run_once() is True
+        assert llm.prompts and "команда с телефона" in llm.prompts[0]
+    finally:
+        assistant.close()
+
+
+def test_voice_text_command_works_while_muted():
+    llm = _TextLLM()
+    agent = Agent(llm, ToolRegistry())
+    assistant = VoiceAssistant(
+        mic=_BrokenMic(),
+        wake=_Wake(),
+        stt=_STT(),
+        tts=_TTS(),
+        player=_Player(),
+        agent=agent,
+        speak_replies=False,
+    )
+    try:
+        assistant.set_muted(True)
+        assert assistant.is_muted() is True
+        assistant.enqueue_text_command("команда при мьюте")
+        assert assistant.run_once() is True
+        assert llm.prompts and "команда при мьюте" in llm.prompts[0]
     finally:
         assistant.close()
 

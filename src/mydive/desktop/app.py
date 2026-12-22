@@ -179,6 +179,7 @@ class DesktopController(QObject):
         self._indicator_hide_delay_ms = 1200
         self._indicator_fade_ms = 450
         self._indicator_ready_delay_ms = 1800
+        self._muted = False
         self._wake_phrase = "Алиса"
         self._available_update: UpdateInfo | None = None
         self._update_busy = False
@@ -245,6 +246,7 @@ class DesktopController(QObject):
         self.indicator.settings_requested.connect(self.open_settings)
         self.indicator.stop_requested.connect(self.stop_current_task)
         self.indicator.log_requested.connect(self.open_log)
+        self.indicator.mute_requested.connect(self.toggle_mute)
         self.indicator.geometry_changed.connect(self._position_child_dots)
         self.child_dots.session_selected.connect(self.open_child_session_details)
 
@@ -1086,6 +1088,14 @@ class DesktopController(QObject):
         )
         self.hidden_browser_action.toggled.connect(self._set_hidden_browser)
 
+        self.mute_action = QAction("Мьют (не слушать)", self)
+        self.mute_action.setCheckable(True)
+        self.mute_action.setChecked(bool(getattr(self, "_muted", False)))
+        self.mute_action.setToolTip(
+            "Отключить прослушивание кодового слова; индикатор останется видимым."
+        )
+        self.mute_action.toggled.connect(self._set_muted_from_action)
+
         self.pause_action = QAction("Пауза", self)
         self.pause_action.triggered.connect(self.toggle_pause)
 
@@ -1108,6 +1118,7 @@ class DesktopController(QObject):
                 self.resources_action,
                 self.toggle_indicator_action,
                 self.hidden_browser_action,
+                self.mute_action,
                 self.pause_action,
                 self.quit_action,
             ]
@@ -1133,6 +1144,7 @@ class DesktopController(QObject):
         menu.addAction(self.resources_action)
         menu.addAction(self.toggle_indicator_action)
         menu.addAction(self.hidden_browser_action)
+        menu.addAction(self.mute_action)
         menu.addAction(self.pause_action)
         menu.addSeparator()
         menu.addAction(self.quit_action)
@@ -1207,9 +1219,67 @@ class DesktopController(QObject):
         menu.exec(global_pos)
 
     # --- state / events -------------------------------------------------
+    def _state_display_label(self, state: str, detail: str = "") -> str:
+        if getattr(self, "_muted", False) and state == "waiting_wake":
+            return tr("Мьют — не слушаю")
+        return display_text(state, detail, self._wake_phrase)
+
+    @_guard_slot
+    def toggle_mute(self) -> None:
+        self._set_muted(not bool(getattr(self, "_muted", False)))
+
+    @_guard_slot
+    def _set_muted_from_action(self, checked: bool) -> None:
+        self._set_muted(bool(checked))
+
+    def _set_muted(self, muted: bool) -> None:
+        value = bool(muted)
+        previous = bool(getattr(self, "_muted", False))
+        self._muted = value
+        service = getattr(self, "service", None)
+        if service is not None:
+            try:
+                service.set_muted(value)
+            except Exception as exc:  # noqa: BLE001
+                self.activity.add(f"[desktop] mute update failed: {exc}")
+        if hasattr(self, "mute_action"):
+            self.mute_action.blockSignals(True)
+            self.mute_action.setChecked(value)
+            self.mute_action.blockSignals(False)
+        self.indicator.set_muted(value)
+        if value:
+            self.indicator.cancel_fade()
+            self.indicator.set_notice("")
+            if self._indicator_enabled:
+                self.indicator.show_with_fade()
+        else:
+            self.indicator.set_notice("")
+        state = self.indicator.state()
+        detail = self.indicator.detail()
+        label = self._state_display_label(state, detail)
+        actions = self.indicator.actions_text()
+        progress_suffix = tr(" | Действия: {}").format(actions) if actions else ""
+        self.tray.setToolTip(
+            f"MyDive — {label}{progress_suffix}{tr(' | Контекст: {}%').format(self._context_percent)}"
+        )
+        self.header_action.setText(f"MyDive — {label}")
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            try:
+                companion.publish_state(state, detail, label)
+            except Exception:  # noqa: BLE001
+                pass
+        self._sync_indicator(state, initial=False)
+        if value != previous:
+            self.activity.add(
+                "[desktop] muted; wake word disabled"
+                if value
+                else "[desktop] unmuted; wake word enabled"
+            )
+
     @_guard_slot
     def _apply_state(self, state: str, detail: str, initial: bool = False) -> None:
-        label = display_text(state, detail, self._wake_phrase)
+        label = self._state_display_label(state, detail)
         icon = self._icon(state)
         if state not in {"thinking", "acting"}:
             self.indicator.set_actions(None, None)
@@ -1251,7 +1321,12 @@ class DesktopController(QObject):
             self.indicator.hide_now()
             return
         active_children = _controller_has_active_child_sessions(self)
-        if self._indicator_auto_hide and state == "waiting_wake" and not active_children:
+        if (
+            self._indicator_auto_hide
+            and state == "waiting_wake"
+            and not active_children
+            and not getattr(self, "_muted", False)
+        ):
             if initial:
                 # Wait until the assistant is actually ready to listen (on_ready) before showing.
                 self.indicator.hide_now()
@@ -1279,6 +1354,10 @@ class DesktopController(QObject):
     def _on_ready_to_listen(self) -> None:
         self.activity.add("[desktop] assistant ready to listen")
         if not self._indicator_enabled:
+            return
+        if getattr(self, "_muted", False):
+            self.indicator.set_notice("")
+            self._sync_indicator(self.indicator.state(), initial=False)
             return
         delay = max(0, self._indicator_ready_delay_ms)
         self.indicator.set_notice(tr("Готов слушать"))
@@ -1310,7 +1389,7 @@ class DesktopController(QObject):
                 self._context_percent, used_tokens, limit_tokens
             )
         )
-        label = display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase)
+        label = self._state_display_label(self.indicator.state(), self.indicator.detail())
         self.tray.setToolTip(
             f"MyDive — {label}{tr(' | Контекст: {}%').format(self._context_percent)}"
         )
@@ -1345,7 +1424,7 @@ class DesktopController(QObject):
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.publish_progress(info)
-        label = display_text(self.indicator.state(), self.indicator.detail(), self._wake_phrase)
+        label = self._state_display_label(self.indicator.state(), self.indicator.detail())
         self.tray.setToolTip(
             f"MyDive — {label}{tr(' | Действия: {}').format(f'{int(used)}/{int(total)}')}"
             f"{tr(' | Контекст: {}%').format(self._context_percent)}"
@@ -1684,12 +1763,8 @@ class DesktopController(QObject):
         self.toggle_indicator_action.blockSignals(True)
         self.toggle_indicator_action.setChecked(self._indicator_enabled)
         self.toggle_indicator_action.blockSignals(False)
-        self.indicator.setToolTip(
-            tr(
-                "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
-                "счётчик действий открывает журнал; кнопка справа — стоп"
-            )
-        )
+        self.indicator.refresh_tooltip()
+        self.indicator.update()
         self._apply_state(self.indicator.state(), self.indicator.detail())
         self._refresh_child_dots()
 
@@ -1808,6 +1883,11 @@ class DesktopController(QObject):
         self._indicator_ready_delay_ms = int(self.cfg.get("desktop.indicator_ready_delay_ms", 1800))
         self.indicator.set_pill_width(width)
         self.indicator.set_opacity_level(opacity)
+        self.indicator.set_muted(bool(getattr(self, "_muted", False)))
+        if hasattr(self, "mute_action"):
+            self.mute_action.blockSignals(True)
+            self.mute_action.setChecked(bool(getattr(self, "_muted", False)))
+            self.mute_action.blockSignals(False)
         if hasattr(self, "hidden_browser_action"):
             self.hidden_browser_action.blockSignals(True)
             self.hidden_browser_action.setChecked(bool(self.cfg.get("tools.browser.headless", True)))
@@ -1829,6 +1909,7 @@ class DesktopController(QObject):
                 self._indicator_auto_hide
                 and self.indicator.state() == "waiting_wake"
                 and not _controller_has_active_child_sessions(self)
+                and not getattr(self, "_muted", False)
             ):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:

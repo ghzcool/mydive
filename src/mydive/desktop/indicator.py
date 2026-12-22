@@ -25,6 +25,7 @@ class IndicatorWindow(QWidget):
     settings_requested = Signal()
     stop_requested = Signal()
     log_requested = Signal()
+    mute_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -38,12 +39,8 @@ class IndicatorWindow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(DEFAULT_INDICATOR_WIDTH, 46)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setToolTip(
-            tr(
-                "MyDive — перетащите, чтобы переместить; двойной клик — настройки; "
-                "счётчик действий открывает журнал; кнопка справа — стоп"
-            )
-        )
+        self._muted = False
+        self.setToolTip(self._tooltip_text())
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         self._state = "waiting_wake"
@@ -181,6 +178,34 @@ class IndicatorWindow(QWidget):
     def context_ratio(self) -> float | None:
         return self._context_ratio
 
+    def muted(self) -> bool:
+        return self._muted
+
+    def _tooltip_text(self) -> str:
+        if self._muted:
+            return tr(
+                "MyDive — мьют: кодовое слово не слушается; нажмите на левый кружок, "
+                "чтобы включить прослушивание"
+            )
+        return tr(
+            "MyDive — перетащите, чтобы переместить; левый кружок — мьют/включить прослушивание; "
+            "двойной клик — настройки; счётчик действий открывает журнал; кнопка справа — стоп"
+        )
+
+    def refresh_tooltip(self) -> None:
+        self.setToolTip(self._tooltip_text())
+
+    def set_muted(self, muted: bool) -> None:
+        value = bool(muted)
+        if value == self._muted:
+            self.refresh_tooltip()
+            return
+        self._muted = value
+        self.refresh_tooltip()
+        if value:
+            self.cancel_fade()
+        self.update()
+
     def actions_text(self) -> str:
         if self._actions_used is None or not self._actions_total:
             return ""
@@ -289,6 +314,11 @@ class IndicatorWindow(QWidget):
         self._phase = (self._phase + 0.08) % 1.0
         self.update()
 
+    def mute_button_rect(self) -> QRectF:
+        """Hit target around the left state circle: click toggles wake-word mute."""
+        cy = (self.height() - 6.0) / 2.0
+        return QRectF(6.0, cy - 14.0, 28.0, 28.0)
+
     def stop_button_rect(self) -> QRectF:
         size = 20.0
         top = (self.height() - 6.0 - size) / 2.0
@@ -330,8 +360,12 @@ class IndicatorWindow(QWidget):
 
         info = state_info(self._state)
         notice = self._notice
-        color = QColor("#2ecc71") if notice else QColor(str(info["color"]))
-        pulse = True if notice else bool(info.get("pulse"))
+        if self._muted:
+            color = QColor("#95A5A6")
+            pulse = False
+        else:
+            color = QColor("#2ecc71") if notice else QColor(str(info["color"]))
+            pulse = True if notice else bool(info.get("pulse"))
         cx = 20.0
         cy = (self.height() - 6.0) / 2.0
 
@@ -349,8 +383,14 @@ class IndicatorWindow(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
         painter.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
+        if self._muted:
+            painter.setPen(QPen(QColor("#F3F6FA"), 1.8))
+            painter.drawLine(QPointF(cx - 4.0, cy - 4.0), QPointF(cx + 4.0, cy + 4.0))
 
-        text = notice or display_text(self._state, self._detail, self._wake_phrase)
+        if self._muted and self._state == "waiting_wake":
+            text = tr("Мьют — не слушаю")
+        else:
+            text = notice or display_text(self._state, self._detail, self._wake_phrase)
         font = QFont("Segoe UI", 10)
         font.setWeight(QFont.Weight.DemiBold)
         actions_text = self.actions_text()
@@ -456,6 +496,10 @@ class IndicatorWindow(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
+            if self.mute_button_rect().contains(pos):
+                self.mute_requested.emit()
+                event.accept()
+                return
             if self.stop_button_rect().contains(pos):
                 self.stop_requested.emit()
                 event.accept()
@@ -504,6 +548,9 @@ class IndicatorWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            if self.mute_button_rect().contains(event.position()):
+                event.accept()
+                return
             self.settings_requested.emit()
             event.accept()
             return
