@@ -262,6 +262,7 @@ indicator_auto_hide = true    # show indicator on state changes and fade out whi
 indicator_hide_delay_ms = 1200
 indicator_ready_delay_ms = 1800  # show "Готов слушать" on startup/ready, then fade out
 indicator_fade_ms = 450
+notifications = true          # show tray, Windows toast and background notifications; false disables them
 
 [tools.screenshot]
 max_width = 1600           # resize mode: 0 = original, or max width in px (1920/1600/1280/1024/800)

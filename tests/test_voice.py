@@ -263,6 +263,25 @@ def test_voice_state_callbacks_flow():
     assert tts.texts[-1] == "Фоновая задача завершена"
 
 
+def test_notify_respects_disabled_notifications():
+    notifications: list[str] = []
+    tts = FakeTTS()
+    assistant = VoiceAssistant(
+        mic=object(),
+        wake=object(),
+        stt=object(),
+        tts=tts,
+        player=object(),
+        agent=object(),
+        audio_options={},
+        on_notification=notifications.append,
+        notifications_enabled=False,
+    )
+    assistant.notify("Фоновая задача завершена")
+    assert notifications == []
+    assert tts.texts == []
+
+
 class BlockingPlayer:
     """Fake player that blocks on the first playback until stop() is called."""
 

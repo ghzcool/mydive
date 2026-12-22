@@ -193,6 +193,28 @@ def test_notify_tool_toast_and_fallback():
     assert "callback" in res2.text.lower() and fallback and "Fallback message" in fallback[0]
 
 
+def test_notify_tool_respects_disabled_setting(tmp_path):
+    shown: list[object] = []
+    tool = NotifyTool(
+        {
+            "_notifications_enabled": False,
+            "_toast": lambda title, msg: shown.append((title, msg)) or True,
+            "_notify": lambda text: shown.append(text),
+        }
+    )
+    result = tool.run(message="Не показывать", title="Напоминание")
+    assert "disabled" in result.text.lower()
+    assert shown == []
+
+    from mydive.config import Config
+    from mydive.tools import build_default_registry
+
+    cfg = Config({"desktop": {"notifications": False}}, tmp_path)
+    registry = build_default_registry(cfg)
+    notify_tool = registry.get("notify")
+    assert notify_tool is not None and notify_tool._enabled is False
+
+
 @pytest.mark.skipif(os.name != "nt", reason="window_input is Windows-only")
 def test_window_input_posts_messages_without_focus(monkeypatch):
     import mydive.tools.window_input as wi

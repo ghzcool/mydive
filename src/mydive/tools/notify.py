@@ -45,7 +45,8 @@ class NotifyTool(Tool):
     description = (
         "Show a visible desktop notification/toast on the user's screen (e.g. for reminders and automation "
         "results). Args: message (required), optional title (default 'MyDive'). The notification stays "
-        "visible in the Windows notification area while the user is away from the PC."
+        "visible in the Windows notification area while the user is away from the PC. "
+        "Respects desktop.notifications: when disabled, no toast is shown."
     )
     parameters = {
         "type": "object",
@@ -58,6 +59,7 @@ class NotifyTool(Tool):
 
     def __init__(self, options: dict[str, Any] | None = None):
         super().__init__(options)
+        self._enabled = bool(self.options.get("_notifications_enabled", True))
         self._toast = self.options.get("_toast") or show_windows_toast
         self._notify = self.options.get("_notify")
 
@@ -65,6 +67,10 @@ class NotifyTool(Tool):
         body = str(message or "").strip()
         if not body:
             raise ValueError("message must not be empty")
+        if not self._enabled:
+            return ToolResult(
+                text="Desktop notifications are disabled in settings (desktop.notifications = false); nothing was shown."
+            )
         heading = str(title or "MyDive").strip() or "MyDive"
         try:
             result = self._toast(heading, body)

@@ -139,6 +139,8 @@ EN: dict[str, str] = {
     "Ширина индикатора:": "Indicator width:",
     "Прозрачность индикатора:": "Indicator opacity:",
     "Показывать индикатор при изменении состояния и плавно скрывать в ожидании": "Show the indicator on state changes and fade it out while waiting",
+    "Показывать уведомления (трей, тосты Windows и фоновые оповещения)": "Show notifications (tray, Windows toasts and background alerts)",
+    "Отключает всплывающие уведомления трея, тосты инструмента notify и фоновые оповещения. События и ошибки по-прежнему записываются в журнал.": "Disables tray popups, Windows toasts from the notify tool and background alerts. Events and errors are still written to the journal.",
     "Максимальная ширина скриншота, отправляемого модели; 0 — без ресайза (оригинал).": "Maximum width of screenshots sent to the model; 0 = no resize (original).",
     "Ресайз скриншотов:": "Screenshot resize:",
     "По умолчанию рисовать координатную сетку 100 px (розовая, полупрозрачная)": "Draw a 100 px coordinate grid by default (pink, translucent)",

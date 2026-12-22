@@ -124,8 +124,10 @@ def build_default_registry(
             merged.update(options)
             options = merged
         options.setdefault("_root", str(cfg.root))
-        if name == "notify" and notify is not None:
-            options["_notify"] = notify
+        if name == "notify":
+            options["_notifications_enabled"] = bool(cfg.get("desktop.notifications", True))
+            if notify is not None:
+                options["_notify"] = notify
         if name == "opencode" and notify is not None:
             options["_notify"] = notify
         if name in {"memory", "pages"}:

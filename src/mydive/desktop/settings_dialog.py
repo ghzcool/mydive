@@ -2310,6 +2310,16 @@ class SettingsDialog(QDialog):
         indicator_form.addRow("", self._indicator_auto_hide)
         layout.addLayout(indicator_form)
 
+        self._desktop_notifications = QCheckBox(
+            "Показывать уведомления (трей, тосты Windows и фоновые оповещения)", tab
+        )
+        self._desktop_notifications.setChecked(bool(self.cfg.get("desktop.notifications", True)))
+        self._desktop_notifications.setToolTip(
+            "Отключает всплывающие уведомления трея, тосты инструмента notify и фоновые оповещения. "
+            "События и ошибки по-прежнему записываются в журнал."
+        )
+        layout.addWidget(self._desktop_notifications)
+
         screenshot_form = QFormLayout()
         current_resize = str(int(self.cfg.get("tools.screenshot.max_width", 1600)))
         resize_choices = list(SCREENSHOT_RESIZE_CHOICES)
@@ -2579,6 +2589,7 @@ class SettingsDialog(QDialog):
             "indicator_width": int(self._indicator_width.value()),
             "indicator_opacity": round(float(self._indicator_opacity.value()) / 100.0, 2),
             "indicator_auto_hide": bool(self._indicator_auto_hide.isChecked()),
+            "notifications": bool(self._desktop_notifications.isChecked()),
         }
         for category, provider, env_name, edit in self._key_fields:
             text = edit.text().strip()

@@ -110,6 +110,32 @@ def _temp_project(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def test_desktop_controller_suppresses_notifications_when_disabled(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from mydive.desktop.app import DesktopController
+
+    shown: list[object] = []
+    controller = SimpleNamespace(
+        cfg=Config({"desktop": {"notifications": False}}, tmp_path),
+        tray=SimpleNamespace(showMessage=lambda *args: shown.append(("tray", args))),
+        companion=SimpleNamespace(publish_notification=lambda text: shown.append(("companion", text))),
+        activity=SimpleNamespace(add=lambda line: None),
+        _icon=lambda state: None,
+    )
+    controller._notifications_enabled = lambda: DesktopController._notifications_enabled(controller)
+    controller._show_tray_message = lambda *args: DesktopController._show_tray_message(controller, *args)
+    DesktopController._show_tray_message(controller, "MyDive", "скрыто", None, 1000)
+    DesktopController._on_notification(controller, "фоновая задача")
+    assert shown == []
+
+    controller.cfg = Config({"desktop": {"notifications": True}}, tmp_path)
+    DesktopController._show_tray_message(controller, "MyDive", "видно", None, 1000)
+    DesktopController._on_notification(controller, "фоновая задача")
+    assert len(shown) == 3
+    assert shown[0][0] == "tray" and shown[1][0] == "companion" and shown[2][0] == "tray"
+
+
 def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatch):
     project = _temp_project(tmp_path)
     config_path = project / "config.toml"
@@ -151,6 +177,7 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     dialog._indicator_width.setValue(280)
     dialog._indicator_opacity.setValue(70)
     dialog._indicator_auto_hide.setChecked(False)
+    dialog._desktop_notifications.setChecked(False)
 
     keys = {(cat, prov, env): edit for cat, prov, env, edit in dialog._key_fields}
     keys[("llm", "local", "LOCAL_LLM_API_KEY")].setText("local-secret")
@@ -182,6 +209,7 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert saved.get("desktop.indicator_width") == 280
     assert saved.get("desktop.indicator_opacity") == 0.7
     assert saved.get("desktop.indicator_auto_hide") is False
+    assert saved.get("desktop.notifications") is False
     assert saved.get("llm.max_steps") == 55
     assert saved.get("llm.reasoning_effort") == "high"
 

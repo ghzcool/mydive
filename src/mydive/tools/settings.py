@@ -280,6 +280,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "desktop.indicator_width": _int_range(180, 460),
     "desktop.indicator_opacity": _float_range(0.25, 1.0),
     "desktop.indicator_auto_hide": _bool,
+    "desktop.notifications": _bool,
     # MCP servers
     "mcp.path": _nonempty_str,
     "mcp.timeout_s": _float_range(1.0, 600.0),
@@ -362,6 +363,7 @@ class SettingsTool(Tool):
         "audio.clarify_timeout_s; desktop.language (en|ru|es|de|fr|it|pt|uk|tr|zh|ja|ko|bg or empty for system language); "
         "desktop.pause_hotkey; desktop.indicator_width; "
         "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out); "
+        "desktop.notifications (bool, show tray popups, Windows toasts and background notifications; false disables them); "
         "mcp.path (JSON store of MCP servers); mcp.timeout_s; mcp.startup_timeout_s; mcp.trust_ttl_hours; "
         "mcp.trust_timeout_s; mcp.max_output_chars. Use the mcp tool to manage/check/connect/call MCP servers. "
         "Changes are saved to config.toml and take effect automatically after the current reply."
@@ -546,6 +548,7 @@ class SettingsTool(Tool):
                 "indicator_width": cfg.get("desktop.indicator_width", 240),
                 "indicator_opacity": cfg.get("desktop.indicator_opacity", 0.85),
                 "indicator_auto_hide": cfg.get("desktop.indicator_auto_hide", True),
+                "notifications": cfg.get("desktop.notifications", True),
             },
         }
         return json.dumps(data, ensure_ascii=False, indent=2)

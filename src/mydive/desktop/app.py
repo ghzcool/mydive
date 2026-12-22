@@ -643,7 +643,7 @@ class DesktopController(QObject):
         error = str(payload.get("error") or "")
         if error:
             self.activity.add(f"[resources] error: {error}")
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — ресурсы"),
                 tr("Ошибка обновления ресурсов: {}").format(error)[:250],
                 self._icon("error"),
@@ -666,7 +666,7 @@ class DesktopController(QObject):
                 downloaded, f"{mb:.1f}", total
             )
             self.activity.add("[resources] " + message)
-            self.tray.showMessage(tr("MyDive — ресурсы"), message[:250], self._icon("waiting_wake"), 6000)
+            self._show_tray_message(tr("MyDive — ресурсы"), message[:250], self._icon("waiting_wake"), 6000)
             try:
                 self.service.restart(self.cfg)
             except Exception:  # noqa: BLE001
@@ -853,7 +853,7 @@ class DesktopController(QObject):
         self.activity.add(f"[update] available v{info.version} ({info.asset_name})")
         if self._update_notified_version != info.version:
             self._update_notified_version = info.version
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — обновление"),
                 tr("Доступна версия {}. Меню трея → «Установить обновление v{}…».").format(
                     info.version, info.version
@@ -894,7 +894,7 @@ class DesktopController(QObject):
         self.activity.add(f"[update] downloading v{info.version} from {info.asset_url}")
         write_crash_log(f"[update] download requested: v{info.version} {info.asset_url}")
         try:
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — обновление"),
                 tr("Скачивается v{}… Приложение останется открытым до загрузки.").format(info.version),
                 self._icon("waiting_wake"),
@@ -933,7 +933,7 @@ class DesktopController(QObject):
             else:
                 self.update_action.setText(tr("Проверить обновления…"))
             self.activity.add(f"[update] download failed: {error}")
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — обновление"),
                 tr("Не удалось скачать обновление: {}").format(error)[:250],
                 self._icon("error"),
@@ -1021,7 +1021,7 @@ class DesktopController(QObject):
     def _on_hotkey(self) -> None:
         self.toggle_pause()
         paused = self.service.is_paused
-        self.tray.showMessage(
+        self._show_tray_message(
             "MyDive",
             tr("Пауза") if paused else tr("Продолжаю слушать"),
             self._icon("paused" if paused else "waiting_wake"),
@@ -1323,7 +1323,7 @@ class DesktopController(QObject):
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.publish_compacted(message)
-        self.tray.showMessage(tr("MyDive — контекст"), message, self._icon("waiting_wake"), 6000)
+        self._show_tray_message(tr("MyDive — контекст"), message, self._icon("waiting_wake"), 6000)
 
     @_guard_slot
     def _on_context_action(self, message: str) -> None:
@@ -1331,7 +1331,7 @@ class DesktopController(QObject):
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.publish_context_action(message)
-        self.tray.showMessage(tr("MyDive — контекст"), message[:250], self._icon("waiting_wake"), 5000)
+        self._show_tray_message(tr("MyDive — контекст"), message[:250], self._icon("waiting_wake"), 5000)
 
     @_guard_slot
     def _on_progress(self, info: Any) -> None:
@@ -1401,19 +1401,36 @@ class DesktopController(QObject):
         if self._log_window is not None:
             self._log_window.set_answer(text)
 
+    def _notifications_enabled(self) -> bool:
+        cfg = getattr(self, "cfg", None)
+        service = getattr(self, "service", None)
+        service_cfg = getattr(service, "cfg", None)
+        if service_cfg is not None:
+            cfg = service_cfg
+        if cfg is None:
+            return True
+        return bool(cfg.get("desktop.notifications", True))
+
+    def _show_tray_message(self, title: str, message: str, icon: Any, msec: int) -> None:
+        if not self._notifications_enabled():
+            return
+        self.tray.showMessage(title, message, icon, msec)
+
     @_guard_slot
     def _on_notification(self, text: str) -> None:
+        if not self._notifications_enabled():
+            return
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.publish_notification(text)
-        self.tray.showMessage("MyDive", text[:250], self._icon("waiting_wake"), 6000)
+        self._show_tray_message("MyDive", text[:250], self._icon("waiting_wake"), 6000)
 
     @_guard_slot
     def _on_error(self, text: str) -> None:
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.publish_error(text)
-        self.tray.showMessage(tr("MyDive — ошибка"), text[:300], QSystemTrayIcon.MessageIcon.Warning, 8000)
+        self._show_tray_message(tr("MyDive — ошибка"), text[:300], QSystemTrayIcon.MessageIcon.Warning, 8000)
 
     @_guard_slot
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -1464,7 +1481,7 @@ class DesktopController(QObject):
     def stop_current_task(self) -> None:
         self.activity.add("[desktop] stop button pressed")
         if self.service.request_cancel():
-            self.tray.showMessage(
+            self._show_tray_message(
                 "MyDive",
                 tr("Останавливаю текущую задачу…"),
                 self._icon("paused"),
@@ -1479,7 +1496,7 @@ class DesktopController(QObject):
     def clear_context(self) -> None:
         self.activity.add("[context] clear requested")
         if not self.service.clear_context():
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — контекст"),
                 tr("Ассистент не запущен."),
                 self._icon("error"),
@@ -1490,7 +1507,7 @@ class DesktopController(QObject):
     def compact_context(self) -> None:
         self.activity.add("[context] compact requested")
         if not self.service.compact_context():
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — контекст"),
                 tr("Ассистент не запущен."),
                 self._icon("error"),
@@ -1505,7 +1522,7 @@ class DesktopController(QObject):
             return
         self.activity.add(f"[text] {message}")
         if not self.service.submit_text_command(message):
-            self.tray.showMessage(
+            self._show_tray_message(
                 "MyDive",
                 tr("Ассистент не запущен."),
                 self._icon("error"),
@@ -1611,7 +1628,7 @@ class DesktopController(QObject):
             self.hidden_browser_action.blockSignals(True)
             self.hidden_browser_action.setChecked(not bool(hidden))
             self.hidden_browser_action.blockSignals(False)
-            self.tray.showMessage(
+            self._show_tray_message(
                 tr("MyDive — браузер"),
                 tr("Не удалось сохранить настройку: {}").format(exc)[:250],
                 self._icon("error"),
@@ -1627,7 +1644,7 @@ class DesktopController(QObject):
             self.service.restart(self.cfg)
         except Exception as exc:  # noqa: BLE001
             self.activity.add(f"[desktop] service restart failed: {exc}")
-        self.tray.showMessage(
+        self._show_tray_message(
             tr("MyDive — браузер"),
             tr("Скрытый браузер включён: веб-задачи выполняются невидимо.")
             if hidden
@@ -1643,7 +1660,7 @@ class DesktopController(QObject):
 
             if not open_user_guide(None):
                 self.activity.add("[desktop] user guide not found")
-                self.tray.showMessage(
+                self._show_tray_message(
                     tr("MyDive - Инструкция"),
                     tr("Не удалось открыть инструкцию: файл docs/user_guide/index.html не найден."),
                     self._icon("error"),
@@ -1720,7 +1737,7 @@ class DesktopController(QObject):
                 if dialog is not None:
                     QTimer.singleShot(0, dialog.close)
             self.pause_action.setText(tr("Пауза"))
-            self.tray.showMessage(
+            self._show_tray_message(
                 "MyDive",
                 tr("Настройки сохранены. Перезапускаю помощника."),
                 self._icon("waiting_wake"),

@@ -258,6 +258,7 @@ class VoiceAssistant:
         agent: Any,
         audio_options: dict[str, Any] | None = None,
         speak_replies: bool = True,
+        notifications_enabled: bool = True,
         language: str | None = None,
         on_state: Callable[[str, str], None] | None = None,
         on_transcript: Callable[[str], None] | None = None,
@@ -290,6 +291,7 @@ class VoiceAssistant:
         self.agent = agent
         self.audio_options = dict(audio_options or {})
         self.speak_replies = bool(speak_replies)
+        self.notifications_enabled = bool(notifications_enabled)
         self.language = language or None
         self.on_state = on_state
         self.on_transcript = on_transcript
@@ -872,6 +874,8 @@ class VoiceAssistant:
     def notify(self, text: str) -> None:
         """Speak/write an asynchronous notification (e.g. background OpenCode job finished)."""
         print(f"[notification] {text}", flush=True)
+        if not self.notifications_enabled:
+            return
         if self.on_notification is not None:
             try:
                 self.on_notification(text)
@@ -2090,6 +2094,7 @@ def build_voice_assistant(
         agent=agent,
         audio_options=audio_options,
         speak_replies=bool(cfg.get("voice.speak_replies", True)),
+        notifications_enabled=bool(cfg.get("desktop.notifications", True)),
         language=str(cfg.get("voice.language", "") or "") or None,
         on_state=on_state,
         on_transcript=on_transcript,
