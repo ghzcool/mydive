@@ -444,5 +444,9 @@ class AssistantService:
         with self._lock:
             if cfg is not None:
                 self.cfg = cfg
-            self.stop()
-            self.start()
+        # Do not hold _lock while stop() joins the worker: the worker calls
+        # is_muted()/set_muted() which acquire the same lock, so holding it would
+        # deadlock until the join timeout and prevent the replacement assistant
+        # from starting.
+        self.stop()
+        self.start()

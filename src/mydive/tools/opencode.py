@@ -1,4 +1,4 @@
-"""OpenCode CLI integration tool: blocking runs, background jobs and session reuse."""
+"""OpenCode CLI integration tool: projects/sessions, blocking runs, parallel background jobs."""
 
 from __future__ import annotations
 
@@ -11,9 +11,11 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
+from urllib.parse import quote, urlencode
 
 from .base import Tool, ToolResult
 
@@ -21,6 +23,7 @@ from .base import Tool, ToolResult
 @dataclass
 class ParsedRun:
     session_id: str | None = None
+    project_dir: str = ""
     final_text: str = ""
     texts: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
@@ -101,6 +104,21 @@ class Job:
         return "\n".join(lines)
 
 
+def _ms(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _same_or_under(directory: str, root: str) -> bool:
+    if not directory or not root:
+        return False
+    a = os.path.normcase(os.path.abspath(os.path.expanduser(directory)))
+    b = os.path.normcase(os.path.abspath(os.path.expanduser(root)))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
 class OpenCodeManager:
     """Runs the OpenCode CLI synchronously or as tracked background jobs."""
 
@@ -116,6 +134,7 @@ class OpenCodeManager:
         auto_approve: bool = False,
         notify: Callable[[str], None] | None = None,
         runner: Callable[..., Any] | None = None,
+        control_runner: Callable[..., Any] | None = None,
     ):
         self.root = Path(root)
         self.opencode_bin = opencode_bin
@@ -127,9 +146,11 @@ class OpenCodeManager:
         self.notify = notify
         self._custom_runner = runner
         self._runner = runner or self._default_runner
+        self._control_runner = control_runner
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._sessions_path = self.root / ".mydive" / "opencode_sessions.json"
+        self._sessions_lock = threading.Lock()
         self._sessions: dict[str, str] = self._load_sessions()
 
     # --- sessions -------------------------------------------------------
@@ -153,10 +174,348 @@ class OpenCodeManager:
             pass
 
     def session_for(self, project_dir: str) -> str | None:
-        return self._sessions.get(project_dir)
+        with self._sessions_lock:
+            return self._sessions.get(project_dir)
 
     def sessions(self) -> dict[str, str]:
-        return dict(self._sessions)
+        with self._sessions_lock:
+            return dict(self._sessions)
+
+    # --- OpenCode project/session inspection ---------------------------
+    def _control_command(self, args: list[str], cwd: str | None = None, timeout: float = 20.0):
+        if self._control_runner is not None:
+            return self._control_runner(args, cwd or str(self.root), timeout)
+        from ..proc import hidden_process_kwargs
+
+        return subprocess.run(
+            args,
+            cwd=cwd or str(self.root),
+            capture_output=True,
+            timeout=timeout,
+            env=dict(os.environ),
+            **hidden_process_kwargs(),
+        )
+
+    def _control_json(self, args: list[str], cwd: str | None = None, timeout: float = 20.0) -> Any:
+        proc = self._control_command(args, cwd, timeout)
+        stdout = _as_text(getattr(proc, "stdout", b""))
+        stderr = _as_text(getattr(proc, "stderr", b""))
+        returncode = int(getattr(proc, "returncode", 0) or 0)
+        if returncode != 0:
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f"OpenCode command failed ({returncode}): {detail[:400]}")
+        text = stdout.strip()
+        if not text:
+            raise RuntimeError("OpenCode returned empty output")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as first_exc:
+            for index, char in enumerate(text):
+                if char in "[{":
+                    try:
+                        return json.loads(text[index:])
+                    except json.JSONDecodeError:
+                        break
+            raise RuntimeError(f"OpenCode returned non-JSON output: {text[:300]}") from first_exc
+
+    def _api_get(self, path: str, *, cwd: str | None = None, timeout: float = 20.0) -> Any:
+        cmd = [self._resolve_bin(), "api", "GET", path]
+        return self._control_json(cmd, cwd or str(self.root), timeout)
+
+    @staticmethod
+    def _normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
+        time_info = raw.get("time") if isinstance(raw.get("time"), dict) else {}
+        directory = str(
+            raw.get("canonical")
+            or raw.get("directory")
+            or raw.get("worktree")
+            or raw.get("path")
+            or ""
+        )
+        name = str(raw.get("name") or "").strip()
+        if not name and directory:
+            name = Path(directory).name or directory
+        return {
+            "id": str(raw.get("id") or ""),
+            "name": name or directory,
+            "directory": directory,
+            "vcs": str(raw.get("vcs") or ""),
+            "created_ms": _ms(time_info.get("created") or raw.get("created")),
+            "updated_ms": _ms(time_info.get("updated") or raw.get("updated")),
+            "active_ms": _ms(time_info.get("active") or raw.get("active")),
+        }
+
+    @staticmethod
+    def _normalize_session(
+        raw: dict[str, Any],
+        *,
+        active_ids: set[str] | None = None,
+        source: str = "api",
+    ) -> dict[str, Any]:
+        time_info = raw.get("time") if isinstance(raw.get("time"), dict) else {}
+        location = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+        model = raw.get("model") if isinstance(raw.get("model"), dict) else {}
+        model_name = ""
+        if model:
+            provider = str(model.get("providerID") or "")
+            model_id = str(model.get("id") or "")
+            model_name = f"{provider}/{model_id}" if provider and model_id else (model_id or provider)
+        archived_raw = raw.get("time_archived")
+        if archived_raw is None:
+            archived_raw = time_info.get("archived")
+        session_id = str(raw.get("id") or "")
+        updated = _ms(time_info.get("updated") or raw.get("updated"))
+        created = _ms(time_info.get("created") or raw.get("created"))
+        parent_id = str(
+            raw.get("parentID") or raw.get("parentId") or raw.get("parent_id") or ""
+        ).strip() or None
+        return {
+            "id": session_id,
+            "project_id": str(
+                raw.get("projectID") or raw.get("projectId") or raw.get("project_id") or ""
+            ),
+            "directory": str(location.get("directory") or raw.get("directory") or ""),
+            "title": str(raw.get("title") or ""),
+            "parent_id": parent_id,
+            "subpath": str(raw.get("subpath") or ""),
+            "updated_ms": updated,
+            "created_ms": created,
+            "agent": str(raw.get("agent") or ""),
+            "model": model_name,
+            "outcome": str(raw.get("outcome") or ""),
+            "archived": bool(archived_raw) if archived_raw is not None else False,
+            "active": bool(active_ids and session_id in active_ids),
+            "source": source,
+        }
+
+    def _resolve_project_path(self, project_dir: str) -> str:
+        raw = str(project_dir or "").strip()
+        if not raw:
+            return ""
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            base = Path(self.projects_root).expanduser() if self.projects_root else self.root
+            path = base / path
+        return str(path.resolve())
+
+    def _known_project_dirs(self) -> list[str]:
+        candidates: list[str] = []
+        with self._sessions_lock:
+            candidates.extend(self._sessions.keys())
+        for raw in (self.default_project_dir, str(self.root), self.projects_root):
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            resolved = self._resolve_project_path(value)
+            if resolved:
+                candidates.append(resolved)
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in candidates:
+            key = os.path.normcase(os.path.abspath(item))
+            if key in seen:
+                continue
+            seen.add(key)
+            if Path(item).is_dir():
+                result.append(item)
+        return result
+
+    def active_session_ids(self) -> set[str]:
+        try:
+            payload = self._api_get("/api/session/active")
+        except Exception:  # noqa: BLE001 - listing remains usable without active state
+            return set()
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(data, dict):
+            return {
+                str(key)
+                for key, value in data.items()
+                if not isinstance(value, dict) or value.get("type", "running") == "running"
+            }
+        if isinstance(data, list):
+            return {str(item) for item in data if item}
+        return set()
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        """List OpenCode projects (live v2 API first, local fallback otherwise)."""
+        try:
+            payload = self._api_get("/api/project")
+            items = payload if isinstance(payload, list) else (payload.get("data", []) if isinstance(payload, dict) else [])
+            projects = [
+                self._normalize_project(item)
+                for item in items
+                if isinstance(item, dict) and (item.get("canonical") or item.get("directory") or item.get("id"))
+            ]
+            if projects:
+                projects.sort(
+                    key=lambda p: (p["active_ms"] or p["updated_ms"] or p["created_ms"], p["directory"].casefold()),
+                    reverse=True,
+                )
+                return projects
+        except Exception:  # noqa: BLE001 - fall back to locally known projects
+            pass
+        fallback: list[dict[str, Any]] = []
+        for directory in self._known_project_dirs():
+            fallback.append(
+                {
+                    "id": "",
+                    "name": Path(directory).name or directory,
+                    "directory": directory,
+                    "vcs": "",
+                    "created_ms": 0,
+                    "updated_ms": 0,
+                    "active_ms": 0,
+                }
+            )
+        fallback.sort(key=lambda p: p["directory"].casefold())
+        return fallback
+
+    def _list_sessions_cli_fallback(
+        self,
+        *,
+        project_dir_filter: str,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if project_dir_filter:
+            dirs = [project_dir_filter] if Path(project_dir_filter).is_dir() else []
+        else:
+            dirs = self._known_project_dirs()
+        sessions: list[dict[str, Any]] = []
+        any_success = False
+        for directory in dirs:
+            cmd = [
+                self._resolve_bin(),
+                "session",
+                "list",
+                "--format",
+                "json",
+                "-n",
+                str(max(limit, 100)),
+            ]
+            try:
+                payload = self._control_json(cmd, directory, 20.0)
+            except Exception:  # noqa: BLE001 - try the next known project directory
+                continue
+            any_success = True
+            items = payload if isinstance(payload, list) else []
+            for item in items:
+                if isinstance(item, dict):
+                    sessions.append(self._normalize_session(item, source="cli"))
+        return sessions, any_success
+
+    def list_sessions(
+        self,
+        *,
+        project_dir: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        include_children: bool = False,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List existing OpenCode sessions across projects, newest first."""
+        limit = max(1, min(100, int(limit or 20)))
+        project_dir_filter = self._resolve_project_path(project_dir) if project_dir else ""
+        project_id_filter = str(project_id or "").strip()
+        search_text = str(search or "").strip().casefold()
+        active_ids = self.active_session_ids()
+        api_error: Exception | None = None
+        sessions: list[dict[str, Any]] = []
+        params: dict[str, Any] = {
+            "limit": 100,
+            "order": "desc",
+        }
+        if not include_children:
+            params["parentID"] = "null"
+        if not include_archived:
+            params["archived"] = "false"
+        if search_text:
+            params["search"] = str(search or "").strip()
+        query = urlencode(params)
+        try:
+            payload = self._api_get(f"/api/session?{query}")
+            items = payload.get("data", []) if isinstance(payload, dict) else []
+            if not isinstance(items, list):
+                items = []
+            for item in items:
+                if isinstance(item, dict):
+                    sessions.append(self._normalize_session(item, active_ids=active_ids, source="api"))
+        except Exception as exc:  # noqa: BLE001 - fall back to per-project CLI session list
+            api_error = exc
+            sessions, any_success = self._list_sessions_cli_fallback(
+                project_dir_filter=project_dir_filter,
+                limit=limit,
+            )
+            if not sessions and not any_success:
+                raise RuntimeError(f"Could not list OpenCode sessions: {api_error}") from api_error
+        filtered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for session in sessions:
+            if not session.get("id") or session["id"] in seen:
+                continue
+            if session["parent_id"] and not include_children:
+                continue
+            if session["archived"] and not include_archived:
+                continue
+            if project_id_filter and session["project_id"].casefold() != project_id_filter.casefold():
+                continue
+            if project_dir_filter and not _same_or_under(session["directory"], project_dir_filter):
+                continue
+            if search_text:
+                haystack = f"{session['title']} {session['id']} {session['directory']}".casefold()
+                if search_text not in haystack:
+                    continue
+            seen.add(session["id"])
+            filtered.append(session)
+        filtered.sort(key=lambda s: (s["updated_ms"], s["created_ms"]), reverse=True)
+        return filtered[:limit]
+
+    def resolve_session(self, session_id: str | None) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        try:
+            payload = self._api_get(f"/api/session/{quote(sid, safe='')}")
+            raw = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(raw, dict) and (raw.get("id") or raw.get("location")):
+                return self._normalize_session(
+                    raw,
+                    active_ids=self.active_session_ids(),
+                    source="api",
+                )
+        except Exception:  # noqa: BLE001 - try searching the session list
+            pass
+        try:
+            for session in self.list_sessions(
+                limit=100,
+                include_children=True,
+                include_archived=True,
+            ):
+                if session["id"] == sid:
+                    return session
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def current_session(
+        self,
+        *,
+        project_dir: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the running OpenCode session if any, else the most recently updated one."""
+        sessions = self.list_sessions(
+            project_dir=project_dir,
+            project_id=project_id,
+            search=search,
+            limit=100,
+        )
+        if not sessions:
+            return None
+        active = [session for session in sessions if session["active"]]
+        pool = active or sessions
+        return max(pool, key=lambda s: (s["updated_ms"], s["created_ms"]))
 
     # --- command building -----------------------------------------------
     def resolve_project_dir(self, project_dir: str | None) -> Path:
@@ -303,6 +662,45 @@ class OpenCodeManager:
                         proc.kill()
                     raise subprocess.TimeoutExpired(cmd, timeout) from None
 
+    def _prepare_run(
+        self,
+        project_dir: str | None,
+        session_id: str | None,
+        *,
+        new_session: bool,
+        continue_last: bool,
+        current: bool,
+    ) -> tuple[Path, str | None, bool]:
+        chosen_session = str(session_id or "").strip() or None
+        chosen_dir = project_dir
+        if current and chosen_session:
+            raise ValueError("Use either session_id or current=true, not both")
+        if current and not chosen_session:
+            info = self.current_session(project_dir=project_dir)
+            if info is None:
+                raise RuntimeError(
+                    "No OpenCode sessions found for current=true"
+                    + (f" in {project_dir}" if project_dir else "")
+                )
+            chosen_session = info["id"]
+            if not chosen_dir:
+                chosen_dir = info["directory"]
+        elif chosen_session and not chosen_dir:
+            info = self.resolve_session(chosen_session)
+            if info is not None and info.get("directory"):
+                chosen_dir = info["directory"]
+        cwd = self.resolve_project_dir(chosen_dir)
+        use_session = chosen_session
+        use_continue = False
+        if not use_session and not new_session:
+            with self._sessions_lock:
+                stored = self._sessions.get(str(cwd))
+            if stored:
+                use_session = stored
+            elif continue_last:
+                use_continue = True
+        return cwd, use_session, use_continue
+
     # --- synchronous run ------------------------------------------------
     def run(
         self,
@@ -312,22 +710,21 @@ class OpenCodeManager:
         session_id: str | None = None,
         new_session: bool = False,
         continue_last: bool = False,
+        current: bool = False,
         timeout_s: float | None = None,
         cancel_event: Any = None,
     ) -> ParsedRun:
         if not prompt or not prompt.strip():
             raise ValueError("prompt must not be empty")
-        cwd = self.resolve_project_dir(project_dir)
+        cwd, use_session, use_continue = self._prepare_run(
+            project_dir,
+            session_id,
+            new_session=new_session,
+            continue_last=continue_last,
+            current=current,
+        )
         timeout = float(timeout_s) if timeout_s else self.default_timeout_s
         project_key = str(cwd)
-        use_session = session_id
-        use_continue = False
-        if not use_session and not new_session:
-            stored = self._sessions.get(project_key)
-            if stored:
-                use_session = stored
-            elif continue_last:
-                use_continue = True
         cmd = self.build_command(prompt, session_id=use_session, continue_last=use_continue)
         try:
             if cancel_event is not None and self._runner == self._default_runner:
@@ -340,6 +737,7 @@ class OpenCodeManager:
         stderr = _as_text(getattr(proc, "stderr", b""))
         returncode = int(getattr(proc, "returncode", 0) or 0)
         parsed = parse_opencode_output(stdout)
+        parsed.project_dir = project_key
         if stderr.strip():
             parsed.other.append(stderr.strip()[:1000])
         if returncode != 0:
@@ -348,30 +746,29 @@ class OpenCodeManager:
         if parsed.errors and not parsed.final_text:
             raise RuntimeError("OpenCode error: " + "; ".join(parsed.errors)[:500])
         if parsed.session_id:
-            self._sessions[project_key] = parsed.session_id
-            self._save_sessions()
+            with self._sessions_lock:
+                self._sessions[project_key] = parsed.session_id
+                self._save_sessions()
         return parsed
 
     # --- background jobs ------------------------------------------------
-    def start(
+    def _create_job(
         self,
         prompt: str,
-        project_dir: str | None = None,
+        cwd: Path,
         *,
-        session_id: str | None = None,
-        new_session: bool = False,
-        continue_last: bool = False,
-        timeout_s: float | None = None,
+        session_id: str | None,
+        continue_last: bool,
+        new_session: bool,
+        timeout_s: float | None,
     ) -> Job:
-        if not prompt or not prompt.strip():
-            raise ValueError("prompt must not be empty")
-        cwd = self.resolve_project_dir(project_dir)
         timeout = float(timeout_s) if timeout_s else self.default_timeout_s
         job = Job(
             id=f"job-{uuid.uuid4().hex[:8]}",
             prompt=prompt,
             project_dir=str(cwd),
             timeout_s=timeout,
+            session_id=session_id,
         )
         with self._lock:
             self._jobs[job.id] = job
@@ -383,6 +780,75 @@ class OpenCodeManager:
         )
         thread.start()
         return job
+
+    def start(
+        self,
+        prompt: str,
+        project_dir: str | None = None,
+        *,
+        session_id: str | None = None,
+        new_session: bool = False,
+        continue_last: bool = False,
+        current: bool = False,
+        timeout_s: float | None = None,
+    ) -> Job:
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt must not be empty")
+        cwd, use_session, use_continue = self._prepare_run(
+            project_dir,
+            session_id,
+            new_session=new_session,
+            continue_last=continue_last,
+            current=current,
+        )
+        return self._create_job(
+            prompt,
+            cwd,
+            session_id=use_session,
+            continue_last=use_continue,
+            new_session=new_session,
+            timeout_s=timeout_s,
+        )
+
+    def start_many(self, tasks: list[dict[str, Any]]) -> list[Job]:
+        """Start several background jobs in parallel across projects/sessions."""
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError("tasks must be a non-empty list of objects")
+        if len(tasks) > 20:
+            raise ValueError("tasks cannot contain more than 20 items")
+        prepared: list[tuple[str, Path, str | None, bool, bool, float | None]] = []
+        for index, item in enumerate(tasks):
+            if not isinstance(item, dict):
+                raise ValueError(f"tasks[{index}] must be an object")
+            prompt = str(item.get("prompt") or item.get("task") or "").strip()
+            if not prompt:
+                raise ValueError(f"tasks[{index}].prompt is required")
+            new_session = bool(item.get("new_session", False))
+            continue_last = bool(item.get("continue_last", False))
+            current = bool(item.get("current", False))
+            cwd, use_session, use_continue = self._prepare_run(
+                item.get("project_dir"),
+                item.get("session_id"),
+                new_session=new_session,
+                continue_last=continue_last,
+                current=current,
+            )
+            prepared.append(
+                (prompt, cwd, use_session, use_continue, new_session, item.get("timeout_s"))
+            )
+        jobs: list[Job] = []
+        for prompt, cwd, use_session, use_continue, new_session, timeout_s in prepared:
+            jobs.append(
+                self._create_job(
+                    prompt,
+                    cwd,
+                    session_id=use_session,
+                    continue_last=use_continue,
+                    new_session=new_session,
+                    timeout_s=timeout_s,
+                )
+            )
+        return jobs
 
     def _job_worker(self, job: Job, session_id: str | None, new_session: bool, continue_last: bool) -> None:
         try:
@@ -422,6 +888,12 @@ class OpenCodeManager:
     def result(self, job_id: str) -> Job:
         return self.status(job_id)
 
+    def list_jobs(self, limit: int = 20) -> list[Job]:
+        limit = max(1, min(100, int(limit or 20)))
+        with self._lock:
+            jobs = sorted(self._jobs.values(), key=lambda j: j.started_at, reverse=True)
+        return jobs[:limit]
+
 
 def _as_text(value: Any) -> str:
     if value is None:
@@ -431,35 +903,96 @@ def _as_text(value: Any) -> str:
     return str(value)
 
 
+def _format_time(ms: int) -> str:
+    if not ms:
+        return "?"
+    try:
+        return datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return str(ms)
+
+
 class OpenCodeTool(Tool):
     name = "opencode"
     description = (
-        "Delegate a software/coding task to OpenCode (an autonomous coding agent) in a project "
-        "directory. Use action='run' to wait for the result, or action='start' to run in the "
-        "background (the user is notified when it finishes). Subsequent calls for the same "
-        "project continue its previous OpenCode session unless new_session=true, so follow-up "
-        "requests like 'also support older Android versions' keep context. Use status/result "
-        "with a job_id for background jobs, and 'sessions' to list remembered project sessions."
+        "Work with OpenCode (autonomous coding agent). Inspect existing projects/sessions: "
+        "action='projects' lists OpenCode projects; action='list_sessions' lists existing OpenCode "
+        "sessions across projects (filter by project_dir, project_id, search); action='current' "
+        "returns the running or most recently updated session. Continue a specific existing "
+        "session with action='run' or 'start' plus session_id (project_dir is inferred when "
+        "omitted), or pass current=true to pick up the user's current OpenCode session and "
+        "continue it automatically. Run in a project directory, or use action='batch' with "
+        "tasks=[{prompt, project_dir|session_id|current}, ...] to work on multiple projects/"
+        "sessions in parallel in the background. run waits for the result; start runs in the "
+        "background (the user is notified when it finishes); status/result/jobs query background "
+        "jobs. Subsequent runs for the same project continue its remembered session unless "
+        "new_session=true. action='sessions' lists remembered project->session mappings."
     )
     parameters = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["run", "start", "status", "result", "sessions"],
+                "enum": [
+                    "run",
+                    "start",
+                    "batch",
+                    "status",
+                    "result",
+                    "jobs",
+                    "projects",
+                    "list_sessions",
+                    "current",
+                    "sessions",
+                ],
                 "description": "Operation to perform.",
             },
             "prompt": {
                 "type": "string",
                 "description": "Task description for OpenCode (required for run/start).",
             },
+            "tasks": {
+                "type": "array",
+                "description": (
+                    "For action='batch': parallel background jobs. Each item is an object with "
+                    "prompt (required) and optional project_dir, session_id, current, new_session, "
+                    "continue_last, timeout_s."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "project_dir": {"type": "string"},
+                        "session_id": {"type": "string"},
+                        "current": {"type": "boolean"},
+                        "new_session": {"type": "boolean"},
+                        "continue_last": {"type": "boolean"},
+                        "timeout_s": {"type": "integer"},
+                    },
+                    "required": ["prompt"],
+                },
+            },
             "project_dir": {
                 "type": "string",
-                "description": "Project directory (absolute or relative to MyDive root). Defaults to configured project dir.",
+                "description": (
+                    "Project directory (absolute or relative to projects_root). For list_sessions/"
+                    "current it filters sessions under this directory. When session_id or "
+                    "current=true is used it may be omitted (the session directory is used)."
+                ),
             },
             "session_id": {
                 "type": "string",
-                "description": "Explicit OpenCode session id to continue.",
+                "description": (
+                    "Existing OpenCode session id to continue. If project_dir is omitted, the "
+                    "session's own directory is resolved automatically."
+                ),
+            },
+            "current": {
+                "type": "boolean",
+                "description": (
+                    "Use the running or most recently updated OpenCode session (project_dir may "
+                    "filter it). Mutually exclusive with session_id."
+                ),
             },
             "new_session": {
                 "type": "boolean",
@@ -468,6 +1001,26 @@ class OpenCodeTool(Tool):
             "continue_last": {
                 "type": "boolean",
                 "description": "Use OpenCode's --continue flag when no stored session exists for the project.",
+            },
+            "project_id": {
+                "type": "string",
+                "description": "For list_sessions/current: filter by OpenCode project id.",
+            },
+            "search": {
+                "type": "string",
+                "description": "For list_sessions/current: filter sessions by title/id/directory text.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "For list_sessions/jobs: maximum items to return (default 20, max 100).",
+            },
+            "include_children": {
+                "type": "boolean",
+                "description": "For list_sessions: include child/subagent sessions (default false).",
+            },
+            "include_archived": {
+                "type": "boolean",
+                "description": "For list_sessions: include archived sessions (default false).",
             },
             "timeout_s": {
                 "type": "integer",
@@ -486,6 +1039,7 @@ class OpenCodeTool(Tool):
         self._cancel_event = threading.Event()
         root = Path(str(self.options.get("_root", "."))).expanduser()
         notify = self.options.get("_notify")
+        control_runner = self.options.get("_control_runner")
         self.manager = OpenCodeManager(
             root=root,
             opencode_bin=str(self.options.get("opencode_bin", "opencode") or "opencode"),
@@ -495,6 +1049,7 @@ class OpenCodeTool(Tool):
             timeout_s=float(self.options.get("timeout_s", 600)),
             auto_approve=bool(self.options.get("auto_approve", False)),
             notify=notify if callable(notify) else None,
+            control_runner=control_runner if callable(control_runner) else None,
         )
 
     def cancel(self) -> None:
@@ -504,12 +1059,16 @@ class OpenCodeTool(Tool):
         action = str(action).lower()
         if action == "run":
             self._cancel_event.clear()
+            use_current = bool(kwargs.get("current", False))
+            if kwargs.get("session_id") and use_current:
+                raise ValueError("Use either session_id or current=true, not both")
             parsed = self.manager.run(
                 str(kwargs.get("prompt", "")),
                 kwargs.get("project_dir"),
                 session_id=kwargs.get("session_id") or None,
                 new_session=bool(kwargs.get("new_session", False)),
                 continue_last=bool(kwargs.get("continue_last", False)),
+                current=use_current,
                 timeout_s=kwargs.get("timeout_s"),
                 cancel_event=self._cancel_event,
             )
@@ -517,17 +1076,22 @@ class OpenCodeTool(Tool):
             text = (
                 f"OpenCode finished.\n"
                 f"session_id: {parsed.session_id or '(unknown)'}\n"
+                f"project_dir: {parsed.project_dir}\n"
                 f"tools used: {tools}\n"
                 f"result: {parsed.final_text or '(no final text)'}"
             )
             return ToolResult(text=text)
         if action == "start":
+            use_current = bool(kwargs.get("current", False))
+            if kwargs.get("session_id") and use_current:
+                raise ValueError("Use either session_id or current=true, not both")
             job = self.manager.start(
                 str(kwargs.get("prompt", "")),
                 kwargs.get("project_dir"),
                 session_id=kwargs.get("session_id") or None,
                 new_session=bool(kwargs.get("new_session", False)),
                 continue_last=bool(kwargs.get("continue_last", False)),
+                current=use_current,
                 timeout_s=kwargs.get("timeout_s"),
             )
             return ToolResult(
@@ -537,6 +1101,23 @@ class OpenCodeTool(Tool):
                     "do not wait for it."
                 )
             )
+        if action in {"batch", "parallel"}:
+            tasks = kwargs.get("tasks")
+            if isinstance(tasks, str):
+                try:
+                    tasks = json.loads(tasks)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("tasks must be a list of objects") from exc
+            jobs = self.manager.start_many(tasks)  # type: ignore[arg-type]
+            lines = [f"Started {len(jobs)} background OpenCode jobs in parallel."]
+            for job in jobs:
+                lines.append("---")
+                lines.append(job.summary())
+            lines.append(
+                "The user will be notified as each job finishes. Tell the user briefly what was started "
+                "in which projects; do not wait for them."
+            )
+            return ToolResult(text="\n".join(lines))
         if action in {"status", "result"}:
             job_id = str(kwargs.get("job_id", "") or "")
             if not job_id:
@@ -545,6 +1126,87 @@ class OpenCodeTool(Tool):
             if action == "result" and job.status == "running":
                 return ToolResult(text=f"Job is still running.\n{job.summary()}")
             return ToolResult(text=job.summary())
+        if action == "jobs":
+            jobs = self.manager.list_jobs(limit=int(kwargs.get("limit") or 20))
+            if not jobs:
+                return ToolResult(text="No OpenCode background jobs.")
+            lines = [f"OpenCode background jobs ({len(jobs)}):"]
+            for job in jobs:
+                lines.append("- " + job.summary().replace("\n", " | "))
+            return ToolResult(text="\n".join(lines))
+        if action in {"projects", "list_projects"}:
+            projects = self.manager.list_projects()
+            if not projects:
+                return ToolResult(text="No OpenCode projects found.")
+            lines = [f"OpenCode projects ({len(projects)}):"]
+            for project in projects:
+                parts = [
+                    project["id"] or "(no id)",
+                    project["name"] or "(unnamed)",
+                    project["directory"],
+                ]
+                if project.get("vcs"):
+                    parts.append(f"vcs={project['vcs']}")
+                stamp = project.get("active_ms") or project.get("updated_ms")
+                if stamp:
+                    parts.append(f"last_active={_format_time(stamp)}")
+                lines.append("- " + " | ".join(parts))
+            return ToolResult(text="\n".join(lines))
+        if action in {"list_sessions", "all_sessions"}:
+            sessions = self.manager.list_sessions(
+                project_dir=kwargs.get("project_dir") or None,
+                project_id=kwargs.get("project_id") or None,
+                search=kwargs.get("search") or None,
+                limit=int(kwargs.get("limit") or 20),
+                include_children=bool(kwargs.get("include_children", False)),
+                include_archived=bool(kwargs.get("include_archived", False)),
+            )
+            if not sessions:
+                return ToolResult(text="No OpenCode sessions found.")
+            lines = [f"OpenCode sessions ({len(sessions)}):"]
+            for session in sessions:
+                parts = [
+                    session["id"],
+                    session["title"] or "(untitled)",
+                    f"dir={session['directory'] or '?'}",
+                    f"project={session['project_id'] or '?'}",
+                    f"updated={_format_time(session['updated_ms'])}",
+                ]
+                if session["active"]:
+                    parts.append("state=running")
+                if session["parent_id"]:
+                    parts.append(f"parent={session['parent_id']}")
+                if session["agent"]:
+                    parts.append(f"agent={session['agent']}")
+                if session["model"]:
+                    parts.append(f"model={session['model']}")
+                lines.append("- " + " | ".join(parts))
+            return ToolResult(text="\n".join(lines))
+        if action == "current":
+            session = self.manager.current_session(
+                project_dir=kwargs.get("project_dir") or None,
+                project_id=kwargs.get("project_id") or None,
+                search=kwargs.get("search") or None,
+            )
+            if session is None:
+                return ToolResult(text="No OpenCode sessions found.")
+            lines = [
+                "Current OpenCode session:",
+                f"session_id: {session['id']}",
+                f"title: {session['title'] or '(untitled)'}",
+                f"directory: {session['directory']}",
+                f"project_id: {session['project_id']}",
+                f"state: {'running' if session['active'] else 'idle'}",
+                f"updated: {_format_time(session['updated_ms'])}",
+            ]
+            if session["agent"]:
+                lines.append(f"agent: {session['agent']}")
+            if session["model"]:
+                lines.append(f"model: {session['model']}")
+            lines.append(
+                "Continue it with action='run' or 'start' plus current=true (or session_id=...) and prompt."
+            )
+            return ToolResult(text="\n".join(lines))
         if action == "sessions":
             sessions = self.manager.sessions()
             if not sessions:
