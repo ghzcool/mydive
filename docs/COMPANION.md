@@ -58,6 +58,7 @@ cd android
 ```
 
 Output: `android\app\build\outputs\apk\debug\app-debug.apk`. For distribution copy it to `dist\companion\MyDiveCompanion-<version>.apk` (gitignored build artifact). The app version is in `android\app\build.gradle` (current `0.4.0`, `versionCode 4`).
+At every release, also copy the APK to the user's Google Drive folder `G:\My Drive\Applications` with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\copy_companion_to_drive.ps1` (reads `versionName` from `android/app/build.gradle`, copies `dist\companion\MyDiveCompanion-<version>.apk` when `G:` is mounted, and verifies SHA-256; pass `-Version` or `-ApkPath` to override).
 
 ## Tests
 
