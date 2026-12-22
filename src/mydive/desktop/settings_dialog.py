@@ -598,19 +598,19 @@ class SettingsDialog(QDialog):
         self._max_steps.setValue(int(self.cfg.get("llm.max_steps", 200)))
         self._max_steps.setToolTip("Сколько действий (шагов LLM и вызовов инструментов) разрешено на одну команду, максимум 20000.")
         self._reasoning_effort = self._combo(
-            REASONING_CHOICES, str(self.cfg.get("llm.reasoning_effort", "none") or "")
+            REASONING_CHOICES, str(self.cfg.get("llm.reasoning_effort", "high") or "")
         )
         self._reasoning_effort.setToolTip("none полностью выключает размышления; меньше — быстрее ответ, больше — глубже рассуждения.")
         self._context_window = QSpinBox(tab)
         self._context_window.setRange(2000, 2000000)
         self._context_window.setSingleStep(1000)
         self._context_window.setSuffix(" токенов")
-        self._context_window.setValue(int(self.cfg.get("llm.context_window_tokens", 1000000)))
+        self._context_window.setValue(int(self.cfg.get("llm.context_window_tokens", 250000)))
         self._compact_ratio = QSpinBox(tab)
         self._compact_ratio.setRange(30, 95)
         self._compact_ratio.setSingleStep(5)
         self._compact_ratio.setSuffix(" %")
-        self._compact_ratio.setValue(int(round(float(self.cfg.get("llm.compact_at_ratio", 0.7)) * 100)))
+        self._compact_ratio.setValue(int(round(float(self.cfg.get("llm.compact_at_ratio", 0.9)) * 100)))
         context_form.addRow("Максимум действий за запрос:", self._max_steps)
         context_form.addRow("Усилие размышления (reasoning):", self._reasoning_effort)
         context_form.addRow("Окно контекста сессии:", self._context_window)
@@ -1111,7 +1111,7 @@ class SettingsDialog(QDialog):
         self._images_combo = self._images_pages["__combo__"]
         self._images_stack = self._images_pages["__stack__"]
         self._images_enabled = QCheckBox("Включить генерацию изображений", tab)
-        self._images_enabled.setChecked(bool(self.cfg.get("images.enabled", True)))
+        self._images_enabled.setChecked(bool(self.cfg.get("images.enabled", False)))
         self._images_enabled.setToolTip(
             "Если выключено, инструмент imagegen не подключается к ассистенту, и на просьбу нарисовать "
             "картинку он отвечает, что генерация изображений отключена (включается в Настройки → "
@@ -2312,7 +2312,7 @@ class SettingsDialog(QDialog):
         self._silence_ms.setRange(300, 10000)
         self._silence_ms.setSingleStep(100)
         self._silence_ms.setSuffix(" мс")
-        self._silence_ms.setValue(int(self.cfg.get("audio.silence_ms", 1200)))
+        self._silence_ms.setValue(int(self.cfg.get("audio.silence_ms", 2000)))
         form.addRow("Пауза в конце команды (конец записи):", self._silence_ms)
 
         self._max_command_s = QSpinBox(tab)

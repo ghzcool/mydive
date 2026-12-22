@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from ..media_resources import ensure_media_tools
 from .base import Tool, ToolResult
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -190,6 +191,22 @@ class ImageMagickTool(Tool):
         if self._magick is not None and self._magick.is_file():
             return self._magick
         found = find_magick_executable(self._root, self._explicit)
+        if found is None and self._cfg is not None:
+            install_error = ""
+            try:
+                result = ensure_media_tools(self._root, tools=("imagemagick",))
+                errors = result.get("errors") or {}
+                if errors:
+                    install_error = "; ".join(f"{k}: {v}" for k, v in errors.items())
+                found = find_magick_executable(self._root, self._explicit)
+            except Exception as exc:  # noqa: BLE001
+                install_error = f"{type(exc).__name__}: {exc}"
+            if found is None:
+                raise RuntimeError(
+                    "Portable ImageMagick (magick.exe) is not installed and automatic download failed"
+                    + (f": {install_error}" if install_error else "")
+                    + ". Check the network connection or set tools.imagemagick.magick_path to magick.exe."
+                )
         if found is None:
             raise RuntimeError(
                 "Portable ImageMagick (magick.exe) is not installed. The MyDive installer downloads it "

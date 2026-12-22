@@ -58,12 +58,13 @@ def test_prompt_prefix_is_stable_and_context_updates_are_append_only(tmp_path: P
     assert all(s == session_id for s in llm.sessions)
 
     # Skills added later (auto-learn/sync) are appended after the already cached history.
-    skills.save("New learned skill")
+    skill_text = "Use batch_files to inspect several related files in one action instead of repeated single reads"
+    skills.save(skill_text)
     assert agent.run("third question") == "third answer"
     fourth_call = llm.calls[3]
     assert fourth_call[0]["content"] == first_system
     assert fourth_call[: len(third_call)] == third_call
-    assert any("New learned skill" in str(m.get("content") or "") for m in fourth_call[1:])
+    assert any(skill_text in str(m.get("content") or "") for m in fourth_call[1:])
 
     # Removing an entry also appends a replacement context update without touching the system prefix.
     memory.delete(content="New memory fact")
@@ -80,7 +81,7 @@ def test_prompt_prefix_is_stable_and_context_updates_are_append_only(tmp_path: P
     assert "Saved memory removed" in updates[-1] and "New memory fact" in updates[-1]
     # The update is a compact delta: full unchanged memory/skills sections are not repeated.
     assert "Initial memory" not in updates[-1]
-    assert "New learned skill" not in updates[-1]
+    assert skill_text not in updates[-1]
 
 
 def test_session_id_and_system_prompt_survive_restart_and_adopt(tmp_path: Path):

@@ -66,7 +66,12 @@ def test_default_config_values():
     root = Path(__file__).resolve().parents[1]
     cfg = Config.load(root / "config.toml")
     assert cfg.get("llm.max_steps") == 200
-    assert cfg.get("llm.reasoning_effort") == "none"
+    assert cfg.get("llm.reasoning_effort") == "high"
+    assert cfg.get("llm.context_window_tokens") == 250000
+    assert cfg.get("llm.compact_at_ratio") == pytest.approx(0.9)
+    assert cfg.get("automation.compact_at_ratio") == pytest.approx(0.9)
+    assert cfg.get("images.enabled") is False
+    assert cfg.get("audio.silence_ms") == 2000
     assert cfg.get("stt.local_whisper.model") == "small"
     assert cfg.get("audio.clarify_timeout_s") == 10
     assert cfg.get("voice.speak_progress") is True
@@ -184,11 +189,12 @@ def test_skill_store_and_tool(tmp_path: Path):
 def test_agent_injects_skills_and_auto_learns(tmp_path: Path):
     store = SkillStore(tmp_path / "skills.md")
     store.save("Always verify focus before typing.")
+    learned = "Use block anchor and auto_height together when positioning blocks to avoid manual resize corrections."
     llm = ScriptedLLM(
         [
             LLMResponse(tool_calls=[ToolCall(id="c1", name="echo", arguments={"text": "hi"})]),
             LLMResponse(content="All done."),
-            LLMResponse(content="Check the screenshot scale before clicking."),
+            LLMResponse(content=learned),
         ]
     )
     registry = ToolRegistry()
@@ -196,9 +202,34 @@ def test_agent_injects_skills_and_auto_learns(tmp_path: Path):
     agent = Agent(llm, registry, skill_store=store, auto_learn_skills=True)
     assert "Always verify focus before typing." in agent.messages[0]["content"]
     assert agent.run("do the task") == "All done."
-    assert _wait_until(lambda: "Check the screenshot scale before clicking." in store.load())
+    assert _wait_until(lambda: learned in store.load())
     assert len(store.load()) == 2
-    assert "Check the screenshot scale before clicking." in agent.messages[0]["content"] or True
+    extraction_prompt = str(llm.calls[-1][0].get("content") or "")
+    assert "generalize" in extraction_prompt.lower()
+    assert "action" in extraction_prompt.lower() and "user" in extraction_prompt.lower()
+
+
+def test_skill_quality_guard_rejects_junk_obvious_and_overly_narrow(tmp_path: Path):
+    from mydive.memory import is_low_value_skill
+
+    store = SkillStore(tmp_path / "skills.md")
+    rejected = [
+        "Be careful and verify the result.",
+        "Read the file before editing.",
+        "Only for image blocks: position with anchor=middle in one action.",
+        "Position image blocks with anchor=middle in one action.",
+        "Эта конкретная картинка ставится по центру блока.",
+        "новый навык",
+    ]
+    for text in rejected:
+        assert is_low_value_skill(text) is True, text
+        with pytest.raises(ValueError, match="rejected"):
+            store.save(text)
+    assert store.load() == []
+    general = "Use block anchor and auto_height together when positioning blocks to avoid manual resize corrections."
+    assert is_low_value_skill(general) is False
+    store.save(general)
+    assert store.load() == [general]
 
 
 def test_ask_user_answers_and_timeout_continue():
@@ -725,7 +756,11 @@ def test_settings_dialog_new_controls_and_whisper_progress(tmp_path: Path, monke
     dialog = SettingsDialog(cfg, config_path)
     assert dialog._max_steps.maximum() == 20000
     assert dialog._max_steps.value() == 200
-    assert dialog._reasoning_effort.currentData() == "none"
+    assert dialog._reasoning_effort.currentData() == "high"
+    assert dialog._context_window.value() == 250000
+    assert dialog._compact_ratio.value() == 90
+    assert dialog._images_enabled.isChecked() is False
+    assert dialog._silence_ms.value() == 2000
     assert dialog._screenshot_resize.currentData() == "1600"
     dialog._screenshot_resize.setCurrentIndex(dialog._screenshot_resize.findData("1280"))
     dialog._screenshot_grid.setChecked(True)
@@ -734,7 +769,7 @@ def test_settings_dialog_new_controls_and_whisper_progress(tmp_path: Path, monke
     dialog._clarify_timeout_s.setValue(7.5)
     updates, _env = dialog._collect()
     assert dialog._validate(updates) is None
-    assert updates["llm"]["reasoning_effort"] == "none"
+    assert updates["llm"]["reasoning_effort"] == "high"
     assert updates["tools"]["screenshot"] == {
         "max_width": 1280,
         "grid": True,

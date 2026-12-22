@@ -66,7 +66,7 @@ def build_agent(
         confirm=confirm,
         only=set(MAIN_SESSION_TOOLS) if main_session else None,
     )
-    images_enabled = bool(cfg.get("images.enabled", True))
+    images_enabled = bool(cfg.get("images.enabled", False))
     system_prompt = default_system_prompt(images_enabled=images_enabled)
     if main_session:
         system_prompt = system_prompt.rstrip() + "\n\n" + main_session_tool_prompt() + "\n"
@@ -109,8 +109,8 @@ def build_agent(
         skill_store=skill_store,
         pages_store=pages_store,
         auto_learn_skills=bool(cfg.get("skills.auto_learn", True)),
-        context_window_tokens=int(cfg.get("llm.context_window_tokens", 1000000)),
-        compact_at_ratio=float(compact_at_ratio if compact_at_ratio is not None else cfg.get("llm.compact_at_ratio", 0.7)),
+        context_window_tokens=int(cfg.get("llm.context_window_tokens", 250000)),
+        compact_at_ratio=float(compact_at_ratio if compact_at_ratio is not None else cfg.get("llm.compact_at_ratio", 0.9)),
         compact_keep_turns=int(cfg.get("llm.compact_keep_turns", 2)),
         on_context=on_context,
         on_compaction=on_compaction,

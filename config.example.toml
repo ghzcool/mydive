@@ -4,9 +4,9 @@
 [llm]
 active = "opencode"        # opencode | openrouter | local | "pkg.module:Class"
 max_steps = 200            # maximum tool/LLM steps per request (actions budget, max 20000)
-reasoning_effort = "none"  # "", "none", "minimal", "low", "medium", "high", "max" — "none" disables reasoning
-context_window_tokens = 1000000  # session context budget used for the fill indicator and compaction
-compact_at_ratio = 0.7          # compact the session when this share of the window is used
+reasoning_effort = "high"  # "", "none", "minimal", "low", "medium", "high", "max" — "none" disables reasoning
+context_window_tokens = 250000  # session context budget used for the fill indicator and compaction
+compact_at_ratio = 0.9          # compact the session when this share of the window is used
 compact_keep_turns = 2          # number of recent user turns kept verbatim after compaction
 
 [memory]
@@ -78,7 +78,7 @@ max_output_chars = 12000           # cap MCP tool/resource output returned to th
 
 [automation]
 path = ".mydive/automations.json"  # scheduled one-time/daily/interval tasks
-compact_at_ratio = 0.7              # auto-compact per-automation sessions at this fill ratio
+compact_at_ratio = 0.9              # auto-compact per-automation sessions at this fill ratio
 
 [updates]
 repo = "ghzcool/mydive"       # GitHub repository for release checks
@@ -185,7 +185,7 @@ noise_scale = 0.667
 noise_w_scale = 0.8
 
 [images]
-enabled = true                 # false = turn image generation off (imagegen tool is not offered; agent explains it is disabled)
+enabled = false                # false = image generation off by default (enable in Settings -> «Генерация изображений»)
 active = "zimage"              # zimage (local Z-Image) | openrouter (cloud) | "pkg.module:Class"
 output_dir = "artifacts/images"
 max_pixels = 262144            # max total pixels (512x512) per image; other aspect ratios are scaled to fit this budget
@@ -232,7 +232,7 @@ sample_rate = 16000
 sample_rate = 16000
 input_device = ""          # "" = system default microphone (auto-follows changes); or a device name/index
 output_device = ""
-silence_ms = 1200
+silence_ms = 2000
 min_command_ms = 300
 max_command_s = 60
 pre_roll_ms = 300

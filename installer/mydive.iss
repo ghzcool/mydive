@@ -314,7 +314,7 @@ begin
   PlaceLabel(VoicePage, 144, 'Пауза в конце команды, конец записи (мс, 300–10000):');
   SilenceMsEdit := TNewEdit.Create(VoicePage);
   PlaceEdit(VoicePage, SilenceMsEdit, 162, False);
-  SilenceMsEdit.Text := '1200';
+  SilenceMsEdit.Text := '2000';
 
   ResourcesProgressPage := CreateOutputProgressPage('Скачивание ресурсов',
     'Загрузка моделей и компонентов MyDive…');

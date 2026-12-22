@@ -338,4 +338,7 @@ MORE: dict[str, str] = {
     "Скрыть": "Hide",
     "Весь экран": "Fullscreen",
     "Восстановить размер": "Restore size",
+    "скачано {} файл(ов), {} МБ": "downloaded {} file(s), {} MB",
+    "установлены инструменты: {}": "installed tools: {}",
+    "Ресурсы обновлены: {} (всего ресурсов: {}).": "Resources updated: {} (total resources: {}).",
 }

@@ -108,7 +108,7 @@ def build_default_registry(
 ) -> ToolRegistry:
     registry = ToolRegistry()
     disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
-    images_enabled = bool(cfg.get("images.enabled", True))
+    images_enabled = bool(cfg.get("images.enabled", False))
     if only is not None:
         only = {str(name).strip().lower() for name in only if str(name).strip()}
     for name, cls in BUILTIN_TOOL_CLASSES.items():

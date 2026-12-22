@@ -2,6 +2,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -268,6 +269,61 @@ def test_update_flow_stops_sd_server_before_launching_installer(tmp_path: Path, 
     assert any("stopped sd-server" in line for line in activity)
 
 
+def test_desktop_update_resources_ensures_missing_media_tools(tmp_path: Path, monkeypatch):
+    import threading
+
+    from mydive.config import Config
+    from mydive.desktop import app as desktop_app
+
+    cfg = Config({}, tmp_path)
+    logs: list[str] = []
+    payloads: list[dict] = []
+    done = threading.Event()
+
+    def emit(payload):
+        payloads.append(payload)
+        done.set()
+
+    controller = SimpleNamespace(
+        _resources_busy=False,
+        cfg=cfg,
+        activity=SimpleNamespace(add=logs.append),
+        resources_action=SimpleNamespace(setEnabled=lambda _v: None, setText=lambda _t: None),
+        bridge=SimpleNamespace(resources_result=SimpleNamespace(emit=emit)),
+    )
+    monkeypatch.setattr(desktop_app, "fetch_manifest", lambda url: {"version": "1", "base_url": "x", "files": []})
+    monkeypatch.setattr(
+        desktop_app,
+        "resource_status",
+        lambda manifest, root: {"total_files": 3, "update_count": 0},
+    )
+    media_calls: list[Path] = []
+    monkeypatch.setattr(
+        desktop_app,
+        "media_tool_status",
+        lambda root: {"missing": ["imagemagick", "ffmpeg"], "imagemagick_ok": False, "ffmpeg_ok": False},
+    )
+
+    def fake_ensure(root, progress=None):
+        media_calls.append(Path(root))
+        if callable(progress):
+            progress("installing media tools")
+        return {
+            "installed": ["imagemagick", "ffmpeg"],
+            "skipped": [],
+            "errors": {},
+            "status": {"missing": [], "imagemagick_ok": True, "ffmpeg_ok": True},
+        }
+
+    monkeypatch.setattr(desktop_app, "ensure_portable_media_tools", fake_ensure)
+    desktop_app.DesktopController.update_resources(controller, manual=False)
+    assert done.wait(3.0)
+    payload = payloads[0]
+    assert payload["error"] == ""
+    assert payload["result"]["media_installed"] == ["imagemagick", "ffmpeg"]
+    assert media_calls == [tmp_path]
+
+
 def test_installer_resources_shows_download_progress(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[1]
     ps = (repo_root / "installer" / "install_resources.ps1").read_text(encoding="utf-8")
@@ -284,6 +340,12 @@ def test_installer_resources_shows_download_progress(tmp_path: Path):
     assert "DonePath" in iss and ".done" in iss
     assert "Write-DoneMarker" in ps
     assert "WriteAllText($ProgressPath" in ps
+    # Media tool phases are isolated from manifest resource failures and retried.
+    assert "Download-WithRetry" in ps
+    assert "manifest resources:" in ps
+    assert "ImageMagick portable:" in ps
+    assert "FFmpeg portable:" in ps
+    assert "InstallErrors" in ps
 
 
 def test_agent_session_persists_and_restores(tmp_path: Path):

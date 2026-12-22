@@ -122,6 +122,29 @@ function Download-UrlToFile {
     Write-InstallProgress -Percent $pct -Label $Label
 }
 
+function Download-WithRetry {
+    param(
+        [Parameter(Mandatory=$true)][string]$Url,
+        [Parameter(Mandatory=$true)][string]$OutFile,
+        [string]$Label = "",
+        [bool]$AddToTotal = $true,
+        [int]$Attempts = 3
+    )
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            Download-UrlToFile -Url $Url -OutFile $OutFile -Label $Label -AddToTotal:$AddToTotal
+            return
+        } catch {
+            if (Test-Path -LiteralPath $OutFile) {
+                Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+            }
+            if ($attempt -ge $Attempts) { throw }
+            Write-Log ("download retry {0}/{1} for {2}: {3}" -f $attempt, $Attempts, $Label, $_.Exception.Message)
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
 function Add-EstimatedRemoteSize {
     param([string]$Url)
     try {
@@ -149,10 +172,14 @@ try {
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     Write-Log "resource install started (manifest=$ManifestUrl, data=$DataDir)"
+    $script:InstallErrors = @()
+    $script:Manifest = $null
+    try {
     Write-InstallProgress -Percent -1 -Label "manifest"
     $manifestPath = Join-Path $env:TEMP ("mydive-resources-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".json")
     Invoke-WebRequest -Uri $ManifestUrl -OutFile $manifestPath -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache"; "User-Agent" = "mydive-installer-resources/1.0" }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $script:Manifest = $manifest
     Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
     $baseUrl = [string]$manifest.base_url
     if (-not $baseUrl) { $baseUrl = ($ManifestUrl -replace "/resources-manifest\.json$", "") }
@@ -203,7 +230,7 @@ try {
         Write-Log "downloading $rel ($expectedSize bytes)"
         Write-InstallProgress -Percent ([int][Math]::Min(99, [Math]::Floor($script:DownloadedBytes * 100.0 / [Math]::Max([int64]1, $script:TotalBytes)))) -Label $rel
         try {
-            Download-UrlToFile -Url $url -OutFile $tmp -Label $rel -AddToTotal:$false
+            Download-WithRetry -Url $url -OutFile $tmp -Label $rel -AddToTotal:$false
             Write-InstallProgress -Percent -1 -Label ("verifying " + $rel)
             $actual = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($expectedHash -and ($actual -ne $expectedHash)) { throw "sha256 mismatch for $rel" }
@@ -214,21 +241,29 @@ try {
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         }
     }
+    } catch {
+        $msg = "manifest resources: " + $_.Exception.Message
+        $script:InstallErrors += $msg
+        Write-Log $msg
+    }
     # ImageMagick portable is downloaded directly from the manufacturer (official
     # GitHub release), verified by SHA-256 and extracted into the user data dir
-    # without running an installer or touching the system PATH.
+    # without running an installer or touching the system PATH.  This phase is
+    # independent from the manifest phase so a resource-v1 failure does not leave
+    # the ImageMagick/FFmpeg tools uninstalled.
     $imUrl = "https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/ImageMagick-7.1.2-38-portable-Q16-x64.7z"
     $imSha256 = "19fa9c5a02bbcb3f980f47b27d2fc3170dc94839dcd412661526676fd92b37a7"
     $imDir = Join-Path $DataDir "imagemagick"
     $imExe = Join-Path $imDir "magick.exe"
-    if (Test-Path -LiteralPath $imExe) {
+    try {
+    if ((Test-Path -LiteralPath $imExe) -and ((Get-Item -LiteralPath $imExe).Length -gt 0)) {
         Write-Log "ImageMagick portable already present at $imExe"
     } else {
         Write-Log "downloading ImageMagick portable from manufacturer: $imUrl"
         $imArchive = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".7z")
         $imExtract = Join-Path $env:TEMP ("mydive-imagemagick-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
-            Download-UrlToFile -Url $imUrl -OutFile $imArchive -Label "ImageMagick portable" -AddToTotal:$true
+            Download-WithRetry -Url $imUrl -OutFile $imArchive -Label "ImageMagick portable" -AddToTotal:$true
             Write-InstallProgress -Percent -1 -Label "verifying ImageMagick portable"
             $actualImSha = (Get-FileHash -LiteralPath $imArchive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualImSha -ne $imSha256) { throw "sha256 mismatch for ImageMagick portable: $actualImSha" }
@@ -251,6 +286,11 @@ try {
             if (Test-Path -LiteralPath $imExtract) { Remove-Item -LiteralPath $imExtract -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
+    } catch {
+        $msg = "ImageMagick portable: " + $_.Exception.Message
+        $script:InstallErrors += $msg
+        Write-Log $msg
+    }
     # FFmpeg portable is downloaded from the upstream FFmpeg Windows build provider
     # (BtbN FFmpeg-Builds on GitHub; linked from ffmpeg.org/download.html), verified
     # by the release asset SHA-256 digest when available, and extracted to the user
@@ -261,7 +301,8 @@ try {
     $ffDir = Join-Path $DataDir "ffmpeg"
     $ffExe = Join-Path $ffDir "bin\ffmpeg.exe"
     $ffProbeExe = Join-Path $ffDir "bin\ffprobe.exe"
-    if ((Test-Path -LiteralPath $ffExe) -and (Test-Path -LiteralPath $ffProbeExe)) {
+    try {
+    if ((Test-Path -LiteralPath $ffExe) -and (Test-Path -LiteralPath $ffProbeExe) -and ((Get-Item -LiteralPath $ffExe).Length -gt 0) -and ((Get-Item -LiteralPath $ffProbeExe).Length -gt 0)) {
         Write-Log "FFmpeg portable already present at $ffExe"
     } else {
         try {
@@ -281,7 +322,7 @@ try {
         $ffArchive = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
         $ffExtract = Join-Path $env:TEMP ("mydive-ffmpeg-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
-            Download-UrlToFile -Url $ffUrl -OutFile $ffArchive -Label "FFmpeg portable" -AddToTotal:$true
+            Download-WithRetry -Url $ffUrl -OutFile $ffArchive -Label "FFmpeg portable" -AddToTotal:$true
             Write-InstallProgress -Percent -1 -Label "verifying FFmpeg portable"
             if ($ffSha256) {
                 $actualFfSha = (Get-FileHash -LiteralPath $ffArchive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -309,10 +350,18 @@ try {
             if (Test-Path -LiteralPath $ffExtract) { Remove-Item -LiteralPath $ffExtract -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
+    } catch {
+        $msg = "FFmpeg portable: " + $_.Exception.Message
+        $script:InstallErrors += $msg
+        Write-Log $msg
+    }
     $tmpStateDir = Join-Path $DataDir ".mydive"
     if (-not (Test-Path -LiteralPath $tmpStateDir)) { New-Item -ItemType Directory -Path $tmpStateDir -Force | Out-Null }
-    $state = @{ version = [string]$manifest.version; updated_at = (Get-Date).ToString("o") } | ConvertTo-Json -Compress
+    $manifestForState = $script:Manifest
+    $stateVersion = if ($manifestForState) { [string]$manifestForState.version } else { "" }
+    $state = @{ version = $stateVersion; updated_at = (Get-Date).ToString("o"); errors = @($script:InstallErrors) } | ConvertTo-Json -Compress
     Set-Content -LiteralPath (Join-Path $tmpStateDir "resources-state.json") -Value $state -Encoding UTF8
+    if ($script:InstallErrors.Count -gt 0) { throw ($script:InstallErrors -join "; ") }
     Write-Log ("resource install finished: downloaded={0} skipped={1} bytes={2}" -f $downloaded, $skipped, $downloadedBytes)
     Write-InstallProgress -Percent 100 -Label "done" -Done 1 -ErrorText ""
     Write-DoneMarker -Failed 0

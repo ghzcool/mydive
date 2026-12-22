@@ -12,14 +12,19 @@ from .base import Tool, ToolResult
 class SkillsTool(Tool):
     name = "skills"
     description = (
-        "Store and manage general reusable skills learned while working. A skill is an abstract, "
-        "task-independent technique, workflow rule or pitfall fix that helps with FUTURE different tasks "
-        "(e.g. 'when resizing a screenshot, use the reported scale factor', not task-specific facts). "
-        "NEVER include concrete names, paths, URLs, site/project specifics, user data or facts about the current task "
-        "(use the memory tool for user facts/preferences). Use action='list' to review (stable [id] shown), "
-        "action='search' with query, action='delete' by index/id/content (or batch ids/contents/indices), "
-        "action='replace' by id/index/content with new_content, and action='clear' to erase all. "
-        "Learned skills are included in the system prompt; duplicates and near-duplicates are merged into one entry on save."
+        "Store and manage general reusable skills learned while working. Save ONLY non-obvious, concrete "
+        "methods that reduce the number of actions/steps or clearly make future tasks faster/better, and were "
+        "discovered empirically or taught/suggested by the user. Never save junk, task summaries, common sense, "
+        "or obvious advice (e.g. verify result, check errors, read before editing, use the appropriate tool, "
+        "be careful, retry). A skill is an abstract, task-independent technique, tool order, workflow rule or "
+        "pitfall fix that helps with FUTURE different tasks; generalize it to the reusable tool/process/block "
+        "family rather than one narrow sub-type (e.g. a positioning trick found on an image block belongs to "
+        "working with blocks generally, unless inherently specific). It must include NO concrete names, paths, "
+        "URLs, site/project specifics, user data or facts about the current task (use the memory tool for user "
+        "facts/preferences). Use action='list' to review (stable [id] shown), action='search' with query, "
+        "action='delete' by index/id/content (or batch ids/contents/indices), action='replace' by id/index/content "
+        "with new_content, and action='clear' to erase all. Learned skills are included in the system prompt; "
+        "duplicates and near-duplicates are merged into one entry on save."
     )
     parameters = {
         "type": "object",
@@ -231,6 +236,7 @@ class SkillsTool(Tool):
             updated_text = self._normalize(new_content)
             if not updated_text:
                 raise ValueError("new_content is required for action='replace'")
+            updated_text = self.store.validate(updated_text)
             old_text = items[target_index]
             items[target_index] = updated_text
             self.store.replace(items)

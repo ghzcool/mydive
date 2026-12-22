@@ -11,6 +11,92 @@ from typing import Callable
 HEADER = "# MyDive persistent memory"
 SKILLS_HEADER = "# MyDive learned skills"
 
+_SKILL_PLACEHOLDERS = {
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "nothing",
+    "no skill",
+    "no skills",
+    "skill",
+    "skills",
+    "new skill",
+    "new learned skill",
+    "example",
+    "example skill",
+    "test",
+    "test skill",
+    "todo",
+    "нет",
+    "ничего",
+    "навык",
+    "новый навык",
+    "пример",
+    "без навыка",
+}
+
+_SKILL_LOW_VALUE_RE = re.compile(
+    r"^(?:(?:always|never)\s+)?(?:"
+    r"be careful|be attentive|double[- ]?check(?:\s+(?:the\s+)?(?:result|work|output|answer|changes?))?|"
+    r"(?:verify|check)(?:\s+(?:the\s+)?(?:result|work|output|answer|changes?))|"
+    r"read(?:\s+the)?\s+(?:file|docs?|documentation)\s+(?:first|before)|"
+    r"think step by step|follow(?:\s+the)?\s+instructions|"
+    r"use(?:\s+the)?\s+(?:right|appropriate|correct)\s+tools?|"
+    r"test(?:\s+your)?\s+changes|try again|retry"
+    r")\b"
+    r"|^(?:всегда\s+)?(?:"
+    r"быть\s+(?:осторожн(?:ым|ой)|внимательн(?:ым|ой))|"
+    r"(?:проверяй(?:те)?|проверять|проверь(?:те)?)\s+(?:результат|работу|ответ|вывод|изменения)|"
+    r"читать\s+(?:файл|документацию)\s+(?:перед|сначала)|"
+    r"думать\s+шаг\s+за\s+шагом|следовать\s+инструкциям|"
+    r"использовать\s+(?:подходящий|правильный|нужный)\s+инструмент|"
+    r"повторить\s+попытку|попробовать\s+еще\s+раз"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+_SKILL_TOO_NARROW_RE = re.compile(
+    r"\b(?:only\s+for|specifically\s+for|just\s+for|solely\s+for)\s+(?:an?\s+)?"
+    r"(?:image|picture|text|video|web|website|block)s?\b"
+    r"|\bfor\s+(?:an?\s+)?(?:image|picture|text|video|web|website)\s+blocks?\s+only\b"
+    r"|\b(?:this|that|specific|particular|concrete|the\s+current)\s+"
+    r"(?:image|picture|file|block|element|task|project|site|page|window|document)\b"
+    r"|\b(?:только|именно|конкретно)\s+для\s+(?:картинки|изображения|текста|видео|сайта|блока)\b"
+    r"|\b(?:эт(?:а|ой|ого|от|у|и)|конкретн\w*)\s+"
+    r"(?:картинк|изображени|файл|блок|задач|проект|окн|страниц)",
+    re.IGNORECASE,
+)
+
+_SKILL_SUBTYPE_BLOCK_RE = re.compile(
+    r"\b(?:image|picture|text|video|web|website)\s+blocks?\b"
+    r"|\b(?:картинк|изображени|текст|видео|сайт)\w*\s+блок\w*",
+    re.IGNORECASE,
+)
+_SKILL_GENERAL_BLOCK_RE = re.compile(
+    r"\b(?:all|any|every|overlay|working\s+with|general\w*)\s+blocks?\b"
+    r"|\b(?:все|любые|кажд\w*|оверлейн\w*|общ\w*)\s+блок\w*",
+    re.IGNORECASE,
+)
+
+
+def is_low_value_skill(text: str) -> bool:
+    """Reject junk/obvious/generic or overly narrow skill entries that should not be stored."""
+    item = _normalize_entry(text)
+    if len(item) < 12:
+        return True
+    normalized = item.lower().replace("ё", "е").strip(" .!?:;")
+    if normalized in _SKILL_PLACEHOLDERS:
+        return True
+    if not re.search(r"[0-9a-zа-я]", normalized):
+        return True
+    if _SKILL_LOW_VALUE_RE.search(item) or _SKILL_TOO_NARROW_RE.search(item):
+        return True
+    if _SKILL_SUBTYPE_BLOCK_RE.search(item) and not _SKILL_GENERAL_BLOCK_RE.search(item):
+        return True
+    return False
+
 
 def entry_id(text: str) -> str:
     """Stable short id derived from normalized entry text (for list/search/delete/replace)."""
@@ -167,10 +253,21 @@ class SkillStore(MemoryStore):
     def __init__(self, path: str | Path):
         super().__init__(path, header=SKILLS_HEADER)
 
-    def save(self, text: str) -> int:
+    @staticmethod
+    def validate(text: str) -> str:
         item = _normalize_entry(text)
         if not item:
             raise ValueError("skill content must not be empty")
+        if is_low_value_skill(item):
+            raise ValueError(
+                "skill rejected: too generic/obvious, junk, or overly narrow. Save only a non-obvious "
+                "method that saves actions or clearly improves quality, found empirically or taught by the user, "
+                "and expressed as a general approach for the reusable tool/block family (not one sub-type or task)."
+            )
+        return item
+
+    def save(self, text: str) -> int:
+        item = self.validate(text)
         return super().save(item)
 
     def as_prompt(self) -> str:

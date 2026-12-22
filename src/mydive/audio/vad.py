@@ -21,7 +21,7 @@ class Endpointer:
         self,
         sample_rate: int = 16000,
         rms_threshold: float = 0.02,
-        silence_ms: int = 1200,
+        silence_ms: int = 2000,
         min_speech_ms: int = 300,
         max_duration_s: float = 20.0,
         pre_roll_ms: int = 300,

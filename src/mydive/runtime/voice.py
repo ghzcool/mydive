@@ -931,7 +931,7 @@ class VoiceAssistant:
         return Endpointer(
             sample_rate=self.sample_rate,
             rms_threshold=float(opts.get("rms_threshold", 0.02)),
-            silence_ms=int(opts.get("silence_ms", 1200)),
+            silence_ms=int(opts.get("silence_ms", 2000)),
             min_speech_ms=int(opts.get("min_command_ms", 300)),
             max_duration_s=float(opts.get("max_command_s", 20)),
             pre_roll_ms=int(opts.get("pre_roll_ms", 300)),

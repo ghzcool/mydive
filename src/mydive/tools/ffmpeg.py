@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from ..media_resources import ensure_media_tools
 from ..temp_paths import make_temp_dir
 from .base import Tool, ToolResult
 
@@ -212,6 +213,24 @@ class FFmpegTool(Tool):
         ffmpeg, probe = find_ffmpeg_executables(
             self._root, self._explicit_ffmpeg, self._explicit_ffprobe
         )
+        if ffmpeg is None and self._cfg is not None:
+            install_error = ""
+            try:
+                result = ensure_media_tools(self._root, tools=("ffmpeg",))
+                errors = result.get("errors") or {}
+                if errors:
+                    install_error = "; ".join(f"{k}: {v}" for k, v in errors.items())
+                ffmpeg, probe = find_ffmpeg_executables(
+                    self._root, self._explicit_ffmpeg, self._explicit_ffprobe
+                )
+            except Exception as exc:  # noqa: BLE001
+                install_error = f"{type(exc).__name__}: {exc}"
+            if ffmpeg is None:
+                raise RuntimeError(
+                    "Portable FFmpeg (ffmpeg.exe) is not installed and automatic download failed"
+                    + (f": {install_error}" if install_error else "")
+                    + ". Check the network connection or set tools.ffmpeg.ffmpeg_path to ffmpeg.exe."
+                )
         if ffmpeg is None:
             raise RuntimeError(
                 "Portable FFmpeg (ffmpeg.exe) is not installed. The MyDive installer downloads it "

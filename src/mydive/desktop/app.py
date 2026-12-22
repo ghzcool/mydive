@@ -39,6 +39,7 @@ from ..i18n import (
 )
 from ..log_files import tail_lines, trim_log_file
 from ..logging_setup import setup_logging
+from ..media_resources import ensure_media_tools as ensure_portable_media_tools, media_tool_status
 from ..resources import DEFAULT_MANIFEST_URL, fetch_manifest, resource_status, sync_resources
 from ..updater import (
     UpdateInfo,
@@ -365,7 +366,7 @@ class DesktopController(QObject):
             self._update_timer.timeout.connect(self._auto_check_updates)
             self._update_timer.start()
         if bool(self.cfg.get("resources.auto_update", True)):
-            QTimer.singleShot(20000, lambda: self.update_resources(manual=False))
+            QTimer.singleShot(5000, lambda: self.update_resources(manual=False))
             res_ms = int(float(self.cfg.get("resources.check_interval_hours", 24)) * 3600 * 1000)
             self._resources_timer = QTimer(self)
             self._resources_timer.setInterval(max(600000, res_ms))
@@ -613,22 +614,61 @@ class DesktopController(QObject):
             self.resources_action.setText(tr("Проверка ресурсов…"))
 
         def worker() -> None:
-            payload: dict[str, Any] = {"manual": manual, "error": "", "status": None, "result": None}
+            payload: dict[str, Any] = {"manual": manual, "error": "", "status": None, "result": None, "media": None}
+            errors: list[str] = []
+            result: dict[str, Any] = {
+                "downloaded_files": 0,
+                "downloaded_bytes": 0,
+                "total_files": 0,
+                "media_installed": [],
+                "media_errors": {},
+            }
             try:
                 manifest = fetch_manifest(manifest_url)
                 status = resource_status(manifest, root)
                 payload["status"] = status
+                result["total_files"] = int(status.get("total_files", 0) or 0)
                 if int(status.get("update_count", 0)) == 0:
-                    payload["result"] = {"downloaded_files": 0, "downloaded_bytes": 0, "total_files": status.get("total_files", 0)}
+                    pass
                 elif manual or auto_update:
                     def on_file(item, index, total, size):
                         print(f"[resources] {index}/{total} {item.path} ({size} bytes)", flush=True)
 
-                    result = sync_resources(manifest, root, on_file=on_file)
-                    payload["result"] = result
+                    synced = sync_resources(manifest, root, on_file=on_file)
+                    result.update(synced)
             except Exception as exc:  # noqa: BLE001
-                payload["error"] = str(exc)
+                errors.append(str(exc))
                 write_crash_log("[resources] update failed: " + traceback.format_exc())
+            # Portable ImageMagick/FFmpeg are not in resources-v1. Install them
+            # independently here so updates, older installs and installer
+            # resource failures are repaired automatically.
+            try:
+                before = media_tool_status(root)
+                if before.get("missing"):
+                    media_result = ensure_portable_media_tools(
+                        root,
+                        progress=lambda message: print(f"[resources] {message}", flush=True),
+                    )
+                    payload["media"] = media_result
+                    result["media_installed"] = list(media_result.get("installed") or [])
+                    result["media_errors"] = dict(media_result.get("errors") or {})
+                    if media_result.get("errors"):
+                        detail = "; ".join(
+                            f"{name}: {error}" for name, error in media_result["errors"].items()
+                        )
+                        errors.append("media tools: " + detail)
+                else:
+                    payload["media"] = {
+                        "installed": [],
+                        "skipped": ["imagemagick", "ffmpeg"],
+                        "errors": {},
+                        "status": before,
+                    }
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"media tools: {exc}")
+                write_crash_log("[media tools] update failed: " + traceback.format_exc())
+            payload["result"] = result
+            payload["error"] = "; ".join(errors)
             self.bridge.resources_result.emit(payload)
 
         threading.Thread(target=worker, daemon=True, name="mydive-resources-update").start()
@@ -662,11 +702,15 @@ class DesktopController(QObject):
         downloaded = int(result.get("downloaded_files", 0) or 0)
         downloaded_bytes = int(result.get("downloaded_bytes", 0) or 0)
         total = int(result.get("total_files", 0) or 0)
-        if downloaded > 0:
-            mb = downloaded_bytes / (1024 * 1024)
-            message = tr("Ресурсы обновлены: скачано {} файл(ов), {} МБ (всего ресурсов: {}).").format(
-                downloaded, f"{mb:.1f}", total
-            )
+        media_installed = [str(name) for name in (result.get("media_installed") or []) if str(name)]
+        if downloaded > 0 or media_installed:
+            parts: list[str] = []
+            if downloaded > 0:
+                mb = downloaded_bytes / (1024 * 1024)
+                parts.append(tr("скачано {} файл(ов), {} МБ").format(downloaded, f"{mb:.1f}"))
+            if media_installed:
+                parts.append(tr("установлены инструменты: {}").format(", ".join(media_installed)))
+            message = tr("Ресурсы обновлены: {} (всего ресурсов: {}).").format("; ".join(parts), total)
             self.activity.add("[resources] " + message)
             self._show_tray_message(tr("MyDive — ресурсы"), message[:250], self._icon("waiting_wake"), 6000)
             try:
@@ -737,7 +781,7 @@ class DesktopController(QObject):
                     cfg,
                     persist_session=False,
                     session_path=session_path,
-                    compact_at_ratio=float(cfg.get("automation.compact_at_ratio", 0.7) or 0.7),
+                    compact_at_ratio=float(cfg.get("automation.compact_at_ratio", 0.9) or 0.9),
                     notify=lambda text: print(f"[notification] {text}", flush=True),
                     overlay=getattr(self, "overlay", None),
                     child_manager=getattr(self, "child_manager", None),

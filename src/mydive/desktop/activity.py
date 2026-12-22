@@ -877,8 +877,8 @@ class LogWindow(QDialog):
         table.setRowCount(len(tasks))
         from ..automation import automation_session_info, list_active_automation_runs
 
-        window_tokens = int(self.cfg.get("llm.context_window_tokens", 1000000) or 1000000)
-        ratio = float(self.cfg.get("automation.compact_at_ratio", 0.7) or 0.7)
+        window_tokens = int(self.cfg.get("llm.context_window_tokens", 250000) or 250000)
+        ratio = float(self.cfg.get("automation.compact_at_ratio", 0.9) or 0.9)
         active_ids = {item.get("task_id") for item in list_active_automation_runs(self.cfg.root)}
         for row, task in enumerate(tasks):
             if not bool(getattr(task, "persist_session", True)):

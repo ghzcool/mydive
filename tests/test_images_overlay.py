@@ -419,7 +419,7 @@ def test_imagegen_tool_downscales_oversized_cloud_result(tmp_path: Path):
                 meta={"model": "fake-model"},
             )
 
-    cfg = Config({"images": {"max_pixels": 262144, "active": "zimage"}}, tmp_path)
+    cfg = Config({"images": {"enabled": True, "max_pixels": 262144, "active": "zimage"}}, tmp_path)
     tool = ImagegenTool(
         {
             "_root": str(tmp_path),
@@ -799,7 +799,7 @@ def test_build_default_registry_attaches_overlay_and_imagegen(tmp_path: Path):
 
     cfg = Config(
         {
-            "images": {"active": "zimage"},
+            "images": {"enabled": True, "active": "zimage"},
             "tools": {"disabled": ["browser", "opencode", "shell", "screenshot", "screenshot_area", "mouse", "keyboard", "windows", "system", "input_queue", "automations"]},
         },
         tmp_path,
@@ -1271,7 +1271,8 @@ def test_settings_dialog_images_disabled_skips_validation(qapp, tmp_path: Path, 
 
     dialog = SettingsDialog(Config.load(config_path), config_path)
     try:
-        assert dialog._images_enabled.isChecked() is True
+        assert dialog._images_enabled.isChecked() is False
+        # Disabled image generation skips provider/geometry validation on save.
         dialog._images_enabled.setChecked(False)
         zpage = dialog._images_pages["zimage"]
         zpage["models_dir"].setCurrentText("")

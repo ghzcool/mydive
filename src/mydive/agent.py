@@ -157,7 +157,7 @@ Operating rules:
 - Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
 - Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save; list/search/delete/replace/clear by id/index/content; duplicates merge.
 - Memory pages (`pages`): large rarely-needed memory themes live in separate pages (the prompt lists only titles/descriptions; never duplicate page facts in main memory); read a page fully when relevant; `move`/`defragment` keep memory lean without losing facts.
-- General skills: save abstract reusable techniques/pitfalls (no task specifics, names, paths, URLs) with `skills` action="save"; apply "Learned general skills" section; list/search/delete/replace/batch; duplicates merge.
+- General skills: save only non-obvious action-saving methods (empirical or user-taught) generalized to the tool/block family; skip junk/obvious/specifics; apply Learned skills; list/search/delete/replace/batch.
 - File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs.
 - `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
 - Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes`, `notify`, `window_input`, `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks) + send/reply.
@@ -203,7 +203,7 @@ _IMAGE_DISABLED_RULE = (
 )
 
 
-def default_system_prompt(images_enabled: bool = True) -> str:
+def default_system_prompt(images_enabled: bool = False) -> str:
     return DEFAULT_SYSTEM_PROMPT.format(
         image_rule=_IMAGE_TOOL_RULE if images_enabled else _IMAGE_DISABLED_RULE,
     )
@@ -256,8 +256,8 @@ class Agent:
         skill_store: Any = None,
         pages_store: Any = None,
         auto_learn_skills: bool = False,
-        context_window_tokens: int = 1000000,
-        compact_at_ratio: float = 0.7,
+        context_window_tokens: int = 250000,
+        compact_at_ratio: float = 0.9,
         compact_keep_turns: int = 2,
         on_context: Callable[[dict[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
@@ -1071,12 +1071,22 @@ class Agent:
         def worker() -> None:
             try:
                 prompt = (
-                    "You extract general reusable skills for a desktop assistant. "
-                    "Given one completed task, output at most ONE concise abstract skill (one sentence) "
-                    "that would help with future DIFFERENT tasks. Remove all task-specific details: "
-                    "no names, paths, URLs, app/site/project names, user data or concrete targets. "
-                    "If nothing genuinely general and reusable can be learned, output exactly NONE. "
-                    "Output only the skill sentence, no bullets or quotes."
+                    "You review one completed task for a desktop assistant and extract at most ONE general skill. "
+                    "A skill is allowed ONLY when ALL hold: "
+                    "(1) it is a concrete, non-obvious technique or tool order that reduces the number of "
+                    "actions/steps in future tasks OR clearly makes future tasks faster or better; "
+                    "(2) it was discovered empirically in this task or explicitly taught/suggested by the user "
+                    "in the task text; "
+                    "(3) it is a general approach for the reusable tool/process/block family, not one narrow "
+                    "sub-type: if a trick works for an image block, generalize it to working with blocks unless it "
+                    "is inherently specific; no concrete names, paths, URLs, sites/apps/projects, user data or "
+                    "task-specific facts. "
+                    "Reject junk, task summaries, one-off facts, common sense the model already knows, obvious "
+                    "advice that does not save actions or improve quality (verify result, check errors, "
+                    "read before editing, use the appropriate tool, be careful, retry, think step by step), and "
+                    "skills scoped only to one object/sub-type/task. "
+                    "If nothing qualifies, output exactly NONE. "
+                    "Otherwise output only ONE concise skill sentence, no bullets, quotes or explanation."
                 )
                 response = self.llm.complete(
                     [
@@ -1093,6 +1103,11 @@ class Agent:
                 )
                 content = " ".join(str(response.content or "").split()).strip().strip("\"'")
                 if not content or content.upper() in {"NONE", "NO", "N/A", "(NONE)"} or len(content) < 8:
+                    return
+                try:
+                    store.validate(content)
+                except ValueError as exc:
+                    logger.info("auto-learned skill rejected: %s (%s)", content, exc)
                     return
                 store.save(content)
                 logger.info("auto-learned general skill: %s", content)

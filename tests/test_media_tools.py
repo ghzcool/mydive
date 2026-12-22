@@ -196,6 +196,63 @@ def test_imagemagick_errors_and_registry(tmp_path: Path, monkeypatch):
     assert registry.get("ffmpeg") is not None
 
 
+def test_imagemagick_and_ffmpeg_auto_install_when_missing_with_config(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    cfg = Config({}, root)
+    ensure_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_ensure_im(root_arg, tools=("imagemagick", "ffmpeg")):
+        ensure_calls.append(("imagemagick", tuple(tools)))
+        (Path(root_arg) / "imagemagick").mkdir(parents=True, exist_ok=True)
+        (Path(root_arg) / "imagemagick" / "magick.exe").write_bytes(b"MZ")
+        return {"installed": ["imagemagick"], "skipped": [], "errors": {}}
+
+    monkeypatch.setattr("mydive.tools.imagemagick.ensure_media_tools", fake_ensure_im)
+    magick_runner = _FakeImageMagickRunner()
+    tool = ImageMagickTool({"_root": str(root), "_cfg": cfg, "_runner": magick_runner})
+    result = tool.run(action="version")
+    assert not result.is_error and "ImageMagick 7.1.2-38" in result.text
+    assert ensure_calls == [("imagemagick", ("imagemagick",))]
+
+    def fake_magick_fail(*args, **kwargs):
+        return {"installed": [], "skipped": [], "errors": {"imagemagick": "download failed"}}
+
+    monkeypatch.setattr("mydive.tools.imagemagick.ensure_media_tools", fake_magick_fail)
+    missing_tool = ImageMagickTool({"_root": str(tmp_path / "other"), "_cfg": Config({}, tmp_path / "other")})
+    with pytest.raises(RuntimeError, match="automatic download failed.*download failed"):
+        missing_tool.run(action="version")
+
+    def fake_ensure_ff(root_arg, tools=("imagemagick", "ffmpeg")):
+        ensure_calls.append(("ffmpeg", tuple(tools)))
+        bin_dir = Path(root_arg) / "ffmpeg" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "ffmpeg.exe").write_bytes(b"MZ")
+        (bin_dir / "ffprobe.exe").write_bytes(b"MZ")
+        return {"installed": ["ffmpeg"], "skipped": [], "errors": {}}
+
+    monkeypatch.setattr("mydive.tools.ffmpeg.ensure_media_tools", fake_ensure_ff)
+
+    def fake_find_ffmpeg(root_arg, explicit=None, explicit_probe=None):
+        exe = Path(root_arg) / "ffmpeg" / "bin" / "ffmpeg.exe"
+        if exe.is_file():
+            return exe, exe.with_name("ffprobe.exe")
+        return None, None
+
+    monkeypatch.setattr("mydive.tools.ffmpeg.find_ffmpeg_executables", fake_find_ffmpeg)
+    ff_calls: list[list[str]] = []
+
+    def ff_runner(cmd, timeout):
+        ff_calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="ffmpeg version n8.1", stderr="")
+
+    ff_tool = FFmpegTool({"_root": str(root), "_cfg": cfg, "_runner": ff_runner})
+    ff_result = ff_tool.run(action="version")
+    assert not ff_result.is_error and "ffmpeg version n8.1" in ff_result.text
+    assert ensure_calls[-1] == ("ffmpeg", ("ffmpeg",))
+    assert ff_calls[-1][0].lower().endswith("ffmpeg.exe")
+
+
 def _fake_ffmpeg_root(tmp_path: Path) -> Path:
     root = tmp_path
     bin_dir = root / "ffmpeg" / "bin"

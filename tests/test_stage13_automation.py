@@ -156,7 +156,7 @@ def test_compact_automation_session_delegates_to_agent(tmp_path: Path, monkeypat
     assert result == "Сессия сжата тестом."
     assert captured["kwargs"]["session_path"] == path
     assert captured["kwargs"]["persist_session"] is False
-    assert captured["kwargs"]["compact_at_ratio"] == pytest.approx(0.7)
+    assert captured["kwargs"]["compact_at_ratio"] == pytest.approx(0.9)
     assert captured.get("closed") is True
     with pytest.raises(ValueError):
         compact_automation_session(cfg, "missing")

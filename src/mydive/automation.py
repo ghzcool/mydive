@@ -226,14 +226,14 @@ def automation_session_info(
     root: str | Path,
     task_id: str,
     *,
-    context_window_tokens: int = 1000000,
-    compact_at_ratio: float = 0.7,
+    context_window_tokens: int = 250000,
+    compact_at_ratio: float = 0.9,
 ) -> dict[str, Any]:
     """Return status information for a per-automation persistent session."""
     from .context import estimate_context_tokens
 
     path = automation_session_path(root, task_id)
-    limit = max(1, int(context_window_tokens or 1000000))
+    limit = max(1, int(context_window_tokens or 250000))
     base: dict[str, Any] = {
         "task_id": task_id,
         "exists": False,
@@ -305,7 +305,7 @@ def compact_automation_session(cfg: Any, task_id: str) -> str:
         raise ValueError("У автоматизации ещё нет сохранённой сессии.")
     from .app import build_agent
 
-    ratio = float(cfg.get("automation.compact_at_ratio", 0.7) or 0.7)
+    ratio = float(cfg.get("automation.compact_at_ratio", 0.9) or 0.9)
     agent = build_agent(
         cfg,
         persist_session=False,

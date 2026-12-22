@@ -499,7 +499,7 @@ class ImagegenTool(Tool):
         )
 
     def run(self, action: str = "generate", **kwargs: Any) -> ToolResult:
-        if self._cfg is not None and not bool(self._cfg.get("images.enabled", True)):
+        if self._cfg is not None and not bool(self._cfg.get("images.enabled", False)):
             return ToolResult(
                 text=(
                     "Image generation is disabled in Settings (images.enabled = false). "

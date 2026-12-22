@@ -554,8 +554,8 @@ class ChildSessionManager:
         registry.register(
             ParentSessionTool({"_manager": self, "_session_id": session.id})
         )
-        context_limit = int(cfg.get("llm.context_window_tokens", 1000000))
-        compact_ratio = float(cfg.get("llm.compact_at_ratio", 0.7))
+        context_limit = int(cfg.get("llm.context_window_tokens", 250000))
+        compact_ratio = float(cfg.get("llm.compact_at_ratio", 0.9))
         compact_keep = int(cfg.get("llm.compact_keep_turns", 2))
 
         def on_progress(info: dict[str, Any]) -> None:
@@ -639,7 +639,7 @@ class ChildSessionManager:
         )
         pages_store = MemoryPageStore(pages_dir, memory_store=memory_store)
         system_prompt = (
-            default_system_prompt(images_enabled=bool(cfg.get("images.enabled", True)))
+            default_system_prompt(images_enabled=bool(cfg.get("images.enabled", False)))
             + "\n"
             + CHILD_SYSTEM_PROMPT
         )

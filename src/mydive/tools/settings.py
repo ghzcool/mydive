@@ -424,9 +424,9 @@ class SettingsTool(Tool):
                 "model": cfg.get(f"llm.{llm_active}.model", ""),
                 "base_url": cfg.get(f"llm.{llm_active}.base_url", ""),
                 "max_steps": cfg.get("llm.max_steps", 200),
-                "reasoning_effort": cfg.get("llm.reasoning_effort", "none"),
-                "context_window_tokens": cfg.get("llm.context_window_tokens", 1000000),
-                "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.7),
+                "reasoning_effort": cfg.get("llm.reasoning_effort", "high"),
+                "context_window_tokens": cfg.get("llm.context_window_tokens", 250000),
+                "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.9),
                 "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),
             },
             "stt": {"active": stt_active, "model": cfg.get(f"stt.{stt_active}.model", "")},
@@ -461,7 +461,7 @@ class SettingsTool(Tool):
             },
             "audio": {
                 "input_device": cfg.get("audio.input_device", ""),
-                "silence_ms": cfg.get("audio.silence_ms", 1200),
+                "silence_ms": cfg.get("audio.silence_ms", 2000),
                 "start_timeout_s": cfg.get("audio.start_timeout_s", 3),
                 "clarify_timeout_s": cfg.get("audio.clarify_timeout_s", 10.0),
                 "max_command_s": cfg.get("audio.max_command_s", 60),
@@ -481,7 +481,7 @@ class SettingsTool(Tool):
                 "ffmpeg.timeout_s": cfg.get("tools.ffmpeg.timeout_s", 300),
             },
             "images": {
-                "enabled": cfg.get("images.enabled", True),
+                "enabled": cfg.get("images.enabled", False),
                 "active": cfg.get("images.active", "zimage"),
                 "output_dir": cfg.get("images.output_dir", "artifacts/images"),
                 "max_pixels": cfg.get("images.max_pixels", 262144),
@@ -526,7 +526,7 @@ class SettingsTool(Tool):
             },
             "automation": {
                 "path": cfg.get("automation.path", ".mydive/automations.json"),
-                "compact_at_ratio": cfg.get("automation.compact_at_ratio", 0.7),
+                "compact_at_ratio": cfg.get("automation.compact_at_ratio", 0.9),
             },
             "sync": {
                 "active": cfg.get("sync.active", "local"),
