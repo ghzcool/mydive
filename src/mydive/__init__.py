@@ -1,3 +1,3 @@
 """MyDive — voice-first desktop assistant with swappable local/cloud modules."""
 
-__version__ = "0.1.40"
+__version__ = "0.2.0"

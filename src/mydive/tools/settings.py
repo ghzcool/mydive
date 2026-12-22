@@ -213,6 +213,16 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "images.max_pixels": _int_range(4096, 4194304),
     "images.zimage.model_profile": _zimage_profile,
     "images.zimage.models_dir": _nonempty_str,
+    "images.zimage.backend": _enum("auto", "sdcpp", "diffusers"),
+    "images.zimage.runtime_dir": _string,
+    "images.zimage.server_port": _int_range(0, 65535),
+    "images.zimage.server_start_timeout_s": _float_range(5.0, 3600.0),
+    "images.zimage.generation_timeout_s": _float_range(5.0, 3600.0),
+    "images.zimage.sampling_method": _nonempty_str,
+    "images.zimage.scheduler": _nonempty_str,
+    "images.zimage.rng": _nonempty_str,
+    "images.zimage.sampler_rng": _nonempty_str,
+    "images.zimage.threads": _int_range(0, 1024),
     "images.zimage.device": _nonempty_str,
     "images.zimage.dtype": _enum("auto", "bfloat16", "float16", "float32"),
     "images.zimage.width": _int_range(64, 4096),
@@ -336,7 +346,11 @@ class SettingsTool(Tool):
         "images.max_pixels (4096-4194304, max total pixels width*height per image; default 262144 = 512x512; arbitrary aspect ratios are scaled to fit); "
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
-        "images.zimage.device (auto|cuda|cuda:N|cpu); images.zimage.dtype (auto|bfloat16|float16|float32); "
+        "images.zimage.backend (auto|sdcpp|diffusers; default auto uses the fast local stable-diffusion.cpp runtime); "
+        "images.zimage.runtime_dir (sd-server.exe folder; empty = bundled/resources runtime); "
+        "images.zimage.server_port (0 = free port); images.zimage.server_start_timeout_s; images.zimage.generation_timeout_s; "
+        "images.zimage.sampling_method; images.zimage.scheduler; images.zimage.rng; images.zimage.sampler_rng; images.zimage.threads; "
+        "images.zimage.device (auto|cuda|cuda:N|cpu, diffusers backend); images.zimage.dtype (auto|bfloat16|float16|float32); "
         "images.zimage.width/height/steps/cfg_scale/strength/offload_to_cpu; "
         "skills.auto_learn (bool); memory.path; memory.pages_dir (memory pages folder); skills.path; "
         "companion.enabled (bool; Android companion); companion.host; companion.port; companion.public_url "
@@ -468,6 +482,16 @@ class SettingsTool(Tool):
                 "max_pixels": cfg.get("images.max_pixels", 262144),
                 "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
                 "zimage.models_dir": cfg.get("images.zimage.models_dir", "models"),
+                "zimage.backend": cfg.get("images.zimage.backend", "auto"),
+                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", ""),
+                "zimage.server_port": cfg.get("images.zimage.server_port", 0),
+                "zimage.server_start_timeout_s": cfg.get("images.zimage.server_start_timeout_s", 180),
+                "zimage.generation_timeout_s": cfg.get("images.zimage.generation_timeout_s", 600),
+                "zimage.sampling_method": cfg.get("images.zimage.sampling_method", "res_multistep"),
+                "zimage.scheduler": cfg.get("images.zimage.scheduler", "simple"),
+                "zimage.rng": cfg.get("images.zimage.rng", "cuda"),
+                "zimage.sampler_rng": cfg.get("images.zimage.sampler_rng", "cuda"),
+                "zimage.threads": cfg.get("images.zimage.threads", 0),
                 "zimage.device": cfg.get("images.zimage.device", "auto"),
                 "zimage.dtype": cfg.get("images.zimage.dtype", "auto"),
                 "zimage.width": cfg.get("images.zimage.width", 512),

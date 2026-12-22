@@ -166,8 +166,6 @@ try {
     foreach ($item in @($manifest.files)) {
         $rel = ([string]$item.path).Replace("\", "/").TrimStart("/")
         if ($rel -match "(^|/)\.\.(/|$)") { throw "unsafe resource path: $rel" }
-        # Obsolete stable-diffusion.cpp runtime (local Z-Image now runs in-process via diffusers).
-        if (($rel -eq "sdcpp") -or $rel.StartsWith("sdcpp/")) { $skipped++; continue }
         $asset = [string]$item.asset
         if (-not $asset) { $asset = $rel.Replace("/", "__") }
         $target = Join-Path $DataDir ($rel.Replace("/", "\"))

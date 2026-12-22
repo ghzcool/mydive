@@ -341,13 +341,28 @@ def test_zimage_missing_runtime_fails_fast_without_server_timeout(tmp_path: Path
     )
     client = ZImageClient({"_root": str(tmp_path), "models_dir": str(tmp_path / "models")})
     status = client.status()
-    assert status["runtime"] == "diffusers"
+    assert status["backend"] == "sdcpp"
+    assert status["runtime"] == "sdcpp"
     assert status["runtime_available"] is False
-    assert status["runtime_missing"] == ["torch", "diffusers"]
+    assert "sd-server.exe" in status["runtime_missing"]
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="torch"):
+    with pytest.raises(RuntimeError, match="stable-diffusion.cpp"):
         client.load_model()
     assert time.monotonic() - started < 2.0
+
+    diffusers = ZImageClient(
+        {
+            "_root": str(tmp_path),
+            "models_dir": str(tmp_path / "models"),
+            "backend": "diffusers",
+        }
+    )
+    diff_status = diffusers.status()
+    assert diff_status["runtime"] == "diffusers"
+    assert diff_status["runtime_available"] is False
+    assert diff_status["runtime_missing"] == ["torch", "diffusers"]
+    with pytest.raises(RuntimeError, match="torch"):
+        diffusers.load_model()
 
 
 def test_zimage_default_512_and_max_pixels_aspect_budget(tmp_path: Path, monkeypatch):
@@ -1309,7 +1324,7 @@ def test_settings_dialog_images_tab(qapp, tmp_path: Path, monkeypatch):
         dialog.close()
 
 
-def test_settings_dialog_zimage_runtime_install_progress(qapp, tmp_path: Path, monkeypatch):
+def test_settings_dialog_zimage_runtime_status(qapp, tmp_path: Path, monkeypatch):
     source = Path(__file__).resolve().parents[1] / "config.toml"
     config_path = tmp_path / "config.toml"
     shutil.copy(source, config_path)
@@ -1318,24 +1333,19 @@ def test_settings_dialog_zimage_runtime_install_progress(qapp, tmp_path: Path, m
         "mydive.desktop.settings_dialog.set_autostart",
         lambda enabled, config_path=None: None,
     )
-    runtime_info = {"available": False, "missing": ["torch", "diffusers"]}
-    state = {"state": "idle"}
-    started: list[int] = []
-    cancelled: list[int] = []
+    runtime_info = {
+        "runtime": "sdcpp",
+        "available": False,
+        "missing": ["sd-server.exe", "stable-diffusion.dll"],
+        "runtime_dir": "",
+    }
 
     from mydive.desktop import settings_dialog as settings_mod
 
-    monkeypatch.setattr(settings_mod, "zimage_runtime_status", lambda: dict(runtime_info))
-    monkeypatch.setattr(settings_mod, "runtime_install_status", lambda: dict(state))
     monkeypatch.setattr(
         settings_mod,
-        "start_runtime_install",
-        lambda: started.append(1) or True,
-    )
-    monkeypatch.setattr(
-        settings_mod,
-        "cancel_runtime_install",
-        lambda: cancelled.append(1) or True,
+        "zimage_runtime_status",
+        lambda root, explicit="": dict(runtime_info),
     )
 
     dialog = settings_mod.SettingsDialog(Config.load(config_path), config_path)
@@ -1343,48 +1353,19 @@ def test_settings_dialog_zimage_runtime_install_progress(qapp, tmp_path: Path, m
         dialog._images_combo.setCurrentIndex(dialog._images_combo.findData("zimage"))
         dialog._update_zimage_status()
         label = dialog._zimage_runtime_status_label
-        progress = dialog._zimage_runtime_progress
-        install_btn = dialog._zimage_runtime_install_btn
-        cancel_btn = dialog._zimage_runtime_cancel_btn
-        assert "torch" in label.text()
-        assert progress.isHidden() is True
-        assert install_btn.isEnabled() is True
-        assert cancel_btn.isHidden() is True
+        assert "Runtime stable-diffusion.cpp" in label.text()
+        assert "sd-server.exe" in label.text()
+        assert not hasattr(dialog, "_zimage_runtime_install_btn")
 
-        install_btn.click()
-        qapp.processEvents()
-        assert started == [1]
-        state.update(
+        runtime_info.update(
             {
-                "state": "running",
-                "stage": "downloading",
-                "package": "torch",
-                "percent": 37,
-                "downloaded_bytes": 900 * 1024 * 1024,
-                "total_bytes": 2700 * 1024 * 1024,
+                "available": True,
+                "missing": [],
+                "runtime_dir": r"C:\\Users\\Dev\\AppData\\Local\\MyDive\\sdcpp",
             }
         )
         dialog._update_zimage_status()
-        assert "37%" in label.text() and "torch" in label.text()
-        assert progress.isHidden() is False and progress.value() == 37
-        assert install_btn.isEnabled() is False
-        assert cancel_btn.isHidden() is False
-
-        cancel_btn.click()
-        qapp.processEvents()
-        assert cancelled == [1]
-        state.update({"state": "cancelled", "stage": "cancelled"})
-        dialog._update_zimage_status()
-        assert "отменена" in label.text()
-        assert progress.isHidden() is True
-        assert install_btn.isEnabled() is True
-
-        state.update({"state": "done", "stage": "done", "percent": 100})
-        runtime_info.update({"available": True, "missing": []})
-        dialog._update_zimage_status()
-        assert "готовы" in label.text()
-        assert progress.isHidden() is True
-        assert install_btn.isEnabled() is False
-        assert "Установлено" in install_btn.text()
+        assert "Runtime stable-diffusion.cpp" in label.text()
+        assert "MyDive" in label.text() and "sdcpp" in label.text()
     finally:
         dialog.close()

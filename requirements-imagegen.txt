@@ -1,8 +1,7 @@
-# Optional local in-process image generation runtime (Z-Image via diffusers).
-# The installed app downloads and installs pinned runtime packages automatically
-# from Settings -> «Генерация изображений» -> «Установить компоненты» into
-# %LOCALAPPDATA%\MyDive\imagegen-site (with progress; no manual commands needed).
-# For development install them into the project environment with:
+# Optional in-process diffusers backend for local image generation (not the default).
+# MyDive's default local Z-Image backend uses the stable-diffusion.cpp runtime
+# delivered via resources-v1 sdcpp/*; install this only for images.zimage.backend = "diffusers"
+# development/testing with:
 #   uv pip install -r requirements-imagegen.txt
 torch>=2.5
 diffusers>=0.37

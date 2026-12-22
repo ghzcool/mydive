@@ -915,6 +915,8 @@ class ChildSessionManager:
         fulfilled: _ParentRequest | None = None
         mode = ""
         state = ""
+        woken = False
+        queued_wake = False
         with self._lock:
             request: _ParentRequest | None = None
             if rid:
@@ -947,13 +949,41 @@ class ChildSessionManager:
                 session = self._sessions.get(sid)
                 if session is None:
                     raise ValueError(f"child session '{sid}' not found")
-                agent = session.agent
-                if agent is not None and hasattr(agent, "inject_external_message"):
-                    agent.inject_external_message(text, source="parent", interrupt=bool(interrupt))
-                    mode = "delivered"
+                active = (
+                    session.thread is not None
+                    or session.state in {"running", "queued"}
+                    or bool(session.pending_tasks)
+                    or session.current_task_spec is not None
+                )
+                if active:
+                    agent = session.agent
+                    if agent is not None and hasattr(agent, "inject_external_message"):
+                        agent.inject_external_message(
+                            text, source="parent", interrupt=bool(interrupt)
+                        )
+                        mode = "delivered"
+                    else:
+                        session.pending_parent_messages.append(text)
+                        mode = "queued"
                 else:
-                    session.pending_parent_messages.append(text)
-                    mode = "queued"
+                    if self._closed:
+                        raise RuntimeError("child session manager is closed")
+                    # Sending to an idle/restored session wakes it with the message
+                    # as a new task (keeping its previous conversation history).
+                    session.cancel_requested = False
+                    task = _ChildTask(
+                        task_text=text,
+                        prompt=(
+                            "Message from the main (parent) session. Act on this message "
+                            "(use your earlier conversation history when relevant) and "
+                            "reply with a concise report for the parent:\n"
+                            + text
+                        ),
+                        notify_parent=True,
+                    )
+                    queued_wake = self._enqueue_task_locked(session, task)
+                    woken = True
+                    mode = "woken"
                 state = session.state
         if fulfilled is not None:
             self._add_session_log(
@@ -968,13 +998,21 @@ class ChildSessionManager:
                 "mode": "reply",
             }
         self._add_session_log(sid, f"[parent] message: {text[:500]}")
+        if woken:
+            self._add_session_log(sid, f"[session] woken by parent message: {text[:500]}")
+            self._save_metadata()
+            self._emit_state_changed()
         self.log(f"[{sid}] parent message {mode}")
-        return {
+        result: dict[str, Any] = {
             "delivered": True,
             "session_id": sid,
             "mode": mode,
             "state": state,
         }
+        if woken:
+            result["woken"] = True
+            result["queued"] = bool(queued_wake)
+        return result
 
     def _confirm_child_action(self, session: ChildSession, reason: str) -> bool:
         timeout = float(

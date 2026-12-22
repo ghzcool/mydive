@@ -60,12 +60,7 @@ from ..i18n import (
     tr,
     translate_text,
 )
-from ..images.zimage_runtime import runtime_dependency_status as zimage_runtime_status
-from ..images.runtime_installer import (
-    cancel_runtime_install,
-    runtime_install_status,
-    start_runtime_install,
-)
+from ..images.sdcpp_runtime import sdcpp_runtime_status as zimage_runtime_status
 from ..images.zimage_models import (
     ZIMAGE_PROFILE_CHOICES,
     format_bytes as format_image_bytes,
@@ -1033,43 +1028,27 @@ class SettingsDialog(QDialog):
                 progress.setVisible(False)
                 runtime_status_label = QLabel(page)
                 runtime_status_label.setWordWrap(True)
-                runtime_progress = QProgressBar(page)
-                runtime_progress.setRange(0, 100)
-                runtime_progress.setTextVisible(False)
-                runtime_progress.setFixedHeight(12)
-                runtime_progress.setVisible(False)
                 buttons_row = QWidget(page)
                 buttons_layout = QHBoxLayout(buttons_row)
                 buttons_layout.setContentsMargins(0, 0, 0, 0)
                 download_btn = QPushButton("Скачать выбранную модель", buttons_row)
                 refresh_btn = QPushButton("Обновить статус", buttons_row)
-                runtime_install_btn = QPushButton("Установить компоненты", buttons_row)
-                runtime_install_btn.setToolTip(
-                    "Автоматически скачать и установить компоненты локальной генерации "
-                    "(torch, diffusers, transformers и зависимости; около 2,7 ГБ)."
-                )
-                runtime_cancel_btn = QPushButton("Отмена", buttons_row)
-                runtime_cancel_btn.setVisible(False)
                 buttons_layout.addWidget(download_btn)
                 buttons_layout.addWidget(refresh_btn)
-                buttons_layout.addWidget(runtime_install_btn)
-                buttons_layout.addWidget(runtime_cancel_btn)
                 buttons_layout.addStretch(1)
                 form.addRow("Модель Z-Image:", profile)
                 form.addRow("Папка моделей:", models_dir)
                 form.addRow("Готовность модели:", status_label)
                 form.addRow("", progress)
-                form.addRow("Компоненты генерации:", runtime_status_label)
-                form.addRow("", runtime_progress)
+                form.addRow("Runtime stable-diffusion.cpp:", runtime_status_label)
                 form.addRow("", buttons_row)
                 note = QLabel(
-                    "Модель Z-Image работает внутри приложения (без внешнего сервера): "
+                    "Модель Z-Image генерируется локально через stable-diffusion.cpp (GGUF, CUDA): "
                     "загружается в память по команде load или при генерации и выгружается командой unload. "
                     "Модели не входят в установщик: выбранный профиль скачивается с Hugging Face в общую "
-                    "папку models (кнопкой или автоматически при первой генерации). Необходимые сторонние "
-                    "компоненты (torch, diffusers, transformers и зависимости) устанавливаются кнопкой "
-                    "«Установить компоненты» прямо здесь — прогресс загрузки и распаковки показывается выше, "
-                    "ручные команды и отдельная установка не нужны.",
+                    "папку models (кнопкой или автоматически при первой генерации). Runtime stable-diffusion.cpp "
+                    "скачивается автоматически с ресурсами MyDive; при необходимости путь можно задать в "
+                    "images.zimage.runtime_dir.",
                     page,
                 )
                 note.setWordWrap(True)
@@ -1081,15 +1060,10 @@ class SettingsDialog(QDialog):
                 self._zimage_progress = progress
                 self._zimage_download_btn = download_btn
                 self._zimage_runtime_status_label = runtime_status_label
-                self._zimage_runtime_progress = runtime_progress
-                self._zimage_runtime_install_btn = runtime_install_btn
-                self._zimage_runtime_cancel_btn = runtime_cancel_btn
                 profile.currentIndexChanged.connect(lambda _i=0: self._update_zimage_status())
                 models_dir.currentTextChanged.connect(lambda _t="": self._update_zimage_status())
                 download_btn.clicked.connect(self._download_zimage_clicked)
                 refresh_btn.clicked.connect(self._update_zimage_status)
-                runtime_install_btn.clicked.connect(self._start_zimage_runtime_install)
-                runtime_cancel_btn.clicked.connect(self._cancel_zimage_runtime_install)
                 self._update_zimage_status()
                 return {
                     "model_profile": profile,
@@ -1176,94 +1150,24 @@ class SettingsDialog(QDialog):
             return
         self._update_zimage_status()
 
-    def _start_zimage_runtime_install(self) -> None:
-        try:
-            start_runtime_install()
-        except Exception as exc:  # noqa: BLE001 - show hint in the status label
-            label = getattr(self, "_zimage_runtime_status_label", None)
-            if label is not None:
-                label.setText(tr("Не удалось запустить установку компонентов: {}").format(exc))
-                label.setStyleSheet("color: #c62828;")
-        self._update_zimage_runtime_widgets()
-
-    def _cancel_zimage_runtime_install(self) -> None:
-        cancel_runtime_install()
-        self._update_zimage_runtime_widgets()
-
-    def _update_zimage_runtime_widgets(self) -> None:
+    def _update_zimage_runtime_status(self, runtime: dict[str, Any]) -> None:
         label = getattr(self, "_zimage_runtime_status_label", None)
-        progress = getattr(self, "_zimage_runtime_progress", None)
-        install_btn = getattr(self, "_zimage_runtime_install_btn", None)
-        cancel_btn = getattr(self, "_zimage_runtime_cancel_btn", None)
-        if label is None or progress is None or install_btn is None or cancel_btn is None:
+        if label is None:
             return
-        try:
-            runtime = zimage_runtime_status()
-        except Exception as exc:  # noqa: BLE001 - status UI must not crash
-            runtime = {"available": False, "missing": [str(exc)]}
-        state = runtime_install_status()
-        st = str(state.get("state") or "idle")
-        available = bool(runtime.get("available"))
-        if st == "running":
-            stage = str(state.get("stage") or "")
-            pkg = str(state.get("package") or "")
-            percent = max(0, min(100, int(state.get("percent") or 0)))
-            downloaded = int(state.get("downloaded_bytes") or 0) / (1024 * 1024)
-            total = int(state.get("total_bytes") or 0) / (1024 * 1024)
-            if stage == "cancelling":
-                text = tr("Отмена установки компонентов…")
-            elif stage in {"preparing", "resolving"}:
-                text = tr("Подготовка к установке компонентов… {}").format(pkg or "")
-            elif stage == "extracting":
-                text = tr("Распаковка компонентов: {}% — {}").format(percent, pkg)
-            elif total > 0:
-                text = tr("Загрузка компонентов: {}% ({} из {} МБ) — {}").format(
-                    percent, f"{downloaded:.0f}", f"{total:.0f}", pkg
-                )
-            else:
-                text = tr("Загрузка компонентов: {}% — {}").format(percent, pkg)
-            label.setText(text.strip())
-            label.setStyleSheet("color: #1565c0;")
-            progress.setRange(0, 100)
-            progress.setValue(percent)
-            progress.setVisible(True)
-            install_btn.setEnabled(False)
-            cancel_btn.setVisible(True)
-            cancel_btn.setEnabled(stage != "cancelling")
-            cancel_btn.setText(tr("Отмена…") if stage == "cancelling" else tr("Отмена"))
-            return
-        cancel_btn.setVisible(False)
-        cancel_btn.setText(tr("Отмена"))
-        progress.setVisible(False)
-        if available:
-            label.setText(tr("Компоненты готовы ✓"))
+        if bool(runtime.get("available")):
+            runtime_dir = str(runtime.get("runtime_dir", "") or "")
+            suffix = f" ({runtime_dir})" if runtime_dir else ""
+            label.setText(tr("Runtime stable-diffusion.cpp: готов ✓") + suffix)
             label.setStyleSheet("color: #2e7d32;")
-            install_btn.setText(tr("Установлено"))
-            install_btn.setEnabled(False)
-        elif st == "error":
+        else:
+            missing = ", ".join(str(name) for name in runtime.get("missing", []) or [])
             label.setText(
-                tr("Ошибка установки компонентов: {}").format(
-                    state.get("error") or tr("неизвестная ошибка")
-                )
+                tr(
+                    "Runtime stable-diffusion.cpp не найден: {}. Обновите ресурсы MyDive "
+                    "или укажите images.zimage.runtime_dir."
+                ).format(missing or "sd-server.exe")
             )
             label.setStyleSheet("color: #c62828;")
-            install_btn.setText(tr("Повторить установку"))
-            install_btn.setEnabled(True)
-        else:
-            if st == "cancelled":
-                prefix = tr("Установка компонентов отменена. ")
-            else:
-                prefix = ""
-            missing = ", ".join(str(name) for name in runtime.get("missing", []))
-            label.setText(
-                prefix
-                + tr("Не установлены: {} — будут скачаны автоматически (≈2,7 ГБ).").format(
-                    missing or "imagegen"
-                )
-            )
-            label.setStyleSheet("color: #ef6c00;")
-            install_btn.setText(tr("Установить компоненты"))
-            install_btn.setEnabled(True)
 
     def _update_zimage_status(self) -> None:
         combo = getattr(self, "_zimage_profile", None)
@@ -1272,12 +1176,14 @@ class SettingsDialog(QDialog):
         models_edit = getattr(self, "_zimage_models_dir", None)
         if combo is None or label is None or progress is None or models_edit is None:
             return
-        self._update_zimage_runtime_widgets()
         profile = str(combo.currentData() or "q4_k_s")
+        runtime: dict[str, Any] = {"available": False, "missing": ["sdcpp"]}
         try:
+            runtime_dir_cfg = str(self.cfg.get("images.zimage.runtime_dir", "") or "")
+            runtime = zimage_runtime_status(self.cfg.root, runtime_dir_cfg)
+            self._update_zimage_runtime_status(runtime)
             models_path = self._image_models_path(self._text_of(models_edit))
             state = zimage_download_state(models_path, profile)
-            runtime = zimage_runtime_status()
         except Exception as exc:  # noqa: BLE001 - status label must never crash the dialog
             label.setText(tr("Не удалось проверить модель «{}»: {}").format(profile, exc))
             label.setStyleSheet("color: #c62828;")

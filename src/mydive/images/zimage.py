@@ -24,6 +24,7 @@ from .zimage_models import (
     is_model_ready,
     resolve_profile,
 )
+from .sdcpp_runtime import SdCppBackend, sdcpp_runtime_status
 from .zimage_runtime import (
     DiffusersZImageBackend,
     runtime_dependency_status,
@@ -79,9 +80,11 @@ class ZImageClient(ImageClient):
         self.default_strength = max(
             0.0, min(1.0, float(self.options.get("strength", 0.6) or 0.6))
         )
-        self._backend = self.options.get("_backend") or DiffusersZImageBackend(
-            self.options, self.model_profile, self.models_dir
+        self.backend_preference = (
+            str(self.options.get("backend", "auto") or "auto").strip().lower()
         )
+        injected = self.options.get("_backend")
+        self._backend = injected if injected is not None else self._select_backend()
         self._gen_lock = threading.Lock()
         self._queue_lock = threading.Lock()
         self._queue_waiting = 0
@@ -90,6 +93,26 @@ class ZImageClient(ImageClient):
         self._state_lock = threading.RLock()
 
     # --- status / paths ------------------------------------------------
+    def _new_sdcpp_backend(self) -> SdCppBackend:
+        return SdCppBackend(
+            self.options, self.model_profile, self.models_dir, self.root
+        )
+
+    def _select_backend(self) -> Any:
+        pref = self.backend_preference.replace("-", "_")
+        if pref in {"sdcpp", "sd_cpp", "sd_cpp_backend", "sd_server", "sd_server_backend", "server", "stable_diffusion"}:
+            return self._new_sdcpp_backend()
+        if pref in {"diffusers", "inprocess", "in_process", "torch"}:
+            return DiffusersZImageBackend(self.options, self.model_profile, self.models_dir)
+        # auto: prefer the bundled/local stable-diffusion.cpp runtime (same GGUF
+        # model files, fast quantized inference); fall back to diffusers only if
+        # it is already installed and the sd.cpp runtime is absent.
+        if self._new_sdcpp_backend().runtime_available():
+            return self._new_sdcpp_backend()
+        if runtime_dependency_status().get("available"):
+            return DiffusersZImageBackend(self.options, self.model_profile, self.models_dir)
+        return self._new_sdcpp_backend()
+
     def capabilities(self) -> dict[str, Any]:
         caps = dict(self._backend.capabilities())
         caps.setdefault("text_to_image", True)
@@ -152,24 +175,37 @@ class ZImageClient(ImageClient):
             backend_status = {}
         with self._state_lock:
             loaded = bool(self._backend.is_loaded())
+        error = str(model.get("error", "") or "")
+        runtime_error = str(runtime.get("error", "") or "")
+        if not error and runtime_error and not runtime.get("available", False):
+            error = runtime_error
         return {
             "provider": "zimage",
+            "backend": str(getattr(self._backend, "name", "") or ""),
             "model_profile": self.model_profile,
             "models_dir": str(self.models_dir),
+            "runtime_dir": str(
+                runtime.get("runtime_dir", "")
+                or backend_status.get("runtime_dir", "")
+                or ""
+            ),
             "model_ready": bool(model.get("state") == "ready"),
             "model_state": model.get("state", "missing"),
             "downloaded_bytes": int(model.get("downloaded", 0) or 0),
             "total_bytes": int(model.get("total", 0) or 0),
-            "error": str(model.get("error", "") or ""),
+            "error": error,
             "loaded": loaded,
             "busy": active,
             "queue_length": waiting,
-            "runtime": runtime.get("runtime", "diffusers"),
+            "runtime": runtime.get("runtime", getattr(self._backend, "name", "diffusers")),
             "runtime_available": bool(runtime.get("available", False)),
             "runtime_missing": list(runtime.get("missing", []) or []),
             "install_hint": str(runtime.get("install_hint", "") or ""),
             "device": backend_status.get("device", ""),
             "dtype": backend_status.get("dtype", ""),
+            "server_url": str(backend_status.get("server_url", "") or runtime.get("base_url", "") or ""),
+            "server_port": backend_status.get("server_port", runtime.get("port") or None),
+            "server_pid": backend_status.get("server_pid"),
             "capabilities": self.capabilities(),
             "mode": "loaded" if loaded else "one_off",
             "modes": ["one_off", "loaded", "auto"],

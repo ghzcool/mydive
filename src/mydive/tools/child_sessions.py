@@ -28,7 +28,7 @@ class ChildSessionsTool(Tool):
         "ask or notify the user, or create children; they use `parent_session` to ask you and wait "
         "or send updates. After starting, briefly confirm and end the turn (never wait/poll); "
         "reports/questions/confirmations arrive as parent turns — answer questions immediately "
-        "with action='reply', redirect with action='send' only if needed, and use `silent`/empty "
+        "with action='reply', redirect with action='send' only if needed (sending to an idle child wakes it with the message as a new task), and use `silent`/empty "
         "when nothing needs voicing. Actions: start/batch/list/list_active/status/send/reply/"
         "cancel/cancel_all/delete/clear; no blocking wait; batch starts parallel tasks and returns."
     )
@@ -50,7 +50,7 @@ class ChildSessionsTool(Tool):
                     "delete",
                     "clear",
                 ],
-                "description": "Operation (default 'start'). 'send' messages a child or answers its pending question; 'reply' answers a child question/confirmation request.",
+                "description": "Operation (default 'start'). 'send' messages a child (waking an idle session with the message as a new task) or answers its pending question; 'reply' answers a child question/confirmation request.",
             },
             "message": {
                 "type": "string",

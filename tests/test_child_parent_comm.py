@@ -253,6 +253,77 @@ def test_agent_external_parent_message_survives_run_start():
     assert "родитель: продолжай с шага 2" in first_call
 
 
+def test_parent_send_wakes_idle_child_with_message_as_new_task(tmp_path: Path, monkeypatch):
+    llm = ScriptedLLM(
+        [
+            LLMResponse(content="first result"),
+            LLMResponse(content="woken result"),
+        ]
+    )
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    events: list[tuple[str, dict]] = []
+    manager = ChildSessionManager(
+        _cfg(tmp_path), on_report=lambda text, info: events.append((text, info))
+    )
+    tool = ChildSessionsTool({"_child_manager": manager})
+    try:
+        started = manager.start_task(task="first task", tools=[], role="worker")
+        sid = started["session_id"]
+        assert _wait_idle(manager, sid)["last_result"] == "first result"
+        assert manager.get_session(sid)["state"] == "idle"
+
+        sent = json.loads(
+            tool.run(action="send", session_id=sid, message="follow up task").text
+        )
+        assert sent["delivered"] is True
+        assert sent["mode"] == "woken" and sent.get("woken") is True
+        assert manager.get_session(sid)["state"] == "running"
+
+        info = _wait_idle(manager, sid)
+        assert info["state"] == "idle"
+        assert info["last_result"] == "woken result"
+        assert len(llm.calls) >= 2
+        second_call = "\n".join(str(m.get("content") or "") for m in llm.calls[1])
+        assert "follow up task" in second_call
+        assert "first result" in second_call  # previous history preserved
+        reports = [text for text, info in events if info.get("kind") == "report"]
+        assert any("woken result" in text for text in reports)
+    finally:
+        manager.close()
+
+
+def test_parent_send_wakes_restored_idle_child_without_agent(tmp_path: Path, monkeypatch):
+    first_llm = ScriptedLLM([LLMResponse(content="original result")])
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: first_llm)
+    manager = ChildSessionManager(_cfg(tmp_path))
+    started = manager.start_task(task="original task", tools=["ffmpeg"], role="media")
+    sid = started["session_id"]
+    assert _wait_idle(manager, sid)["last_result"] == "original result"
+    manager.close()
+
+    second_llm = ScriptedLLM([LLMResponse(content="restored result")])
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: second_llm)
+    events: list[tuple[str, dict]] = []
+    restored = ChildSessionManager(
+        _cfg(tmp_path), on_report=lambda text, info: events.append((text, info))
+    )
+    try:
+        assert restored.get_session(sid)["state"] == "idle"
+        result = restored.send_to_child(session_id=sid, message="continue restored")
+        assert result["mode"] == "woken" and result.get("woken") is True
+        info = _wait_idle(restored, sid)
+        assert info["last_result"] == "restored result"
+        assert "continue restored" in "\n".join(
+            str(m.get("content") or "") for m in second_llm.calls[0]
+        )
+        assert any(
+            info.get("kind") == "report" and "restored result" in text
+            for text, info in events
+        )
+    finally:
+        restored.close()
+
+
 def test_cancel_wakes_child_waiting_for_parent_reply(tmp_path: Path, monkeypatch):
     llm = ScriptedLLM(
         [

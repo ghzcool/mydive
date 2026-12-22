@@ -134,6 +134,7 @@ def run_selfcheck() -> int:
         "mydive.log_files",
         "mydive.images.local_model",
         "mydive.images.zimage_runtime",
+        "mydive.images.sdcpp_runtime",
         "mydive.images.runtime_installer",
         "mydive.mcp.client",
         "mydive.mcp.manager",
@@ -190,28 +191,33 @@ def run_selfcheck() -> int:
         checks["browser_extension"] = "ok" if ext_manifest.is_file() else f"MISSING: {ext_manifest}"
         if not ext_manifest.is_file():
             ok = False
-        from .images.zimage_runtime import runtime_dependency_status
+        from .images.sdcpp_runtime import SdCppBackend, sdcpp_runtime_status
 
-        runtime_info = runtime_dependency_status()
+        smoke_cfg = Config.load(cfg_path) if cfg_path.is_file() else Config.load()
+        runtime_dir_cfg = str(smoke_cfg.get("images.zimage.runtime_dir", "") or "")
+        runtime_info = sdcpp_runtime_status(data_dir, runtime_dir_cfg)
         if runtime_info["available"]:
-            checks["imagegen_runtime"] = "ok (diffusers in-process)"
-        else:
             checks["imagegen_runtime"] = (
-                "optional missing: " + ", ".join(runtime_info["missing"])
+                f"ok (stable-diffusion.cpp: {runtime_info['runtime_dir']})"
             )
+        else:
+            missing = ", ".join(str(name) for name in runtime_info.get("missing", []))
+            checks["imagegen_runtime"] = (
+                "MISSING: stable-diffusion.cpp runtime"
+                + (f" (missing: {missing})" if missing else "")
+            )
+            ok = False
         if str(os.environ.get("MYDIVE_IMAGEGEN_CHECK", "") or "").strip() in {"1", "true", "yes"}:
             if not runtime_info["available"]:
                 checks["imagegen_generation"] = (
-                    "FAIL: runtime missing: " + ", ".join(runtime_info["missing"])
+                    "FAIL: runtime missing: "
+                    + ", ".join(str(name) for name in runtime_info.get("missing", []))
                 )
                 ok = False
             else:
                 try:
-                    from .config import Config
                     from .images.local_model import LocalGenerationRequest
-                    from .images.zimage_runtime import DiffusersZImageBackend
 
-                    smoke_cfg = Config.load(cfg_path)
                     options = dict(smoke_cfg.section("images.zimage") or {})
                     profile = str(
                         options.get("model_profile")
@@ -221,7 +227,7 @@ def run_selfcheck() -> int:
                     models_dir = smoke_cfg.resolve_path(
                         str(options.get("models_dir") or smoke_cfg.get("images.zimage.models_dir", "models"))
                     )
-                    backend = DiffusersZImageBackend(options, profile, models_dir)
+                    backend = SdCppBackend(options, profile, models_dir, data_dir)
                     started = time.monotonic()
                     backend.load()
                     try:
@@ -245,7 +251,7 @@ def run_selfcheck() -> int:
                     out_path.write_bytes(data)
                     checks["imagegen_generation"] = (
                         f"ok: {result.width}x{result.height}, {len(data)} bytes, "
-                        f"elapsed={elapsed}s, saved={out_path}"
+                        f"elapsed={elapsed}s, backend={result.meta.get('backend', '')}, saved={out_path}"
                     )
                 except Exception as exc:  # noqa: BLE001
                     detail = traceback.format_exc()
