@@ -79,6 +79,9 @@ def test_default_config_values():
     assert cfg.get("tools.screenshot.max_width") == 1600
     assert cfg.get("tools.screenshot.grid_step") == 0
     assert cfg.get("tools.screenshot.label_font_px") == 12
+    assert cfg.get("tools.view_image.max_width") == 1600
+    assert cfg.get("tools.view_image.max_height") == 1600
+    assert cfg.get("tools.view_image.jpeg_quality") == 85
     assert cfg.get("tools.screenshot.grid") is True
     assert cfg.get("desktop.indicator_ready_delay_ms") == 1800
     assert cfg.get("tools.browser.headless") is True

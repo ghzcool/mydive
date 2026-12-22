@@ -275,6 +275,11 @@ crosshair = false          # default cursor crosshair overlay
 grid_step = 0              # grid step in screen px; 0 = auto (~40-60 px on the scaled image)
 label_font_px = 12         # grid label font size in image pixels (>= 12)
 
+[tools.view_image]
+max_width = 1600           # max returned width in px (0 = no limit)
+max_height = 1600          # max returned height in px (0 = no limit)
+jpeg_quality = 85          # JPEG quality for opaque images
+
 [tools.imagemagick]
 magick_path = ""               # empty = auto (portable ImageMagick downloaded by installer into %LOCALAPPDATA%\MyDive\imagemagick)
 timeout_s = 60

@@ -73,6 +73,7 @@ def run_selfcheck() -> int:
         "mydive.tools.opencode",
         "mydive.tools.screenshot",
         "mydive.tools.imagegen",
+        "mydive.tools.view_image",
         "mydive.tools.imagemagick",
         "mydive.tools.ffmpeg",
         "mydive.tools.overlay",

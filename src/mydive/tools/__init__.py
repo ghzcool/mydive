@@ -44,6 +44,7 @@ from .speak import SpeakTool
 from .state import StateTool
 from .sync import SyncTool
 from .system import SystemTool
+from .view_image import ViewImageTool
 from .webui import WebUITool
 from .windows import WindowsTool
 
@@ -83,6 +84,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "edit_file": EditFileTool,
     "search_files": SearchFilesTool,
     "batch_files": BatchFilesTool,
+    "view_image": ViewImageTool,
     "logs": LogsTool,
     "mcp": MCPTool,
     "processes": ProcessesTool,
@@ -165,7 +167,7 @@ def build_default_registry(
             options["_announce"] = announce
         if name == "imagegen":
             options["_cfg"] = cfg
-        if name in {"speak", "imagemagick", "ffmpeg", "webui", "sync"}:
+        if name in {"speak", "imagemagick", "ffmpeg", "webui", "sync", "view_image"}:
             options["_cfg"] = cfg
         if name == "sync":
             options["_config_path"] = str(cfg.path if cfg.path else cfg.root / "config.toml")

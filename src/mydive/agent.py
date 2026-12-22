@@ -68,6 +68,7 @@ MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
     "ask_user",
     "state",
     "emergency",
+    "view_image",
 })
 
 MAIN_SESSION_UNAVAILABLE_DESCRIPTIONS: dict[str, str] = {
@@ -158,7 +159,7 @@ Operating rules:
 - Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save; list/search/delete/replace/clear by id/index/content; duplicates merge.
 - Memory pages (`pages`): large rarely-needed memory themes live in separate pages (the prompt lists only titles/descriptions; never duplicate page facts in main memory); read a page fully when relevant; `move`/`defragment` keep memory lean without losing facts.
 - General skills: save only non-obvious action-saving methods (empirical or user-taught) generalized to the tool/block family; skip junk/obvious/specifics; apply Learned skills; list/search/delete/replace/batch.
-- File tools: prefer `search_files` -> `read_file` (encoding + line ranges); `write_file` atomic UTF-8; `edit_file` exact replace; `batch_files` for several files/dirs.
+- File tools: `search_files` -> `read_file` (encoding/lines); `write_file` UTF-8; `edit_file` exact; `batch_files` multi-file; `view_image(path)` views local image files directly (any format; no screenshots).
 - `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
 - Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes`, `notify`, `window_input`, `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks) + send/reply.
 - Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
@@ -169,7 +170,7 @@ Operating rules:
 - Spoken progress: for direct tasks, before any multi-step or time-consuming task call `announce` with a short sentence in the user's language saying what you are about to do; when delegating, start the child first and confirm briefly in the final answer.
 - Follow the "Saved memory" section exactly; if asked for a female persona/feminine forms, consistently use matching Russian gender endings (e.g. «я запомнила», «я рада», «готова»).
 - Use `settings` immediately for voice changes (TTS, pauses, wake phrase, models, context) and confirm briefly.
-- Screenshot only when needed, fresh before unsure clicks; grid labels are SCREEN pixels (auto step ~40–60 image px; `crosshair=true` optional). Pass label numbers directly to `mouse`/`input_queue` as x/y screen pixels — no scale/offset math or coordinate_space.
+- Screenshot only when needed, fresh before unsure clicks; grid labels are SCREEN pixels (pass them directly to `mouse`/`input_queue`; no coordinate_space).
 - Tiny text or exact click target: `screenshot_area(x,y,width,height)` is native 1:1 with edge labels already in screen pixels (`origin + image`), or `window` for a full window; read the label and click directly.
 - {image_rule}
 - `overlay`: text/image/video/web blocks by id; groups/show_group/hide_group; video/web/scroll/batch; `auto_height` fits content; `anchor` pins to a monitor corner with `margin`; blocks persist.
