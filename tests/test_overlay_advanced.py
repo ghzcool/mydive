@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -168,6 +169,116 @@ def test_overlay_persistence_restores_blocks_groups_and_visibility(qapp, tmp_pat
         assert restored.get(block_id="pic")["visible"] is True
     finally:
         restored.close_all()
+
+
+def test_overlay_header_context_menu_hide_delete_and_fullscreen(qapp, tmp_path: Path):
+    from PySide6.QtCore import QPoint
+    from mydive.desktop.overlay import HEADER_HEIGHT, OverlayManager
+
+    events: list[str] = []
+    manager = OverlayManager(root=tmp_path, persist=True, on_change=events.append)
+    try:
+        manager.show(
+            kind="text",
+            block_id="hdr",
+            text="Header menu block",
+            x=100,
+            y=120,
+            width=320,
+            height=220,
+            header=True,
+            border=False,
+        )
+        qapp.processEvents()
+        window = manager._blocks["hdr"]
+        assert window.is_header_menu_pos(QPoint(10, 0)) is True
+        assert window.is_header_menu_pos(QPoint(10, HEADER_HEIGHT)) is True
+        assert window.is_header_menu_pos(QPoint(10, HEADER_HEIGHT + 1)) is False
+        original_geometry = window.geometry().getRect()
+
+        menu = window.build_header_context_menu(QPoint(150, 100))
+        actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+        assert list(actions) == ["Скрыть", "Удалить", "Весь экран"]
+
+        actions["Весь экран"].trigger()
+        qapp.processEvents()
+        assert window.is_fullscreen() is True
+        assert window.geometry().getRect() == qapp.primaryScreen().geometry().getRect()
+        # Header stays visible so the user can right-click it again to restore,
+        # and the original border/header parameters are remembered.
+        assert window.show_header() is True and window.show_border() is False
+        assert manager.get(block_id="hdr")["fullscreen"] is True
+        saved = json.loads((tmp_path / ".mydive" / "overlays.json").read_text(encoding="utf-8"))
+        assert (saved["blocks"][0]["x"], saved["blocks"][0]["y"], saved["blocks"][0]["width"], saved["blocks"][0]["height"]) == (
+            100, 120, 320, 220
+        )
+
+        menu2 = window.build_header_context_menu(QPoint(150, 100))
+        actions2 = {action.text(): action for action in menu2.actions() if not action.isSeparator()}
+        assert list(actions2) == ["Скрыть", "Удалить", "Восстановить размер"]
+        actions2["Восстановить размер"].trigger()
+        qapp.processEvents()
+        assert window.is_fullscreen() is False
+        assert window.geometry().getRect() == original_geometry
+        assert window.show_header() is True and window.show_border() is False
+
+        # contextMenuEvent handles the header and ignores the content body.
+        opened: list[QPoint] = []
+
+        class FakeMenu:
+            def exec(self, pos):
+                opened.append(pos)
+                return None
+
+        original_builder = window.build_header_context_menu
+        window.build_header_context_menu = lambda pos: FakeMenu()  # type: ignore[method-assign]
+
+        class FakeEvent:
+            def __init__(self, pos: QPoint):
+                self._pos = pos
+                self.accepted = False
+                self.ignored = False
+
+            def pos(self):
+                return self._pos
+
+            def globalPos(self):
+                return QPoint(500, 500)
+
+            def accept(self):
+                self.accepted = True
+
+            def ignore(self):
+                self.ignored = True
+
+        body_event = FakeEvent(QPoint(20, HEADER_HEIGHT + 4))
+        window.contextMenuEvent(body_event)
+        assert body_event.ignored and not opened
+        header_event = FakeEvent(QPoint(20, 8))
+        window.contextMenuEvent(header_event)
+        assert header_event.accepted and opened == [QPoint(500, 500)]
+        window.build_header_context_menu = original_builder  # type: ignore[method-assign]
+
+        # "Скрыть" hides the block and persists visibility.
+        window.build_header_context_menu(QPoint(150, 100)).actions()[0].trigger()
+        qapp.processEvents()
+        assert not window.isVisible()
+        assert manager.list_blocks()[0]["visible"] is False
+        saved = json.loads((tmp_path / ".mydive" / "overlays.json").read_text(encoding="utf-8"))
+        assert saved["blocks"][0]["visible"] is False
+        manager.show(block_id="hdr")
+        qapp.processEvents()
+        assert window.isVisible()
+
+        # "Удалить" removes the block completely and persists the removal.
+        window.build_header_context_menu(QPoint(150, 100)).actions()[1].trigger()
+        qapp.processEvents()
+        assert manager.list_blocks() == []
+        saved = json.loads((tmp_path / ".mydive" / "overlays.json").read_text(encoding="utf-8"))
+        assert saved["blocks"] == []
+        assert any("[overlay] hide hdr" in event for event in events)
+    finally:
+        manager.close_all()
 
 
 def test_overlay_video_controls_and_fading_hud(qapp, tmp_path: Path):

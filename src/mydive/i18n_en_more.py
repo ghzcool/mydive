@@ -335,4 +335,7 @@ MORE: dict[str, str] = {
     "Модель установлена": "Model installed",
     "Модель Vosk не найдена. Нажмите «Скачать модель» или выполните: uv run python -m mydive download-models wake {}": "Vosk model not found. Press “Download model” or run: uv run python -m mydive download-models wake {}",
     "Выберите модель распознавания Vosk.": "Select a Vosk recognition model.",
+    "Скрыть": "Hide",
+    "Весь экран": "Fullscreen",
+    "Восстановить размер": "Restore size",
 }

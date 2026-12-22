@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter, QPalette, QPen
-from PySide6.QtWidgets import QFrame, QTextBrowser, QWidget
+from PySide6.QtWidgets import QFrame, QMenu, QTextBrowser, QWidget
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
@@ -32,6 +32,7 @@ except Exception:  # pragma: no cover - optional dependency missing in minimal s
     QMediaPlayer = None  # type: ignore[assignment]
     QVideoSink = None  # type: ignore[assignment]
 
+from ..i18n import tr
 from .activity import write_crash_log
 
 KIND_TEXT = "text"
@@ -521,6 +522,9 @@ class OverlayWindow(QWidget):
     """One draggable/resizable overlay block with HTML content."""
 
     geometry_changed = Signal()
+    hide_requested = Signal(str)
+    delete_requested = Signal(str)
+    window_state_changed = Signal(str)
 
     def __init__(
         self,
@@ -585,6 +589,9 @@ class OverlayWindow(QWidget):
         self._saved_geometry: QRect | None = None
         self._saved_header_visible: bool | None = None
         self._saved_border_visible: bool | None = None
+        self._saved_physical_size: tuple[int, int] | None = None
+        self._saved_last_dpr = 0.0
+        self._saved_last_screen: Any = None
         self._last_dpr = 0.0
         self._last_screen: Any = None
         self._physical_size: tuple[int, int] | None = None
@@ -831,6 +838,9 @@ class OverlayWindow(QWidget):
         if self._is_fullscreen and self._saved_border_visible is not None:
             return bool(self._saved_border_visible)
         return self._show_border
+
+    def is_fullscreen(self) -> bool:
+        return bool(self._is_fullscreen)
 
     def _current_screen(self):
         screen = None
@@ -1591,21 +1601,30 @@ class OverlayWindow(QWidget):
         self.update()
         return self.video_status()
 
-    def _set_fullscreen(self, enable: bool) -> None:
+    def _set_fullscreen(self, enable: bool, *, hide_chrome: bool = True) -> None:
         enable = bool(enable)
         if enable == self._is_fullscreen:
             return
+        old_guard = self._dpi_guard
         if enable:
             self._saved_geometry = QRect(self.geometry())
             self._saved_header_visible = self._show_header
             self._saved_border_visible = self._show_border
+            self._saved_physical_size = self._physical_size
+            self._saved_last_dpr = self._last_dpr
+            self._saved_last_screen = self._last_screen
             self._is_fullscreen = True
-            self._show_header = False
-            self._show_border = False
+            if hide_chrome:
+                self._show_header = False
+                self._show_border = False
             self._apply_content_layout()
             screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
-            if screen is not None:
-                self.setGeometry(screen.geometry())
+            self._dpi_guard = True
+            try:
+                if screen is not None:
+                    self.setGeometry(screen.geometry())
+            finally:
+                self._dpi_guard = old_guard
             self.raise_()
         else:
             self._is_fullscreen = False
@@ -1614,12 +1633,63 @@ class OverlayWindow(QWidget):
             if self._saved_border_visible is not None:
                 self._show_border = self._saved_border_visible
             self._apply_content_layout()
-            if self._saved_geometry is not None:
-                self.setGeometry(self._saved_geometry)
+            self._dpi_guard = True
+            try:
+                if self._saved_geometry is not None:
+                    self.setGeometry(self._saved_geometry)
+            finally:
+                self._dpi_guard = old_guard
+            if self._saved_physical_size is not None:
+                self._physical_size = self._saved_physical_size
+            if self._saved_last_dpr > 0:
+                self._last_dpr = self._saved_last_dpr
+            if self._saved_last_screen is not None:
+                self._last_screen = self._saved_last_screen
             self._saved_geometry = None
             self._saved_header_visible = None
             self._saved_border_visible = None
+            self._saved_physical_size = None
+            self._saved_last_dpr = 0.0
+            self._saved_last_screen = None
         self.update()
+        self.window_state_changed.emit(self.block_id)
+
+    def toggle_fullscreen(self) -> bool:
+        """Toggle fullscreen from the header menu while keeping the header accessible."""
+        self._set_fullscreen(not self._is_fullscreen, hide_chrome=False)
+        return self._is_fullscreen
+
+    def _request_hide(self) -> None:
+        if self._is_fullscreen:
+            self._set_fullscreen(False)
+        self.hide_requested.emit(self.block_id)
+
+    def _request_delete(self) -> None:
+        self.delete_requested.emit(self.block_id)
+
+    def build_header_context_menu(self, global_pos: QPoint | None = None) -> QMenu:
+        """Build the right-click menu for a block header."""
+        menu = QMenu(self)
+        hide_action = menu.addAction(tr("Скрыть"))
+        hide_action.triggered.connect(self._request_hide)
+        delete_action = menu.addAction(tr("Удалить"))
+        delete_action.triggered.connect(self._request_delete)
+        menu.addSeparator()
+        fullscreen_label = tr("Восстановить размер") if self._is_fullscreen else tr("Весь экран")
+        fullscreen_action = menu.addAction(fullscreen_label)
+        fullscreen_action.triggered.connect(self.toggle_fullscreen)
+        return menu
+
+    def is_header_menu_pos(self, pos: QPoint) -> bool:
+        return bool(self._show_header) and 0 <= pos.y() <= HEADER_HEIGHT
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self.is_header_menu_pos(event.pos()):
+            event.ignore()
+            return
+        menu = self.build_header_context_menu(event.globalPos())
+        menu.exec(event.globalPos())
+        event.accept()
 
     # --- embedded website ----------------------------------------------
     def _ensure_web_view(self) -> Any:
@@ -2410,6 +2480,21 @@ class OverlayManager(QObject):
         except Exception:  # noqa: BLE001
             pass
 
+    def _wire_window(self, window: OverlayWindow) -> None:
+        block_id = window.block_id
+        window.geometry_changed.connect(lambda bid=block_id: self._on_window_geometry_changed(bid))
+        window.hide_requested.connect(lambda bid=block_id: self.hide(block_id=bid))
+        window.delete_requested.connect(lambda bid=block_id: self.clear(block_id=bid))
+        window.window_state_changed.connect(lambda bid=block_id: self._on_window_state_changed(bid))
+
+    def _on_window_state_changed(self, block_id: str) -> None:
+        window = self._blocks.get(block_id)
+        if window is None:
+            return
+        self._save_state()
+        state = "fullscreen" if window.is_fullscreen() else "normal"
+        self._notify(f"[overlay] {block_id} {state}")
+
     # --- persistence ---------------------------------------------------
     def _save_state(self) -> None:
         if not self._persist or self._state_path is None:
@@ -2529,9 +2614,7 @@ class OverlayManager(QObject):
                     parent=None,
                 )
                 self._blocks[block_id] = window
-                window.geometry_changed.connect(
-                    lambda bid=block_id: self._on_window_geometry_changed(bid)
-                )
+                self._wire_window(window)
                 window.configure_layout(
                     auto_height=raw.get("auto_height"),
                     anchor=raw.get("anchor"),
@@ -2908,6 +2991,7 @@ class OverlayManager(QObject):
             "scrollable": window.is_scrollable(),
             "scroll_value": scroll_value,
             "scroll_max": scroll_max,
+            "fullscreen": bool(window.is_fullscreen()),
         }
         if window.kind == KIND_IMAGE and window.has_image():
             info["image_path"] = window.image_path()
@@ -3056,9 +3140,7 @@ class OverlayManager(QObject):
                 parent=None,
             )
             self._blocks[requested_id] = window
-            window.geometry_changed.connect(
-                lambda bid=requested_id: self._on_window_geometry_changed(bid)
-            )
+            self._wire_window(window)
             dx, dy, dw, dh = self._default_geometry(resolved_kind, len(self._blocks) - 1)
             window.setGeometry(dx, dy, dw, dh)
         else:
@@ -3158,7 +3240,10 @@ class OverlayManager(QObject):
             window.configure_layout(auto_height=False)
             raise ValueError("auto_height is only supported for kind='text' blocks")
         # Geometry: use given physical screen pixels, screen-corner anchor or content-fit height.
-        if window.anchor():
+        # While fullscreen, keep the fullscreen geometry; saved parameters are restored on exit.
+        if window.is_fullscreen():
+            pass
+        elif window.anchor():
             self._apply_anchor(
                 window,
                 window.anchor(),
