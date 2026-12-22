@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -76,6 +78,23 @@ YOUTUBE_CHANNEL_JS = """() => {
   }
   return null;
 }"""
+
+def _is_playwright_connection_error(exc: BaseException) -> bool:
+    """Return True when Playwright's driver/browser connection died and can be relaunched."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    markers = (
+        "playwright connection closed",
+        "targetclosederror",
+        "target closed",
+        "browser has been closed",
+        "target page, context or browser has been closed",
+        "connection closed while reading from the driver",
+        "event loop is closed",
+        "greenlet",
+        "pipe closed",
+    )
+    return any(marker in text for marker in markers)
+
 
 _KEY_DEFS: dict[str, tuple[str, str, int, str]] = {
     "Enter": ("Enter", "Enter", 13, "\r"),
@@ -203,6 +222,46 @@ class BrowserTool(Tool):
         self._temp_profile_dir: Path | None = None
         self._owned_user_tabs: set[int] = set()
         self._profile_fallback_logged = False
+        self._worker_thread: threading.Thread | None = None
+        self._worker_queue: queue.Queue[Any] = queue.Queue()
+        self._worker_lock = threading.Lock()
+
+    # --- dedicated Playwright owner thread ------------------------------
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._worker_queue.get()
+            if item is None:
+                break
+            fn, args, kwargs, event, holder = item
+            try:
+                holder["result"] = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - propagate to caller thread
+                holder["error"] = exc
+            finally:
+                event.set()
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._worker_loop,
+                daemon=True,
+                name="mydive-browser-owner",
+            )
+            self._worker_thread = thread
+            thread.start()
+
+    def _submit_own(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run a Playwright operation on the one thread that owns Playwright objects."""
+        self._ensure_worker()
+        event = threading.Event()
+        holder: dict[str, Any] = {}
+        self._worker_queue.put((fn, args, kwargs, event, holder))
+        event.wait()
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result")
 
     # --- own browser (Playwright, hidden by default) --------------------
     def _pick_channel(self) -> str:
@@ -333,9 +392,15 @@ class BrowserTool(Tool):
     def release_browser(self) -> None:
         """Close our own browser (freeing its profile lock) but keep the tool reusable."""
         try:
-            self._reset()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._submit_own(self._reset)
+            else:
+                self._reset()
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                self._reset()
+            except Exception:  # noqa: BLE001
+                pass
         if self._user_used:
             bridge = self._bridge
             try:
@@ -346,7 +411,19 @@ class BrowserTool(Tool):
             self._user_used = False
 
     def close(self) -> None:
-        self._reset()
+        try:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                try:
+                    self._submit_own(self._reset)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._worker_queue.put(None)
+                self._worker_thread.join(timeout=2.0)
+                self._worker_thread = None
+            else:
+                self._reset()
+        except Exception:  # noqa: BLE001
+            pass
         if self._user_used:
             bridge = self._bridge
             try:
@@ -358,8 +435,15 @@ class BrowserTool(Tool):
         self._owned_user_tabs.clear()
 
     def cancel(self) -> None:
+        # Playwright sync objects are thread-affine: queue the reset on the owner
+        # thread instead of closing them from the cancelling thread.
         try:
-            self._reset()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                event = threading.Event()
+                holder: dict[str, Any] = {}
+                self._worker_queue.put((self._reset, (), {}, event, holder))
+            else:
+                self._reset()
         except Exception:  # noqa: BLE001
             pass
 
@@ -578,6 +662,38 @@ class BrowserTool(Tool):
         return ToolResult(text=f"Filled {selector}. Current page: {page.title()} ({page.url})")
 
     def _run_own(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
+        # Playwright's sync objects must live on one stable thread. Agent tool calls
+        # run on short-lived worker threads, so dispatch every own-browser call to
+        # the dedicated owner thread and keep the context/Playwright alive there.
+        if threading.current_thread() is self._worker_thread:
+            return self._run_own_with_retry(action, kwargs)
+        return self._submit_own(self._run_own_with_retry, action, kwargs)
+
+    def _run_own_with_retry(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
+        try:
+            return self._run_own_once(action, kwargs)
+        except Exception as exc:  # noqa: BLE001 - recover only from a dead Playwright connection
+            if not _is_playwright_connection_error(exc):
+                raise
+            first_line = str(exc).splitlines()[0][:180] if str(exc) else type(exc).__name__
+            print(
+                f"[browser] hidden browser connection lost "
+                f"({type(exc).__name__}: {first_line}); restarting and retrying {action}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._reset()
+            try:
+                return self._run_own_once(action, kwargs)
+            except Exception as second_exc:  # noqa: BLE001
+                if _is_playwright_connection_error(second_exc):
+                    raise RuntimeError(
+                        "hidden browser connection closed again after restarting: "
+                        f"{type(second_exc).__name__}: {second_exc}"
+                    ) from second_exc
+                raise
+
+    def _run_own_once(self, action: str, kwargs: dict[str, Any]) -> ToolResult:
         if action == "open":
             url = self._norm_url(kwargs.get("url"))
             page = self._ensure_page()
@@ -750,6 +866,7 @@ class BrowserTool(Tool):
         close_tabs = bool(kwargs.get("close_tabs", True))
         active_before = self._ensure_page()
         scratch = self._context.new_page()
+        self._active_page = scratch
         blocks: list[str] = []
         errors = 0
         successes = 0

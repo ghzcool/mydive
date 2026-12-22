@@ -637,3 +637,118 @@ def test_browser_own_profile_lock_falls_back_to_isolated_temp_profile(tmp_path: 
     tool.close()
     assert tool._context is None
     assert not temp_dir.exists()
+
+
+def _run_in_thread(fn):
+    import threading
+
+    holder: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            holder["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            holder["error"] = exc
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    if "error" in holder:
+        raise holder["error"]  # type: ignore[misc]
+    return holder.get("value")
+
+
+def test_own_browser_uses_one_owner_thread_across_agent_tool_threads(tmp_path: Path):
+    import threading
+
+    owner_threads: list[int] = []
+    launch_threads: list[int] = []
+
+    class TrackingPage(FakePage):
+        def goto(self, url, wait_until=None, timeout=None):
+            owner_threads.append(threading.get_ident())
+            return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+    class TrackingContext:
+        def __init__(self):
+            self.pages = [TrackingPage()]
+            self.closed = False
+            self.new_pages = 0
+
+        def new_page(self):
+            owner_threads.append(threading.get_ident())
+            self.new_pages += 1
+            page = TrackingPage()
+            self.pages.append(page)
+            return page
+
+        def close(self):
+            self.closed = True
+            self.pages = []
+
+    def fake_launch(path):
+        launch_threads.append(threading.get_ident())
+        return TrackingContext()
+
+    tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "profile", "headless": True})
+    tool._launch_persistent = fake_launch  # type: ignore[method-assign]
+    try:
+        first = _run_in_thread(lambda: tool.run(action="open", url="example.com/one"))
+        second = _run_in_thread(
+            lambda: tool.run(action="batch_text", urls=["example.com/a", "example.com/b"])
+        )
+        assert first and not first.is_error
+        assert second and not second.is_error and "errors=0" in second.text
+        # The persistent context/Playwright objects live on one dedicated owner
+        # thread even though each tool call arrives on a different short-lived thread.
+        assert len(launch_threads) == 1
+        assert len(set(owner_threads)) == 1
+        assert set(owner_threads) == set(launch_threads)
+        assert tool._context is not None and len(tool._context.pages) >= 1
+    finally:
+        tool.close()
+
+
+def test_own_batch_text_recovers_after_playwright_connection_closed(tmp_path: Path):
+    launches: list[str] = []
+    contexts: list[Any] = []
+
+    class TargetClosedError(RuntimeError):
+        pass
+
+    class FlakyContext:
+        def __init__(self):
+            self.pages = [FakePage()]
+            self.closed = False
+            self.fail_new_page = len(contexts) == 0
+
+        def new_page(self):
+            if self.fail_new_page:
+                self.fail_new_page = False
+                raise TargetClosedError("Playwright connection closed")
+            page = FakePage()
+            self.pages.append(page)
+            return page
+
+        def close(self):
+            self.closed = True
+            self.pages = []
+
+    def fake_launch(path):
+        launches.append(str(path))
+        context = FlakyContext()
+        contexts.append(context)
+        return context
+
+    tool = BrowserTool({"_root": str(tmp_path), "profile_dir": "profile", "headless": True})
+    tool._launch_persistent = fake_launch  # type: ignore[method-assign]
+    try:
+        result = tool.run(action="batch_text", urls=["example.com/a", "example.com/b"])
+        assert not result.is_error
+        assert "errors=0" in result.text and "Hello page text" in result.text
+        assert len(launches) == 2
+        assert contexts[0].closed is True and contexts[1].closed is False
+        assert tool._context is contexts[1]
+    finally:
+        tool.close()
