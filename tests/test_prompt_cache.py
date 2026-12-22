@@ -119,7 +119,7 @@ def test_compaction_keeps_full_transcript_without_char_truncation(tmp_path: Path
             return LLMResponse(content="- concise summary")
 
     llm = SummaryLLM()
-    agent = Agent(llm, ToolRegistry(), context_window_tokens=6000, compact_at_ratio=0.5, compact_keep_turns=1)
+    agent = Agent(llm, ToolRegistry(), context_window_tokens=20000, compact_at_ratio=0.5, compact_keep_turns=1)
     marker_start = "IMPORTANT_START_MARKER"
     marker_mid = "IMPORTANT_MIDDLE_MARKER"
     marker_end = "IMPORTANT_END_MARKER"

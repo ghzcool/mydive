@@ -27,6 +27,34 @@ if ((-not (Test-Path "models\piper\ru_RU-irina-medium.onnx")) -or (-not (Test-Pa
     if ($LASTEXITCODE -ne 0) { throw "Failed to download Piper voices" }
 }
 
+$runtimeStage = Join-Path $root "sdcpp"
+$runtimeFiles = @("sd-server.exe", "sd-cli.exe", "stable-diffusion.dll", "cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll")
+$missingRuntime = @($runtimeFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $runtimeStage $_)) })
+if ($missingRuntime.Count -gt 0) {
+    $runtimeCandidates = @(
+        $env:MYDIVE_SDCPP_DIR,
+        (Join-Path (Split-Path $root -Parent) "z-image-cpp\sdcpp"),
+        (Join-Path $root "z-image-cpp\sdcpp")
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "sd-server.exe")) }
+    if (-not $runtimeCandidates -or @($runtimeCandidates).Count -eq 0) {
+        throw "stable-diffusion.cpp runtime not found. Place sd-server.exe, stable-diffusion.dll and CUDA/cuBLAS DLLs in $runtimeStage or set MYDIVE_SDCPP_DIR."
+    }
+    $runtimeSrc = @($runtimeCandidates)[0]
+    Write-Host "Staging stable-diffusion.cpp runtime into $runtimeStage from $runtimeSrc ..."
+    New-Item -ItemType Directory -Path $runtimeStage -Force | Out-Null
+    foreach ($file in $runtimeFiles) {
+        $srcFile = Join-Path $runtimeSrc $file
+        if (-not (Test-Path -LiteralPath $srcFile)) { throw "Missing $file in stable-diffusion.cpp runtime: $runtimeSrc" }
+        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $runtimeStage $file) -Force
+    }
+    foreach ($extra in @("ggml.txt", "stable-diffusion.cpp.txt")) {
+        $extraFile = Join-Path $runtimeSrc $extra
+        if (Test-Path -LiteralPath $extraFile) {
+            Copy-Item -LiteralPath $extraFile -Destination (Join-Path $runtimeStage $extra) -Force
+        }
+    }
+}
+
 Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts)..."
 & uv run python scripts\build_dependency_packs.py
 if ($LASTEXITCODE -ne 0) { throw "Failed to build dependency packs" }
@@ -37,9 +65,16 @@ if (-not (Test-Path "assets\mydive.ico")) {
 }
 
 Write-Host "Building PyInstaller bundle (onedir, windowed)..."
+$distApp = Join-Path $root "dist\MyDive"
+if (Test-Path -LiteralPath $distApp) { Remove-Item -LiteralPath $distApp -Recurse -Force }
 & uv run pyinstaller --noconfirm --clean packaging\mydive.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 if (-not (Test-Path "dist\MyDive\MyDive.exe")) { throw "dist\MyDive\MyDive.exe was not produced" }
+$runtimeDest = Join-Path $root "dist\MyDive\_internal\sdcpp"
+if (Test-Path -LiteralPath $runtimeDest) { Remove-Item -LiteralPath $runtimeDest -Recurse -Force }
+New-Item -ItemType Directory -Path $runtimeDest -Force | Out-Null
+Copy-Item -Path (Join-Path $runtimeStage "*") -Destination $runtimeDest -Recurse -Force
+Write-Host "Bundled stable-diffusion.cpp runtime into $runtimeDest"
 
 $candidates = @(
     @(

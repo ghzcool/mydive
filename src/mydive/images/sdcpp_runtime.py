@@ -43,7 +43,7 @@ def _is_runtime_dir(path: Path) -> bool:
 
 
 def runtime_candidates(root: str | Path) -> list[Path]:
-    """Return candidate folders that may contain the stable-diffusion.cpp runtime."""
+    """Return bundled stable-diffusion.cpp runtime folders only (never external local paths)."""
     root_path = Path(root).expanduser()
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
@@ -57,25 +57,10 @@ def runtime_candidates(root: str | Path) -> list[Path]:
         if exe_dir is not None:
             candidates.append(exe_dir / "_internal" / "sdcpp")
             candidates.append(exe_dir / "sdcpp")
-        try:
-            from ..frozen import user_data_dir
-
-            candidates.append(user_data_dir() / "sdcpp")
-        except Exception:  # noqa: BLE001
-            pass
     candidates.extend(
         [
             root_path / "sdcpp",
             root_path / "packaging" / "sdcpp",
-            root_path / "models" / "sdcpp",
-        ]
-    )
-    # Local development checkout (C:\fun\z-image-cpp\sdcpp next to C:\fun\mydive).
-    parent = root_path.resolve().parent
-    candidates.extend(
-        [
-            parent / "z-image-cpp" / "sdcpp",
-            parent / "ai-world" / "z-image-cpp" / "sdcpp",
         ]
     )
     unique: list[Path] = []
@@ -88,29 +73,19 @@ def runtime_candidates(root: str | Path) -> list[Path]:
     return unique
 
 
-def find_runtime_dir(root: str | Path, explicit: str = "") -> Path | None:
-    """Resolve the stable-diffusion.cpp runtime folder (explicit path wins)."""
+def find_runtime_dir(root: str | Path) -> Path | None:
+    """Resolve the bundled stable-diffusion.cpp runtime folder."""
     root_path = Path(root).expanduser()
-    raw = str(explicit or "").strip()
-    if raw and raw.lower() not in {"auto", "bundled"}:
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = root_path / path
-        if _is_runtime_dir(path):
-            return path
-        if _is_runtime_dir(path / "sdcpp"):
-            return path / "sdcpp"
-        return None
     for candidate in runtime_candidates(root_path):
         if _is_runtime_dir(candidate):
             return candidate
     return None
 
 
-def sdcpp_runtime_status(root: str | Path, explicit: str = "") -> dict[str, Any]:
-    """Report whether the local stable-diffusion.cpp runtime is available."""
+def sdcpp_runtime_status(root: str | Path) -> dict[str, Any]:
+    """Report whether the bundled stable-diffusion.cpp runtime is available."""
     root_path = Path(root).expanduser()
-    runtime_dir = find_runtime_dir(root_path, explicit)
+    runtime_dir = find_runtime_dir(root_path)
     if runtime_dir is not None:
         return {
             "runtime": "sdcpp",
@@ -119,18 +94,8 @@ def sdcpp_runtime_status(root: str | Path, explicit: str = "") -> dict[str, Any]
             "runtime_dir": str(runtime_dir),
             "install_hint": "",
         }
-    raw = str(explicit or "").strip()
-    candidates: list[Path] = []
-    if raw and raw.lower() not in {"auto", "bundled"}:
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = root_path / path
-        candidates.append(path)
-        candidates.append(path / "sdcpp")
-    else:
-        candidates.extend(runtime_candidates(root_path))
     missing = list(RUNTIME_FILES)
-    for candidate in candidates:
+    for candidate in runtime_candidates(root_path):
         if candidate.is_dir():
             found = [name for name in RUNTIME_FILES if not (candidate / name).is_file()]
             if len(found) < len(missing):
@@ -141,9 +106,9 @@ def sdcpp_runtime_status(root: str | Path, explicit: str = "") -> dict[str, Any]
         "missing": missing,
         "runtime_dir": "",
         "install_hint": (
-            "Update MyDive resources to download the stable-diffusion.cpp runtime, "
-            "or set images.zimage.runtime_dir to a folder containing sd-server.exe, "
-            "stable-diffusion.dll and the CUDA/cuBLAS DLLs."
+            "Reinstall or update MyDive: the stable-diffusion.cpp runtime is bundled "
+            "in the application distribution (sd-server.exe, stable-diffusion.dll, "
+            "CUDA/cuBLAS DLLs)."
         ),
     }
 
@@ -203,7 +168,6 @@ class SdCppBackend(LocalImageBackend):
         self.models_dir = Path(models_dir)
         root_value = root if root is not None else self.options.get("_root", ".")
         self.root = Path(str(root_value)).expanduser()
-        self.requested_runtime_dir = str(self.options.get("runtime_dir", "") or "").strip()
         self.sampling_method = str(
             self.options.get("sampling_method", "res_multistep") or "res_multistep"
         )
@@ -248,7 +212,7 @@ class SdCppBackend(LocalImageBackend):
 
     # --- runtime discovery / status -----------------------------------
     def _runtime_dir(self) -> Path | None:
-        return find_runtime_dir(self.root, self.requested_runtime_dir)
+        return find_runtime_dir(self.root)
 
     def runtime_available(self) -> bool:
         return self._runtime_dir() is not None
@@ -262,7 +226,7 @@ class SdCppBackend(LocalImageBackend):
         }
 
     def dependency_status(self) -> dict[str, Any]:
-        info = sdcpp_runtime_status(self.root, self.requested_runtime_dir)
+        info = sdcpp_runtime_status(self.root)
         info["base_url"] = self._base_url
         info["port"] = self._port
         info["error"] = self._last_error if not info.get("available") else ""
@@ -271,10 +235,10 @@ class SdCppBackend(LocalImageBackend):
     def ensure_dependencies(self) -> None:
         runtime_dir = self._runtime_dir()
         if runtime_dir is None:
-            info = sdcpp_runtime_status(self.root, self.requested_runtime_dir)
+            info = sdcpp_runtime_status(self.root)
             missing = ", ".join(str(name) for name in info.get("missing", []))
             raise RuntimeError(
-                "Local Z-Image stable-diffusion.cpp runtime was not found "
+                "Bundled local Z-Image stable-diffusion.cpp runtime was not found "
                 f"(missing: {missing or 'sd-server.exe'}). "
                 + str(info.get("install_hint", ""))
             )

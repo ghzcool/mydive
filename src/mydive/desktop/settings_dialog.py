@@ -1047,8 +1047,7 @@ class SettingsDialog(QDialog):
                     "загружается в память по команде load или при генерации и выгружается командой unload. "
                     "Модели не входят в установщик: выбранный профиль скачивается с Hugging Face в общую "
                     "папку models (кнопкой или автоматически при первой генерации). Runtime stable-diffusion.cpp "
-                    "скачивается автоматически с ресурсами MyDive; при необходимости путь можно задать в "
-                    "images.zimage.runtime_dir.",
+                    "входит в поставку MyDive и запускается из комплекта программы.",
                     page,
                 )
                 note.setWordWrap(True)
@@ -1163,8 +1162,7 @@ class SettingsDialog(QDialog):
             missing = ", ".join(str(name) for name in runtime.get("missing", []) or [])
             label.setText(
                 tr(
-                    "Runtime stable-diffusion.cpp не найден: {}. Обновите ресурсы MyDive "
-                    "или укажите images.zimage.runtime_dir."
+                    "Runtime stable-diffusion.cpp не найден: {}. Переустановите или обновите MyDive."
                 ).format(missing or "sd-server.exe")
             )
             label.setStyleSheet("color: #c62828;")
@@ -1179,8 +1177,7 @@ class SettingsDialog(QDialog):
         profile = str(combo.currentData() or "q4_k_s")
         runtime: dict[str, Any] = {"available": False, "missing": ["sdcpp"]}
         try:
-            runtime_dir_cfg = str(self.cfg.get("images.zimage.runtime_dir", "") or "")
-            runtime = zimage_runtime_status(self.cfg.root, runtime_dir_cfg)
+            runtime = zimage_runtime_status(self.cfg.root)
             self._update_zimage_runtime_status(runtime)
             models_path = self._image_models_path(self._text_of(models_edit))
             state = zimage_download_state(models_path, profile)

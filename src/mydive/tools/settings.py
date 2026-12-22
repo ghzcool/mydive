@@ -214,7 +214,6 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "images.zimage.model_profile": _zimage_profile,
     "images.zimage.models_dir": _nonempty_str,
     "images.zimage.backend": _enum("auto", "sdcpp", "diffusers"),
-    "images.zimage.runtime_dir": _string,
     "images.zimage.server_port": _int_range(0, 65535),
     "images.zimage.server_start_timeout_s": _float_range(5.0, 3600.0),
     "images.zimage.generation_timeout_s": _float_range(5.0, 3600.0),
@@ -347,7 +346,6 @@ class SettingsTool(Tool):
         "images.active (zimage|openrouter, default image generation module); images.zimage.model_profile "
         "(q3_k_s|q4_k_s|q4_k_m, which Z-Image model files to download); images.zimage.models_dir; "
         "images.zimage.backend (auto|sdcpp|diffusers; default auto uses the fast local stable-diffusion.cpp runtime); "
-        "images.zimage.runtime_dir (sd-server.exe folder; empty = bundled/resources runtime); "
         "images.zimage.server_port (0 = free port); images.zimage.server_start_timeout_s; images.zimage.generation_timeout_s; "
         "images.zimage.sampling_method; images.zimage.scheduler; images.zimage.rng; images.zimage.sampler_rng; images.zimage.threads; "
         "images.zimage.device (auto|cuda|cuda:N|cpu, diffusers backend); images.zimage.dtype (auto|bfloat16|float16|float32); "
@@ -483,7 +481,6 @@ class SettingsTool(Tool):
                 "zimage.model_profile": cfg.get("images.zimage.model_profile", "q4_k_s"),
                 "zimage.models_dir": cfg.get("images.zimage.models_dir", "models"),
                 "zimage.backend": cfg.get("images.zimage.backend", "auto"),
-                "zimage.runtime_dir": cfg.get("images.zimage.runtime_dir", ""),
                 "zimage.server_port": cfg.get("images.zimage.server_port", 0),
                 "zimage.server_start_timeout_s": cfg.get("images.zimage.server_start_timeout_s", 180),
                 "zimage.generation_timeout_s": cfg.get("images.zimage.generation_timeout_s", 600),

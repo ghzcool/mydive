@@ -55,6 +55,9 @@ def parse_manifest(manifest: dict[str, Any]) -> tuple[str, str, list[ResourceFil
         if not isinstance(item, dict):
             continue
         rel = _safe_relative(str(item.get("path", "")))
+        # The stable-diffusion.cpp runtime is bundled in the app distribution.
+        if rel == "sdcpp" or rel.startswith("sdcpp/"):
+            continue
         asset = str(item.get("asset") or asset_name_for_path(rel))
         files.append(
             ResourceFile(
@@ -238,7 +241,7 @@ def sync_resources(
 def local_resource_paths(root: str | Path) -> list[str]:
     """List files currently present under models/ (for publishing a manifest)."""
     root = Path(root)
-    prefixes = ("models/vosk-model-small-ru-0.22", "models/piper", "sdcpp")
+    prefixes = ("models/vosk-model-small-ru-0.22", "models/piper")
     paths: list[str] = []
     for prefix in prefixes:
         base = root / prefix

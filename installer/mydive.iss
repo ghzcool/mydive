@@ -81,6 +81,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 ; in _internal mixes CRT versions and crashes bundled native tools (sd-cli/sd-server).
 Type: files; Name: "{app}\msvcp140.dll"
 Type: filesandordirs; Name: "{app}\_internal\sdcpp"
+Type: filesandordirs; Name: "{localappdata}\MyDive\sdcpp"
 Type: files; Name: "{app}\_internal\msvcp140.dll"
 Type: files; Name: "{app}\_internal\msvcp140_1.dll"
 Type: files; Name: "{app}\_internal\msvcp140_2.dll"

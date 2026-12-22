@@ -134,7 +134,7 @@ def test_context_compaction_summarizes_and_reinjects_memory(tmp_path: Path):
         llm,
         ToolRegistry(),
         memory_store=store,
-        context_window_tokens=6000,
+        context_window_tokens=10000,
         compact_at_ratio=0.5,
         compact_keep_turns=2,
         on_context=contexts.append,
@@ -201,6 +201,65 @@ def test_context_compaction_survives_summary_failure(tmp_path: Path):
     assert agent.wait_for_idle_compaction(5.0)
     assert "Automatic summary unavailable" in agent._compacted_summary
     assert agent.messages[1]["content"] == "new question"
+
+
+def test_hard_context_limit_pauses_compacts_and_continues_mid_task():
+    from mydive.tools.base import Tool, ToolResult
+
+    class BigTool(Tool):
+        name = "big"
+        description = "Return a large result"
+        parameters = {"type": "object", "properties": {}}
+
+        def run(self, **kwargs: Any) -> ToolResult:
+            return ToolResult(text="x" * 23000)
+
+    class HardLimitLLM(LLMClient):
+        def __init__(self):
+            self.calls: list[list[dict]] = []
+            self.saw_summary = 0
+
+        def complete(self, messages, tools=None, session_id=None):
+            snapshot = [dict(m) for m in messages]
+            self.calls.append(snapshot)
+            last_text = str(messages[-1].get("content") or "")
+            if "Compress the conversation above" in last_text:
+                self.saw_summary += 1
+                return LLMResponse(content="- compacted task state with tool result")
+            if "Continue the current task" in last_text:
+                return LLMResponse(content="continued and finished")
+            if not any(m.get("role") == "tool" for m in messages):
+                return LLMResponse(
+                    tool_calls=[ToolCall(id="big-1", name="big", arguments={})]
+                )
+            return LLMResponse(content="continued and finished")
+
+    registry = ToolRegistry()
+    registry.register(BigTool())
+    llm = HardLimitLLM()
+    compactions: list[str] = []
+    agent = Agent(
+        llm,
+        registry,
+        context_window_tokens=6000,
+        compact_at_ratio=0.99,
+        compact_keep_turns=1,
+        on_compaction=compactions.append,
+    )
+    assert agent.run("do a big task") == "continued and finished"
+    # Call 0 starts the task (tool call), call 1 is the synchronous mid-task
+    # summary triggered at 95%, call 2 continues the same task after compaction.
+    assert len(llm.calls) == 3 and llm.saw_summary == 1
+    assert "Compress the conversation above" not in str(llm.calls[0][-1].get("content") or "")
+    assert "Compress the conversation above" in str(llm.calls[1][-1].get("content") or "")
+    assert llm.calls[1][-1]["role"] == "user"
+    continuation = str(llm.calls[2][-1].get("content") or "")
+    assert "Continue the current task" in continuation
+    system = str(llm.calls[2][0].get("content") or "")
+    assert "compacted task state with tool result" in system
+    assert not any("x" * 1000 in str(m.get("content") or "") for m in agent.messages[1:])
+    assert compactions and "Context compacted" in compactions[0]
+    assert agent.last_context_tokens < int(6000 * 0.95)
 
 
 def test_threshold_compaction_waits_until_active_task_finishes():

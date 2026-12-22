@@ -193,8 +193,7 @@ max_pixels = 262144            # max total pixels (512x512) per image; other asp
 [images.zimage]
 model_profile = "q4_k_s"       # q3_k_s (~6.0 GB) | q4_k_s (recommended ~7.4 GB) | q4_k_m (~7.8 GB)
 models_dir = "models"          # downloaded on demand from Hugging Face into the main models folder (same as Vosk/Piper/Whisper)
-backend = "auto"               # auto (local stable-diffusion.cpp runtime, else optional diffusers) | sdcpp | diffusers
-runtime_dir = ""               # folder with sd-server.exe/stable-diffusion.dll; empty = bundled/resources runtime
+backend = "auto"               # auto (bundled stable-diffusion.cpp runtime, else optional diffusers) | sdcpp | diffusers
 server_port = 0                # local sd-server port (0 = free port)
 server_start_timeout_s = 180   # wait for sd-server model load
 sampling_method = "res_multistep"

@@ -194,8 +194,7 @@ def run_selfcheck() -> int:
         from .images.sdcpp_runtime import SdCppBackend, sdcpp_runtime_status
 
         smoke_cfg = Config.load(cfg_path) if cfg_path.is_file() else Config.load()
-        runtime_dir_cfg = str(smoke_cfg.get("images.zimage.runtime_dir", "") or "")
-        runtime_info = sdcpp_runtime_status(data_dir, runtime_dir_cfg)
+        runtime_info = sdcpp_runtime_status(data_dir)
         if runtime_info["available"]:
             checks["imagegen_runtime"] = (
                 f"ok (stable-diffusion.cpp: {runtime_info['runtime_dir']})"

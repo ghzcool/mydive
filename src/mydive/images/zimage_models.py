@@ -16,10 +16,24 @@ from typing import Any
 
 DEFAULT_ZIMAGE_PROFILE = "q4_k_s"
 
+# Pinned Hugging Face revisions (verified against the repository LFS metadata):
+# download URLs stay immutable even if the upstream repositories change.
+ZIMAGE_HF_REVISIONS: dict[str, str] = {
+    "jayn7/Z-Image-Turbo-GGUF": "6e2dff8e3abd78051c1211fb5833a03818a2f3cc",
+    "unsloth/Qwen3-4B-Instruct-2507-GGUF": "a06e946bb6b655725eafa393f4a9745d460374c9",
+    "Comfy-Org/Z-Image-Turbo": "6fc90a3b1b653e935a0d175e260736de25b84df5",
+}
+
+
+def _hf_url(repo: str, filename: str) -> str:
+    revision = ZIMAGE_HF_REVISIONS[repo]
+    return f"https://huggingface.co/{repo}/resolve/{revision}/{filename}"
+
+
 _VAE = {
     "key": "vae",
     "filename": "ae.safetensors",
-    "url": "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/vae/ae.safetensors",
+    "url": _hf_url("Comfy-Org/Z-Image-Turbo", "split_files/vae/ae.safetensors"),
     "size": 335304388,
     "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
 }
@@ -29,7 +43,7 @@ def _component(key: str, repo: str, filename: str, size: int, sha256: str) -> di
     return {
         "key": key,
         "filename": filename,
-        "url": f"https://huggingface.co/{repo}/resolve/main/{filename}",
+        "url": _hf_url(repo, filename),
         "size": int(size),
         "sha256": sha256,
     }

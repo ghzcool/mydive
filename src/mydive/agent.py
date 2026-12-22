@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 # Individual tools have their own smaller budgets; this is the last line of
 # defense against one giant result (dumps, giant JSON, recursive search, etc.).
 MAX_TOOL_RESULT_CHARS = 24000
+# Hard in-task safety limit: at this share of the context window an active
+# task pauses for synchronous compaction before the next LLM/tool step.
+HARD_COMPACT_RATIO = 0.95
 _SEARCH_EMPTY_RE = re.compile(r"(?m)^Results:\s*0\b")
 _SEARCH_EMPTY_HINT = (
     "Hint: two consecutive search_files calls returned no matches. Change approach "
@@ -297,6 +300,7 @@ class Agent:
         self._state_epoch = 0
         self._active_runs = 0
         self._pending_compaction = False
+        self._hard_compaction_blocked = False
         self._idle_compaction_thread: threading.Thread | None = None
         self._closed = False
         self._inbox: list[tuple[bool, str]] = []
@@ -724,11 +728,62 @@ class Agent:
             self._pending_compaction = True
         return tokens
 
+    def _hard_compaction_threshold(self) -> int:
+        return max(1, int(self.context_window_tokens * HARD_COMPACT_RATIO))
+
+    def _enforce_hard_context_limit(self, step_number: int = 0) -> bool:
+        """Pause an active task at 95% context, compact synchronously, then continue."""
+        tokens = self._update_context_usage()
+        threshold = self._hard_compaction_threshold()
+        if tokens < threshold:
+            self._hard_compaction_blocked = False
+            return False
+        if self._hard_compaction_blocked:
+            return False
+        try:
+            tools = self.registry.schemas()
+        except Exception:  # noqa: BLE001
+            tools = []
+        base_tokens = estimate_context_tokens(self.messages[:1], tools)
+        if base_tokens >= threshold:
+            # System prompt + tool schemas alone exceed the hard limit; message
+            # compaction cannot bring the request below it, so avoid looping.
+            self._hard_compaction_blocked = True
+            return False
+        self._pending_compaction = True
+        self._emit_progress(step_number, self.max_steps, phase="compacting")
+        print(
+            f"[context] context reached {tokens}/{self.context_window_tokens} tokens "
+            f"(>= {int(HARD_COMPACT_RATIO * 100)}%); pausing task for compaction",
+            flush=True,
+        )
+        plan = self._plan_compaction(force=True, keep_turns=0)
+        if plan is None:
+            self._hard_compaction_blocked = True
+            return False
+        summary = self._summarize_compaction(plan)
+        self._apply_compaction(plan, summary)
+        continuation = (
+            "[MyDive context compacted at the 95% safety limit. The conversation so far, "
+            "including the current task and its tool results, was summarized above in the "
+            "system prompt. Continue the current task from where it left off without "
+            "restarting completed steps.]"
+        )
+        self.messages.append({"role": "user", "content": continuation})
+        new_tokens = self._note_context_usage()
+        if new_tokens >= threshold:
+            self._hard_compaction_blocked = True
+        return True
+
     def _bump_state_epoch(self) -> None:
         with self._state_lock:
             self._state_epoch += 1
 
-    def _plan_compaction(self, force: bool = False) -> dict[str, Any] | None:
+    def _plan_compaction(
+        self,
+        force: bool = False,
+        keep_turns: int | None = None,
+    ) -> dict[str, Any] | None:
         """Build a compaction plan (snapshot + summary request) without calling the LLM."""
         starts = [
             i
@@ -736,7 +791,7 @@ class Agent:
             if self.messages[i].get("role") == "user"
             and isinstance(self.messages[i].get("content"), str)
         ]
-        keep_turns = max(0, self.compact_keep_turns)
+        keep_turns = max(0, self.compact_keep_turns if keep_turns is None else keep_turns)
         if not starts:
             split = len(self.messages)
         elif keep_turns == 0:
@@ -1068,6 +1123,7 @@ class Agent:
     def _run_impl(self, user_text: str) -> str:
         self.last_answer_silent = False
         self._reset_silence_tool()
+        self._hard_compaction_blocked = False
         self._clear_control()
         self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_text})
@@ -1083,9 +1139,10 @@ class Agent:
             self._emit_progress(step_number, self.max_steps, phase="thinking")
             self._drain_inbox()
             self._refresh_system_prompt()
-            # Defer automatic compaction until the task finishes: compacting in the
-            # middle of an active task adds a summary LLM call and slows work down.
+            # Below 95% threshold compaction stays deferred until the task finishes;
+            # at/above 95% pause now, compact synchronously and continue this task.
             self._note_context_usage()
+            self._enforce_hard_context_limit(step_number)
             response, status = self._run_interruptible(
                 lambda: self.llm.complete(
                     self.messages,

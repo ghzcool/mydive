@@ -24,6 +24,8 @@ from mydive.images.sdcpp_runtime import (
 from mydive.images.zimage import ZImageClient
 from mydive.images.zimage_models import component_paths
 
+ROOT_SRC = Path(__file__).resolve().parents[1]
+
 
 def _png_bytes(width: int = 32, height: int = 24, color: str = "red") -> bytes:
     buffer = io.BytesIO()
@@ -61,12 +63,13 @@ def test_sdcpp_runtime_discovery_and_status(tmp_path: Path):
     assert "sd-server.exe" in missing["missing"]
     assert find_runtime_dir(missing_root) is None
 
-    # Explicit path wins and never falls back to auto-detection when invalid.
-    explicit = tmp_path / "custom" / "sdcpp"
-    _write_runtime(explicit)
-    assert find_runtime_dir(root, str(tmp_path / "custom")) == explicit
-    assert find_runtime_dir(root, str(tmp_path / "nope")) is None
-    assert sdcpp_runtime_status(root, str(tmp_path / "nope"))["available"] is False
+    # External/local sibling folders are never searched at runtime: the runtime
+    # must be bundled in the application distribution (root/sdcpp in dev/tests).
+    external_root = tmp_path / "external-root"
+    external_root.mkdir()
+    _write_runtime(tmp_path / "z-image-cpp" / "sdcpp")
+    assert find_runtime_dir(external_root) is None
+    assert sdcpp_runtime_status(external_root)["available"] is False
 
 
 def test_sdcpp_readiness_probe_order(monkeypatch):
@@ -221,7 +224,7 @@ def test_sdcpp_backend_missing_runtime_and_model_files(tmp_path: Path):
         backend.load()
 
 
-def test_resources_manifest_includes_sdcpp(tmp_path: Path):
+def test_resources_manifest_skips_legacy_sdcpp_entries():
     manifest = {
         "version": "test",
         "base_url": "https://example.invalid/",
@@ -234,7 +237,35 @@ def test_resources_manifest_includes_sdcpp(tmp_path: Path):
     }
     _version, _base, files = parse_manifest(manifest)
     paths = [item.path for item in files]
-    assert "sdcpp/sd-server.exe" in paths and "sdcpp/stable-diffusion.dll" in paths
+    assert "sdcpp/sd-server.exe" not in paths and "sdcpp/stable-diffusion.dll" not in paths
+    assert "models/vosk-model-small-ru-0.22/file" in paths
+    assert "deps/playwright.zip" in paths
+
+
+def test_distribution_bundles_sdcpp_runtime():
+    builder = (ROOT_SRC / "scripts" / "build_installer.ps1").read_text(encoding="utf-8")
+    assert "runtimeStage = Join-Path $root \"sdcpp\"" in builder
+    assert "MYDIVE_SDCPP_DIR" in builder
+    assert "sd-server.exe" in builder and "stable-diffusion.dll" in builder
+    assert "dist\\MyDive\\_internal\\sdcpp" in builder
+    assert "Copy-Item -Path (Join-Path $runtimeStage" in builder
+    spec = (ROOT_SRC / "packaging" / "mydive.spec").read_text(encoding="utf-8")
+    assert '(str(runtime_dir), "sdcpp")' not in spec
+
+
+def test_zimage_model_catalog_urls_are_pinned_to_verified_hf_revisions():
+    from mydive.images import zimage_models as zm
+
+    assert len(zm.ZIMAGE_HF_REVISIONS) == 3
+    for repo, revision in zm.ZIMAGE_HF_REVISIONS.items():
+        assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+        assert repo in {"jayn7/Z-Image-Turbo-GGUF", "unsloth/Qwen3-4B-Instruct-2507-GGUF", "Comfy-Org/Z-Image-Turbo"}
+    for profile in zm.ZIMAGE_PROFILES.values():
+        for item in profile["components"]:
+            repo = item["url"].split("https://huggingface.co/", 1)[1].split("/resolve/", 1)[0]
+            revision = item["url"].split("/resolve/", 1)[1].split("/", 1)[0]
+            assert revision == zm.ZIMAGE_HF_REVISIONS[repo]
+            assert len(item["sha256"]) == 64 and int(item["size"]) > 0
 
 
 def test_zimage_auto_prefers_sdcpp_runtime_when_present(tmp_path: Path, monkeypatch):

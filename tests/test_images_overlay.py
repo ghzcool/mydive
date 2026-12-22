@@ -1345,7 +1345,7 @@ def test_settings_dialog_zimage_runtime_status(qapp, tmp_path: Path, monkeypatch
     monkeypatch.setattr(
         settings_mod,
         "zimage_runtime_status",
-        lambda root, explicit="": dict(runtime_info),
+        lambda root: dict(runtime_info),
     )
 
     dialog = settings_mod.SettingsDialog(Config.load(config_path), config_path)
@@ -1361,7 +1361,7 @@ def test_settings_dialog_zimage_runtime_status(qapp, tmp_path: Path, monkeypatch
             {
                 "available": True,
                 "missing": [],
-                "runtime_dir": r"C:\\Users\\Dev\\AppData\\Local\\MyDive\\sdcpp",
+                "runtime_dir": r"C:\\Programs\\MyDive\\_internal\\sdcpp",
             }
         )
         dialog._update_zimage_status()
