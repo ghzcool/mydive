@@ -7,8 +7,13 @@ import android.os.SystemClock;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.TreeMap;
 
-/** Plays WAV speech chunks sequentially from the desktop, stoppable on cancel/new utterance. */
+/**
+ * Plays WAV speech chunks sequentially from the desktop, stoppable on cancel/new
+ * utterance, and keeps the latest spoken answer chunks cached for local "replay".
+ */
 public final class SpeechPlayer {
     private final Object lock = new Object();
     private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
@@ -17,41 +22,157 @@ public final class SpeechPlayer {
     private AudioTrack activeTrack;
     private final Thread worker;
 
+    private final TreeMap<Integer, byte[]> currentChunks = new TreeMap<>();
+    private String currentUtteranceId = "";
+    private String mutedUtteranceId = "";
+    private final ArrayList<byte[]> lastReplayChunks = new ArrayList<>();
+
     public SpeechPlayer() {
         worker = new Thread(this::workerLoop, "mydive-speech-player");
         worker.setDaemon(true);
         worker.start();
     }
 
-    public void enqueue(byte[] wav) {
-        if (wav == null || wav.length < 44) {
-            return;
-        }
+    /** Begin a new desktop speech utterance: stop the previous playback and reset collection. */
+    public void beginUtterance(String utteranceId) {
+        String uid = utteranceId == null ? "" : utteranceId;
+        AudioTrack track;
         synchronized (lock) {
             if (!running) {
                 return;
             }
-            queue.addLast(wav);
-            lock.notifyAll();
+            generation++;
+            queue.clear();
+            track = activeTrack;
+            activeTrack = null;
+            mutedUtteranceId = "";
+            if (uid.isEmpty() || !uid.equals(currentUtteranceId)) {
+                currentUtteranceId = uid;
+                currentChunks.clear();
+                lastReplayChunks.clear();
+            }
+        }
+        stopTrack(track);
+    }
+
+    /** Queue one WAV chunk for immediate sequential playback and remember it for replay. */
+    public void enqueue(String utteranceId, int chunkIndex, byte[] wav) {
+        if (wav == null || wav.length < 44) {
+            return;
+        }
+        String uid = utteranceId == null ? "" : utteranceId;
+        AudioTrack oldTrack = null;
+        synchronized (lock) {
+            if (!running) {
+                return;
+            }
+            if (!uid.isEmpty()) {
+                if (currentUtteranceId.isEmpty()) {
+                    currentUtteranceId = uid;
+                } else if (!uid.equals(currentUtteranceId)) {
+                    // Audio arrived without a preceding start event: treat it as a new utterance.
+                    generation++;
+                    queue.clear();
+                    oldTrack = activeTrack;
+                    activeTrack = null;
+                    mutedUtteranceId = "";
+                    currentUtteranceId = uid;
+                    currentChunks.clear();
+                }
+                if (!currentChunks.containsKey(chunkIndex)) {
+                    currentChunks.put(chunkIndex, wav);
+                }
+            }
+            boolean muted = !uid.isEmpty() && uid.equals(mutedUtteranceId);
+            if (!muted) {
+                queue.addLast(wav);
+                lock.notifyAll();
+            }
+        }
+        if (oldTrack != null) {
+            stopTrack(oldTrack);
         }
     }
 
-    public void clear() {
+    /** Mark the desktop utterance finished and publish its collected chunks as replayable. */
+    public void endUtterance(String utteranceId) {
+        String uid = utteranceId == null ? "" : utteranceId;
+        synchronized (lock) {
+            if (!running) {
+                return;
+            }
+            if (!uid.isEmpty() && !currentUtteranceId.isEmpty() && !uid.equals(currentUtteranceId)) {
+                return;
+            }
+            if (!currentChunks.isEmpty()) {
+                lastReplayChunks.clear();
+                lastReplayChunks.addAll(currentChunks.values());
+            }
+        }
+    }
+
+    /** Stop current playback and ignore the remainder of the active utterance, keeping replay cache. */
+    public void stopPlayback() {
         AudioTrack track;
         synchronized (lock) {
             generation++;
             queue.clear();
             track = activeTrack;
+            activeTrack = null;
+            if (!currentUtteranceId.isEmpty()) {
+                mutedUtteranceId = currentUtteranceId;
+            }
         }
         stopTrack(track);
     }
 
-    public void shutdown() {
-        running = false;
-        clear();
+    /** Backwards-compatible alias used by older callers; keeps replay cache. */
+    public void clear() {
+        stopPlayback();
+    }
+
+    public boolean hasReplayAudio() {
         synchronized (lock) {
+            return !lastReplayChunks.isEmpty();
+        }
+    }
+
+    /** Replay the latest complete spoken answer from the phone's local WAV cache. */
+    public boolean replayLast() {
+        AudioTrack track;
+        synchronized (lock) {
+            if (!running || lastReplayChunks.isEmpty()) {
+                return false;
+            }
+            generation++;
+            queue.clear();
+            track = activeTrack;
+            activeTrack = null;
+            mutedUtteranceId = "";
+            for (byte[] chunk : lastReplayChunks) {
+                queue.addLast(chunk);
+            }
             lock.notifyAll();
         }
+        stopTrack(track);
+        return true;
+    }
+
+    public void shutdown() {
+        AudioTrack track;
+        synchronized (lock) {
+            running = false;
+            generation++;
+            queue.clear();
+            track = activeTrack;
+            activeTrack = null;
+            currentChunks.clear();
+            lastReplayChunks.clear();
+            currentUtteranceId = "";
+            mutedUtteranceId = "";
+            lock.notifyAll();
+        }
+        stopTrack(track);
         try {
             worker.join(500);
         } catch (InterruptedException ignored) {
@@ -126,6 +247,10 @@ public final class SpeechPlayer {
                 return;
             }
             synchronized (lock) {
+                if (!running || generation != gen) {
+                    stopTrack(track);
+                    return;
+                }
                 activeTrack = track;
             }
             track.play();

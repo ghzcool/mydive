@@ -4,11 +4,11 @@ The Android companion app (`android/`, package `com.mydive.companion`, Java, min
 
 ## Current features
 
-- Shows the same live information as the desktop indicator: connection state, main state label/detail, action counter badge, wait progress, context fill/usage, active color-coded child sessions, last transcript and last answer.
-- Push-to-talk voice input: press and hold «Держать для голоса», release to send a 16 kHz mono 16-bit PCM WAV recording (`op="voice"`). The desktop transcribes it with the active STT module and queues the text as a normal user command; no phone wake word is required. A clip shorter than ~0.2 s is ignored.
-- Text command input (`op="command"`), Stop/Cancel (`cancel`), Pause/Resume (`toggle_pause`), Compact context (`compact_context`), Clear context (`clear_context`, confirmed), and Unpair.
-- Plays the computer's spoken answers on the phone: desktop speech emits `speech` (`start`/`end`/`stop`) and `audio` events containing base64url WAV chunks; the phone plays them sequentially and stops on the desktop stop event.
-- Pairing by QR code scan or pasted `mydive://pair?...` URI. The profile (desktop URL, name, pairing key) is stored locally encrypted with an Android Keystore-backed AES key (`SecureStore`).
+- **Main screen (redesigned in the desktop MyDive indicator style):** header with connected computer name/status, a pulsing colored child-session dots row (`ChildDotsView`; tap opens the child-sessions screen) above a custom `IndicatorView` pill (dark rounded card, pulsing state dot, state label/detail, right-side actions badge, bottom wait-progress/session-context bar), a large round push-to-talk «Говорить» button, the latest request text and latest answer text. The answer card has «Стоп» (stops phone playback of the current streamed answer without cancelling the desktop task) and «Повторить» (replays the latest complete spoken answer from the phone's local WAV cache; disabled until audio is received).
+- **Separate screens via bottom navigation / back button:** «Журнал» shows a local session journal built from received snapshot/events (request, answer, notification, error and context/compaction entries with timestamps, up to 200 entries, local «Очистить»); «Сессии» lists active child sessions with activity color, name, role, current activity and context percentage; «Ещё» contains session context fill/usage (`context_text`/`context_progress`/`context_usage`), pause/resume (`toggle_pause`), «Остановить задачу» (`cancel`, also stops playback), compact context (`compact_context`), clear context (`clear_context`, confirmed) and Unpair.
+- Push-to-talk voice input: press and hold the round «Говорить» button (turns green «Говорите…» while recording), release to send a 16 kHz mono 16-bit PCM WAV recording (`op="voice"`). The desktop transcribes it with the active STT module and queues the text as a normal user command; no phone wake word is required. A clip shorter than ~0.2 s is ignored. Typed text input (`op="command"`) stays on the main screen.
+- Plays the computer's spoken answers on the phone: desktop speech emits `speech` (`start`/`end`/`stop`) and `audio` events containing base64url WAV chunks; `SpeechPlayer` plays them sequentially and stops on the desktop stop event or the answer «Стоп» button. `beginUtterance`/`enqueue`/`endUtterance` collect the latest utterance chunks and `replayLast`/`hasReplayAudio` power the local «Повторить» button.
+- Pairing by QR code scan or pasted `mydive://pair?...` URI. The profile (desktop URL, name, pairing key) is stored locally encrypted with an Android Keystore-backed AES key (`SecureStore`). The desktop server/API/protocol is unchanged: the redesign uses the existing snapshot/events and RPC operations only.
 
 ## Desktop integration
 
@@ -56,11 +56,12 @@ cd android
 .\gradlew.bat assembleDebug
 ```
 
-Output: `android\app\build\outputs\apk\debug\app-debug.apk`. For distribution copy it to `dist\companion\MyDiveCompanion-<version>.apk` (gitignored build artifact). The app version is in `android\app\build.gradle`.
+Output: `android\app\build\outputs\apk\debug\app-debug.apk`. For distribution copy it to `dist\companion\MyDiveCompanion-<version>.apk` (gitignored build artifact). The app version is in `android\app\build.gradle` (current `0.4.0`, `versionCode 4`).
 
 ## Tests
 
 - `tests/test_companion.py` covers AES-GCM/HKDF envelopes, tamper/direction/expiry/replay rejection, pairing URI/QR validation, hub snapshot/dedup/long-poll/reset, encrypted RPC server and callbacks (commands, voice WAV validation/transcription, cancel/pause/resume/context), key rotation, invalid URL/disabled service, reload, tunnel URL parsing, voice speech-event streaming, remote transcription, pairing dialog QR/rotation, and selfcheck module availability.
+- `tests/test_companion_android_ui.py` checks the Android redesign sources (custom `IndicatorView`/`ChildDotsView`, big round talk button, replay/stop buttons, separate journal/children/more screens, local journal and `SpeechPlayer` replay support).
 - Android Java crypto/wire format mirrors `companion/crypto.py` and `pairing.py`; the protocol version is `1`.
 
 ## Change plan

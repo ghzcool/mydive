@@ -2,9 +2,12 @@ package com.mydive.companion;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -12,6 +15,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -25,11 +29,17 @@ import androidx.lifecycle.Lifecycle;
 import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 
 public final class MainActivity extends AppCompatActivity implements CompanionClient.Listener {
     private static final int MIN_VOICE_PCM_BYTES = 16000 * 2 / 5; // ~0.2 s at 16 kHz mono 16-bit
+    private static final int MAX_JOURNAL_ENTRIES = 200;
 
     private PairingProfile profile;
     private CompanionClient client;
@@ -38,30 +48,38 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private boolean recording = false;
 
     private View pairingSection;
-    private View companionSection;
+    private View mainScreen;
+    private View journalScreen;
+    private View childrenScreen;
+    private View moreScreen;
     private EditText pairingUriInput;
     private TextView computerLabel;
     private View connectionDot;
     private TextView connectionStatus;
-    private View stateDot;
-    private TextView stateLabel;
-    private TextView stateDetail;
-    private TextView actionsBadge;
-    private ProgressBar waitProgress;
-    private LinearLayout childContainer;
-    private TextView contextText;
-    private ProgressBar contextProgress;
-    private TextView contextUsage;
+    private IndicatorView indicatorView;
+    private ChildDotsView childDotsView;
     private TextView transcriptText;
     private TextView answerText;
     private Button pttButton;
     private TextView voiceHint;
     private EditText textInput;
-    private Button stopButton;
+    private Button answerStopButton;
+    private Button answerReplayButton;
     private Button pauseButton;
+    private Button cancelButton;
     private Button compactButton;
     private Button clearButton;
     private Button unpairButton;
+    private Button navJournalButton;
+    private Button navChildrenButton;
+    private Button navMoreButton;
+    private TextView contextText;
+    private ProgressBar contextProgress;
+    private TextView contextUsage;
+    private ScrollView journalScroll;
+    private LinearLayout journalContainer;
+    private TextView childrenEmptyText;
+    private LinearLayout childrenContainer;
 
     private ActivityResultLauncher<ScanOptions> scanLauncher;
     private ActivityResultLauncher<String> micPermissionLauncher;
@@ -76,38 +94,27 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private long contextLimit = 0;
     private JSONObject actions = null;
     private int waitProgressValue = -1; // 0..1000 or -1 hidden
-    private JSONArray children = null;
+    private List<ChildSessionInfo> children = new ArrayList<>();
+    private final List<JournalEntry> journal = new ArrayList<>();
+    private String currentScreen = "pairing";
+
+    private static final class JournalEntry {
+        final long timeMs;
+        final String kind;
+        final String text;
+
+        JournalEntry(long timeMs, String kind, String text) {
+            this.timeMs = timeMs;
+            this.kind = kind;
+            this.text = text;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
-
-        pairingSection = findViewById(R.id.pairing_section);
-        companionSection = findViewById(R.id.companion_section);
-        pairingUriInput = findViewById(R.id.pairing_uri_input);
-        computerLabel = findViewById(R.id.computer_label);
-        connectionDot = findViewById(R.id.connection_dot);
-        connectionStatus = findViewById(R.id.connection_status);
-        stateDot = findViewById(R.id.state_dot);
-        stateLabel = findViewById(R.id.state_label);
-        stateDetail = findViewById(R.id.state_detail);
-        actionsBadge = findViewById(R.id.actions_badge);
-        waitProgress = findViewById(R.id.wait_progress);
-        childContainer = findViewById(R.id.child_container);
-        contextText = findViewById(R.id.context_text);
-        contextProgress = findViewById(R.id.context_progress);
-        contextUsage = findViewById(R.id.context_usage);
-        transcriptText = findViewById(R.id.transcript_text);
-        answerText = findViewById(R.id.answer_text);
-        pttButton = findViewById(R.id.ptt_button);
-        voiceHint = findViewById(R.id.voice_hint);
-        textInput = findViewById(R.id.text_input);
-        stopButton = findViewById(R.id.stop_button);
-        pauseButton = findViewById(R.id.pause_button);
-        compactButton = findViewById(R.id.compact_button);
-        clearButton = findViewById(R.id.clear_button);
-        unpairButton = findViewById(R.id.unpair_button);
+        bindViews();
 
         scanLauncher = registerForActivityResult(new ScanContract(), result -> {
             if (result != null && result.getContents() != null && !result.getContents().isEmpty()) {
@@ -133,7 +140,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         });
 
         pttButton.setOnClickListener(view -> {
-            // Touch listener handles press-and-hold; click is a no-op placeholder for accessibility.
+            // Touch listener handles press-and-hold; click is a no-op for accessibility.
         });
         pttButton.setOnTouchListener((view, event) -> handlePttTouch(event));
         voiceHint.setText(R.string.voice_hint);
@@ -147,13 +154,34 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         });
         findViewById(R.id.send_button).setOnClickListener(view -> sendTextInput());
 
-        stopButton.setOnClickListener(view -> {
+        answerStopButton.setOnClickListener(view -> {
             if (speechPlayer != null) {
-                speechPlayer.clear();
+                speechPlayer.stopPlayback();
+            }
+        });
+        answerReplayButton.setOnClickListener(view -> replayAnswer());
+
+        childDotsView.setOnClickListener(view -> showScreen("children"));
+        indicatorView.setOnClickListener(view -> showScreen("more"));
+
+        navJournalButton.setOnClickListener(view -> showScreen("journal"));
+        navChildrenButton.setOnClickListener(view -> showScreen("children"));
+        navMoreButton.setOnClickListener(view -> showScreen("more"));
+        findViewById(R.id.journal_back_button).setOnClickListener(view -> showScreen("main"));
+        findViewById(R.id.children_back_button).setOnClickListener(view -> showScreen("main"));
+        findViewById(R.id.more_back_button).setOnClickListener(view -> showScreen("main"));
+        findViewById(R.id.journal_clear_button).setOnClickListener(view -> {
+            journal.clear();
+            renderJournal();
+        });
+
+        pauseButton.setOnClickListener(view -> sendControl("toggle_pause"));
+        cancelButton.setOnClickListener(view -> {
+            if (speechPlayer != null) {
+                speechPlayer.stopPlayback();
             }
             sendControl("cancel");
         });
-        pauseButton.setOnClickListener(view -> sendControl("toggle_pause"));
         compactButton.setOnClickListener(view -> {
             sendControl("compact_context");
             Toast.makeText(this, R.string.compact_requested, Toast.LENGTH_SHORT).show();
@@ -177,6 +205,51 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         } else {
             showPairingView();
         }
+    }
+
+    private void bindViews() {
+        pairingSection = findViewById(R.id.pairing_section);
+        mainScreen = findViewById(R.id.main_screen);
+        journalScreen = findViewById(R.id.journal_screen);
+        childrenScreen = findViewById(R.id.children_screen);
+        moreScreen = findViewById(R.id.more_screen);
+        pairingUriInput = findViewById(R.id.pairing_uri_input);
+        computerLabel = findViewById(R.id.computer_label);
+        connectionDot = findViewById(R.id.connection_dot);
+        connectionStatus = findViewById(R.id.connection_status);
+        indicatorView = findViewById(R.id.indicator_view);
+        childDotsView = findViewById(R.id.child_dots_view);
+        transcriptText = findViewById(R.id.transcript_text);
+        answerText = findViewById(R.id.answer_text);
+        pttButton = findViewById(R.id.ptt_button);
+        voiceHint = findViewById(R.id.voice_hint);
+        textInput = findViewById(R.id.text_input);
+        answerStopButton = findViewById(R.id.answer_stop_button);
+        answerReplayButton = findViewById(R.id.answer_replay_button);
+        pauseButton = findViewById(R.id.pause_button);
+        cancelButton = findViewById(R.id.cancel_button);
+        compactButton = findViewById(R.id.compact_button);
+        clearButton = findViewById(R.id.clear_button);
+        unpairButton = findViewById(R.id.unpair_button);
+        navJournalButton = findViewById(R.id.nav_journal_button);
+        navChildrenButton = findViewById(R.id.nav_children_button);
+        navMoreButton = findViewById(R.id.nav_more_button);
+        contextText = findViewById(R.id.context_text);
+        contextProgress = findViewById(R.id.context_progress);
+        contextUsage = findViewById(R.id.context_usage);
+        journalScroll = findViewById(R.id.journal_scroll);
+        journalContainer = findViewById(R.id.journal_container);
+        childrenEmptyText = findViewById(R.id.children_empty_text);
+        childrenContainer = findViewById(R.id.children_container);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (profile != null && !"main".equals(currentScreen)) {
+            showScreen("main");
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -210,6 +283,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         setConnectionUi(false, getString(R.string.connection_connecting), R.color.muted);
         client = new CompanionClient(profile, this);
         client.start();
+        updateAnswerControls();
     }
 
     private void stopClient() {
@@ -221,20 +295,41 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             speechPlayer.shutdown();
             speechPlayer = null;
         }
+        updateAnswerControls();
     }
 
     private void showPairingView() {
-        pairingSection.setVisibility(View.VISIBLE);
-        companionSection.setVisibility(View.GONE);
+        showScreen("pairing");
     }
 
     private void showCompanionView() {
-        pairingSection.setVisibility(View.GONE);
-        companionSection.setVisibility(View.VISIBLE);
         if (profile != null) {
             computerLabel.setText(profile.name);
         }
-        renderAll();
+        showScreen("main");
+    }
+
+    private void showScreen(String target) {
+        String screen = target == null ? "main" : target;
+        if (profile == null) {
+            screen = "pairing";
+        }
+        pairingSection.setVisibility("pairing".equals(screen) ? View.VISIBLE : View.GONE);
+        mainScreen.setVisibility("main".equals(screen) ? View.VISIBLE : View.GONE);
+        journalScreen.setVisibility("journal".equals(screen) ? View.VISIBLE : View.GONE);
+        childrenScreen.setVisibility("children".equals(screen) ? View.VISIBLE : View.GONE);
+        moreScreen.setVisibility("more".equals(screen) ? View.VISIBLE : View.GONE);
+        currentScreen = screen;
+        if ("main".equals(screen)) {
+            renderAll();
+        } else if ("journal".equals(screen)) {
+            renderJournal();
+        } else if ("children".equals(screen)) {
+            renderChildren();
+        } else if ("more".equals(screen)) {
+            renderContext();
+            renderState();
+        }
     }
 
     private void unpair() {
@@ -248,11 +343,14 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         label = "";
         actions = null;
         waitProgressValue = -1;
-        children = null;
+        children = new ArrayList<>();
         contextPercent = 0;
         contextUsed = 0;
         contextLimit = 0;
+        journal.clear();
         pairingUriInput.setText("");
+        textInput.setText("");
+        renderAll();
         showPairingView();
     }
 
@@ -316,13 +414,15 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         }
         try {
             if (speechPlayer != null) {
-                speechPlayer.clear();
+                speechPlayer.stopPlayback();
             }
             recorder = new VoiceRecorder();
             recorder.start();
             recording = true;
             pttButton.setText(R.string.ptt_recording);
-            voiceHint.setText(R.string.ptt_recording);
+            pttButton.setBackgroundResource(R.drawable.bg_talk_button_recording);
+            pttButton.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80L).start();
+            voiceHint.setText(R.string.ptt_recording_hint);
         } catch (Exception exc) {
             recording = false;
             recorder = null;
@@ -362,6 +462,8 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private void resetPttUi() {
         if (pttButton != null) {
             pttButton.setText(R.string.ptt_hold);
+            pttButton.setBackgroundResource(R.drawable.bg_talk_button);
+            pttButton.animate().scaleX(1f).scaleY(1f).setDuration(80L).start();
         }
         if (voiceHint != null) {
             voiceHint.setText(R.string.voice_hint);
@@ -380,12 +482,19 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         }
         current.sendCommand(text);
         textInput.setText("");
+        applyTranscript(text, true);
     }
 
     private void sendControl(String op) {
         CompanionClient current = client;
         if (current != null) {
             current.sendControl(op);
+        }
+    }
+
+    private void replayAnswer() {
+        if (speechPlayer == null || !speechPlayer.replayLast()) {
+            Toast.makeText(this, R.string.replay_unavailable, Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -408,6 +517,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             text = text + " [" + reason.trim() + "]";
         }
         setConnectionUi(false, text, R.color.danger);
+        addJournal("error", text);
     }
 
     @Override
@@ -418,8 +528,8 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         state = snapshot.optString("state", state);
         detail = snapshot.optString("detail", detail);
         label = snapshot.optString("label", label);
-        transcript = snapshot.optString("transcript", transcript);
-        answer = snapshot.optString("answer", answer);
+        applyTranscript(snapshot.optString("transcript", transcript), true);
+        applyAnswer(snapshot.optString("answer", answer), true);
         JSONObject context = snapshot.optJSONObject("context");
         if (context != null) {
             applyContext(context);
@@ -428,7 +538,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         Object waitValue = snapshot.opt("wait_progress");
         waitProgressValue = (waitValue == null || waitValue == JSONObject.NULL)
                 ? -1 : (int) Math.round(snapshot.optDouble("wait_progress", 0.0) * 1000.0);
-        children = snapshot.optJSONArray("children");
+        children = ChildSessionInfo.parseList(snapshot.optJSONArray("children"));
         renderAll();
     }
 
@@ -468,30 +578,31 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
                 break;
             }
             case "transcript":
-                transcript = data.optString("text", "");
-                renderTranscript();
+                applyTranscript(data.optString("text", ""), true);
                 break;
             case "answer":
-                answer = data.optString("text", "");
-                renderAnswer();
+                applyAnswer(data.optString("text", ""), true);
                 break;
             case "children":
-                children = data.optJSONArray("sessions");
+                children = ChildSessionInfo.parseList(data.optJSONArray("sessions"));
                 renderChildren();
                 break;
-            case "speech": {
-                String action = data.optString("action", "");
-                if (("start".equals(action) || "stop".equals(action)) && speechPlayer != null) {
-                    speechPlayer.clear();
-                }
+            case "speech":
+                handleSpeechEvent(data);
                 break;
-            }
             case "notification":
             case "error":
             case "compacted":
             case "context_action": {
                 String text = data.optString("text", data.optString("message", ""));
                 if (!text.isEmpty()) {
+                    String kind = "notification";
+                    if ("error".equals(type)) {
+                        kind = "error";
+                    } else if ("compacted".equals(type) || "context_action".equals(type)) {
+                        kind = "context";
+                    }
+                    addJournal(kind, text);
                     Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
                 }
                 break;
@@ -504,8 +615,9 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     @Override
     public void onAudio(String utteranceId, int chunkIndex, byte[] wav) {
         if (speechPlayer != null) {
-            speechPlayer.enqueue(wav);
+            speechPlayer.enqueue(utteranceId, chunkIndex, wav);
         }
+        updateAnswerControls();
     }
 
     @Override
@@ -531,8 +643,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
             resetPttUi();
             return;
         }
-        transcript = recognized.trim();
-        renderTranscript();
+        applyTranscript(recognized.trim(), true);
         resetPttUi();
     }
 
@@ -541,6 +652,21 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         if (!ok && ("clear_context".equals(op) || "compact_context".equals(op) || "cancel".equals(op))) {
             Toast.makeText(this, R.string.control_failed, Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private void handleSpeechEvent(JSONObject data) {
+        String action = data.optString("action", "");
+        String utteranceId = data.optString("utterance_id", "");
+        if (speechPlayer != null) {
+            if ("start".equals(action)) {
+                speechPlayer.beginUtterance(utteranceId);
+            } else if ("end".equals(action)) {
+                speechPlayer.endUtterance(utteranceId);
+            } else if ("stop".equals(action)) {
+                speechPlayer.stopPlayback();
+            }
+        }
+        updateAnswerControls();
     }
 
     // --- rendering ---------------------------------------------------------
@@ -562,6 +688,7 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         renderChildren();
         renderTranscript();
         renderAnswer();
+        updateAnswerControls();
     }
 
     private void renderState() {
@@ -569,14 +696,14 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         if (text.isEmpty()) {
             text = defaultLabelForState(state);
         }
-        stateLabel.setText(text);
-        if (detail != null && !detail.trim().isEmpty()) {
-            stateDetail.setVisibility(View.VISIBLE);
-            stateDetail.setText(detail);
-        } else {
-            stateDetail.setVisibility(View.GONE);
+        String sub = detail == null ? "" : detail.trim();
+        if (!sub.isEmpty() && text.toLowerCase(Locale.getDefault()).contains(sub.toLowerCase(Locale.getDefault()))) {
+            sub = "";
         }
-        setDotColor(stateDot, colorForState(state));
+        boolean pulsing = "listening".equals(state) || "thinking".equals(state)
+                || "acting".equals(state) || "speaking".equals(state);
+        indicatorView.setState(text, sub, colorForState(state), pulsing);
+        indicatorView.setContentDescription(sub.isEmpty() ? text : text + ", " + sub);
         pauseButton.setText("paused".equals(state) ? R.string.resume : R.string.pause);
     }
 
@@ -624,77 +751,131 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         int color = contextPercent < 50
                 ? getColor(R.color.success)
                 : (contextPercent < 75 ? getColor(R.color.warning) : getColor(R.color.danger));
-        contextProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(color));
+        contextProgress.setProgressTintList(ColorStateList.valueOf(color));
         if (contextLimit > 0) {
             contextUsage.setText(getString(R.string.context_usage, contextUsed, contextLimit));
         } else {
             contextUsage.setText("");
         }
+        indicatorView.setContextRatio(contextPercent / 100f);
     }
 
     private void renderActions() {
         if (actions == null) {
-            actionsBadge.setVisibility(View.GONE);
+            indicatorView.setActions("");
             return;
         }
         int used = actions.optInt("used", 0);
         int total = actions.optInt("total", 0);
-        actionsBadge.setText(getString(R.string.actions_label, used + "/" + total));
-        actionsBadge.setVisibility(View.VISIBLE);
+        indicatorView.setActions(used + "/" + total);
     }
 
     private void renderWait() {
-        if (waitProgressValue < 0) {
-            waitProgress.setVisibility(View.GONE);
-        } else {
-            waitProgress.setVisibility(View.VISIBLE);
-            waitProgress.setProgress(Math.max(0, Math.min(1000, waitProgressValue)));
-        }
+        indicatorView.setWaitProgress(waitProgressValue < 0 ? -1f : waitProgressValue / 1000f);
     }
 
     private void renderChildren() {
-        childContainer.removeAllViews();
-        if (children == null || children.length() == 0) {
-            childContainer.setVisibility(View.GONE);
+        if (children == null) {
+            children = new ArrayList<>();
+        }
+        childDotsView.setSessions(children);
+        navChildrenButton.setText(children.isEmpty()
+                ? getString(R.string.nav_children)
+                : getString(R.string.nav_children_count, children.size()));
+        childrenContainer.removeAllViews();
+        if (children.isEmpty()) {
+            childrenEmptyText.setVisibility(View.VISIBLE);
             return;
         }
-        childContainer.setVisibility(View.VISIBLE);
-        TextView header = new TextView(this);
-        header.setText(R.string.children_active);
-        header.setTextColor(getColor(R.color.muted));
-        header.setTextSize(12f);
-        childContainer.addView(header);
-        for (int i = 0; i < children.length(); i++) {
-            JSONObject child = children.optJSONObject(i);
-            if (child == null) {
-                continue;
-            }
-            JSONObject activity = child.optJSONObject("activity");
-            String activityLabel = activity == null ? "" : activity.optString("label", "");
-            String colorText = activity == null ? "" : activity.optString("color", "");
-            String name = child.optString("name", child.optString("id", ""));
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+        childrenEmptyText.setVisibility(View.GONE);
+        int fallbackColor = getColor(R.color.purple);
+        for (ChildSessionInfo child : children) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackgroundResource(R.drawable.bg_card);
+            int pad = dp(14);
+            card.setPadding(pad, dp(12), pad, dp(12));
+            LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            rowParams.topMargin = dp(6);
-            row.setLayoutParams(rowParams);
+            cardParams.bottomMargin = dp(8);
+            card.setLayoutParams(cardParams);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             View dot = new View(this);
-            LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(10), dp(10));
-            dotParams.setMarginEnd(dp(8));
+            LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(12), dp(12));
+            dotParams.setMarginEnd(dp(10));
             dot.setLayoutParams(dotParams);
-            int color = parseColorSafe(colorText, getColor(R.color.accent));
-            setDotColor(dot, color);
+            setDotColor(dot, child.colorInt(fallbackColor));
             row.addView(dot);
-            TextView text = new TextView(this);
-            String first = activityLabel.isEmpty() ? name : activityLabel;
-            text.setText(getString(R.string.child_activity, name, first));
-            text.setTextColor(getColor(R.color.text));
-            text.setTextSize(13f);
-            row.addView(text);
-            childContainer.addView(row);
+
+            LinearLayout titleCol = new LinearLayout(this);
+            titleCol.setOrientation(LinearLayout.VERTICAL);
+            titleCol.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            TextView nameView = new TextView(this);
+            nameView.setText(child.name == null || child.name.trim().isEmpty() ? child.id : child.name);
+            nameView.setTextColor(getColor(R.color.text));
+            nameView.setTextSize(15f);
+            nameView.setTypeface(null, Typeface.BOLD);
+            titleCol.addView(nameView);
+            if (child.role != null && !child.role.trim().isEmpty()) {
+                TextView roleView = new TextView(this);
+                roleView.setText(child.role);
+                roleView.setTextColor(getColor(R.color.muted));
+                roleView.setTextSize(12f);
+                titleCol.addView(roleView);
+            }
+            row.addView(titleCol);
+
+            if (child.contextPercent >= 0) {
+                TextView contextView = new TextView(this);
+                contextView.setText(getString(R.string.child_context, child.contextPercent));
+                contextView.setTextColor(getColor(R.color.muted));
+                contextView.setTextSize(12f);
+                row.addView(contextView);
+            }
+            card.addView(row);
+
+            String activity = child.activityLabel == null ? "" : child.activityLabel.trim();
+            if (activity.isEmpty()) {
+                activity = child.state == null ? "" : child.state;
+            }
+            if (!activity.isEmpty()) {
+                TextView activityView = new TextView(this);
+                activityView.setText(activity);
+                activityView.setTextColor(getColor(R.color.text));
+                activityView.setTextSize(13f);
+                activityView.setPadding(0, dp(7), 0, 0);
+                card.addView(activityView);
+            }
+            childrenContainer.addView(card);
+        }
+    }
+
+    private void applyTranscript(String value, boolean record) {
+        String clean = value == null ? "" : value.trim();
+        if (clean.equals(transcript)) {
+            return;
+        }
+        transcript = clean;
+        renderTranscript();
+        if (record && !clean.isEmpty()) {
+            addJournal("request", clean);
+        }
+    }
+
+    private void applyAnswer(String value, boolean record) {
+        String clean = value == null ? "" : value.trim();
+        if (clean.equals(answer)) {
+            return;
+        }
+        answer = clean;
+        renderAnswer();
+        if (record && !clean.isEmpty()) {
+            addJournal("answer", clean);
         }
     }
 
@@ -706,8 +887,131 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
     private void renderAnswer() {
         String text = answer == null ? "" : answer.trim();
         answerText.setText(text.isEmpty() ? getString(R.string.answer_empty) : text);
+        updateAnswerControls();
     }
 
+    private void updateAnswerControls() {
+        boolean hasPlayer = speechPlayer != null;
+        boolean canReplay = hasPlayer && speechPlayer.hasReplayAudio();
+        if (answerStopButton != null) {
+            answerStopButton.setEnabled(hasPlayer);
+            answerStopButton.setAlpha(hasPlayer ? 1f : 0.45f);
+        }
+        if (answerReplayButton != null) {
+            answerReplayButton.setEnabled(canReplay);
+            answerReplayButton.setAlpha(canReplay ? 1f : 0.45f);
+        }
+    }
+
+    private void addJournal(String kind, String text) {
+        String clean = text == null ? "" : text.trim();
+        if (clean.isEmpty()) {
+            return;
+        }
+        journal.add(new JournalEntry(System.currentTimeMillis(), kind, clean));
+        while (journal.size() > MAX_JOURNAL_ENTRIES) {
+            journal.remove(0);
+        }
+        if ("journal".equals(currentScreen)) {
+            renderJournal();
+        }
+    }
+
+    private String journalTitle(String kind) {
+        switch (kind == null ? "" : kind) {
+            case "request":
+                return getString(R.string.journal_kind_request);
+            case "answer":
+                return getString(R.string.journal_kind_answer);
+            case "notification":
+                return getString(R.string.journal_kind_notification);
+            case "error":
+                return getString(R.string.journal_kind_error);
+            case "context":
+                return getString(R.string.journal_kind_context);
+            default:
+                return kind == null ? "" : kind;
+        }
+    }
+
+    private int journalColor(String kind) {
+        switch (kind == null ? "" : kind) {
+            case "request":
+                return getColor(R.color.accent);
+            case "answer":
+                return getColor(R.color.teal);
+            case "notification":
+                return getColor(R.color.warning);
+            case "error":
+                return getColor(R.color.danger);
+            case "context":
+                return getColor(R.color.purple);
+            default:
+                return getColor(R.color.muted);
+        }
+    }
+
+    private void renderJournal() {
+        if (journalContainer == null) {
+            return;
+        }
+        journalContainer.removeAllViews();
+        if (journal.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText(R.string.journal_empty);
+            empty.setTextColor(getColor(R.color.muted));
+            empty.setTextSize(14f);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(12), dp(36), dp(12), dp(12));
+            journalContainer.addView(empty);
+            return;
+        }
+        SimpleDateFormat format = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+        for (JournalEntry entry : journal) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackgroundResource(R.drawable.bg_card);
+            int pad = dp(12);
+            card.setPadding(pad, dp(10), pad, dp(10));
+            LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            cardParams.bottomMargin = dp(8);
+            card.setLayoutParams(cardParams);
+
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            TextView kindView = new TextView(this);
+            kindView.setText(journalTitle(entry.kind));
+            kindView.setTextColor(journalColor(entry.kind));
+            kindView.setTextSize(12f);
+            kindView.setTypeface(null, Typeface.BOLD);
+            header.addView(kindView, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            TextView timeView = new TextView(this);
+            timeView.setText(format.format(new Date(entry.timeMs)));
+            timeView.setTextColor(getColor(R.color.muted));
+            timeView.setTextSize(11f);
+            header.addView(timeView);
+            card.addView(header);
+
+            TextView body = new TextView(this);
+            body.setText(entry.text);
+            body.setTextColor(getColor(R.color.text));
+            body.setTextSize(14f);
+            body.setLineSpacing(0f, 1.08f);
+            body.setTextIsSelectable(true);
+            body.setPadding(0, dp(4), 0, 0);
+            card.addView(body);
+            journalContainer.addView(card);
+        }
+        if (journalScroll != null) {
+            journalScroll.post(() -> journalScroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    // --- small shared helpers ---------------------------------------------
     private void setConnectionUi(boolean connected, String text, int colorRes) {
         setDotColor(connectionDot, getColor(colorRes));
         connectionStatus.setText(text);
@@ -722,14 +1026,6 @@ public final class MainActivity extends AppCompatActivity implements CompanionCl
         drawable.setShape(GradientDrawable.OVAL);
         drawable.setColor(color);
         view.setBackground(drawable);
-    }
-
-    private static int parseColorSafe(String value, int fallback) {
-        try {
-            return Color.parseColor(String.valueOf(value));
-        } catch (Exception exc) {
-            return fallback;
-        }
     }
 
     private int dp(int value) {

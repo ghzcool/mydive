@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MyDive Компаньон</string>
+    <string name="pairing_subtitle">Голосовой пульт для вашего компьютера</string>
     <string name="pairing_title">Подключение к компьютеру</string>
     <string name="pairing_desc">Откройте на компьютере меню MyDive → «Подключить телефон…» и отсканируйте QR-код. После сопряжения приложение сможет подключаться к компьютеру откуда угодно: соединение защищено TLS и сквозным шифрованием AES-256-GCM.</string>
     <string name="scan_qr">Сканировать QR-код</string>
@@ -29,8 +30,9 @@
     <string name="transcript_label">Вы сказали</string>
     <string name="answer_label">Ответ компьютера</string>
     <string name="answer_empty">—</string>
-    <string name="ptt_hold">Удерживайте для голоса</string>
-    <string name="ptt_recording">Говорите… отпустите кнопку</string>
+    <string name="ptt_hold">Говорить</string>
+    <string name="ptt_recording">Говорите…</string>
+    <string name="ptt_recording_hint">Говорите… отпустите кнопку</string>
     <string name="ptt_sending">Отправляю голосовую команду на компьютер…</string>
     <string name="ptt_transcribing">Распознаю речь на компьютере…</string>
     <string name="ptt_short">Слишком короткая запись — удерживайте кнопку чуть дольше</string>
@@ -38,12 +40,14 @@
     <string name="ptt_permission_needed">Разрешите доступ к микрофону, затем удерживайте кнопку снова</string>
     <string name="ptt_permission_granted">Доступ к микрофону разрешён — удерживайте кнопку и говорите</string>
     <string name="ptt_mic_error">Не удалось начать запись: %1$s</string>
-    <string name="voice_hint">Запись с микрофона телефона отправляется на компьютер для распознавания его моделью STT.</string>
+    <string name="voice_hint">Удерживайте круглую кнопку и говорите — запись уйдёт на компьютер для распознавания.</string>
     <string name="text_input_hint">Или введите задание текстом</string>
     <string name="send">Отправить</string>
     <string name="command_sent">Задание отправлено</string>
     <string name="command_failed">Не удалось отправить задание: %1$s</string>
     <string name="stop">Стоп</string>
+    <string name="replay">Повторить</string>
+    <string name="replay_unavailable">Нет озвученного ответа для повтора</string>
     <string name="pause">Пауза</string>
     <string name="resume">Продолжить</string>
     <string name="clear_context">Очистить контекст</string>
@@ -61,4 +65,25 @@
     <string name="children_active">Активные дочерние сессии</string>
     <string name="child_activity">%1$s — %2$s</string>
     <string name="unknown_error">ошибка</string>
+    <string name="child_dots_content_desc">Активные дочерние сессии — открыть список</string>
+    <string name="back">‹ Назад</string>
+    <string name="nav_journal">Журнал</string>
+    <string name="nav_children">Сессии</string>
+    <string name="nav_children_count">Сессии (%1$d)</string>
+    <string name="nav_more">Ещё</string>
+    <string name="journal_title">Журнал сессии</string>
+    <string name="journal_clear">Очистить</string>
+    <string name="journal_empty">Журнал сессии пока пуст. Запросы, ответы и уведомления появятся здесь.</string>
+    <string name="journal_kind_request">Запрос</string>
+    <string name="journal_kind_answer">Ответ</string>
+    <string name="journal_kind_notification">Уведомление</string>
+    <string name="journal_kind_error">Ошибка</string>
+    <string name="journal_kind_context">Контекст</string>
+    <string name="children_title">Дочерние сессии</string>
+    <string name="children_empty">Активных дочерних сессий нет.</string>
+    <string name="child_context">Контекст: %1$d%%</string>
+    <string name="more_title">Ещё</string>
+    <string name="context_section_title">Контекст сессии</string>
+    <string name="controls_title">Управление</string>
+    <string name="cancel_task">Остановить задачу</string>
 </resources>
