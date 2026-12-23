@@ -137,6 +137,50 @@ def test_shared_resource_tools_serialize_across_different_profiles(tmp_path: Pat
         manager.close()
 
 
+def test_shell_tools_run_in_parallel_across_different_profiles_but_imagegen_serializes(
+    tmp_path: Path, monkeypatch
+):
+    llm = GateLLM(["shell-a", "shell-b", "gen-a", "gen-b"])
+    monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)
+    manager = ChildSessionManager(_cfg(tmp_path, images={"enabled": True}))
+    try:
+        first = manager.start_task(task="shell-a", tools=["shell"], role="shell-worker-a")
+        second = manager.start_task(task="shell-b", tools=["shell"], role="shell-worker-b")
+        assert first["session_id"] != second["session_id"]
+        assert llm.entered["shell-a"].wait(3) and llm.entered["shell-b"].wait(3)
+        assert llm.overlap is True
+        llm.gates["shell-a"].set()
+        llm.gates["shell-b"].set()
+        _wait_until(
+            lambda: manager.get_session(first["session_id"])["state"] == "idle"
+            and manager.get_session(second["session_id"])["state"] == "idle"
+        )
+
+        # Image generation stays exclusive because video memory is limited.
+        llm.overlap = False
+        gen_first = manager.start_task(task="gen-a", tools=["imagegen"], role="imagegen-a")
+        assert llm.entered["gen-a"].wait(3)
+        gen_second = manager.start_task(task="gen-b", tools=["imagegen"], role="imagegen-b")
+        assert gen_second["session_id"] != gen_first["session_id"]
+        assert gen_second["state"] == "queued" and gen_second["queued"] is True
+        assert not llm.entered["gen-b"].wait(0.2)
+        assert llm.overlap is False
+        llm.gates["gen-a"].set()
+        assert llm.entered["gen-b"].wait(3)
+        llm.gates["gen-b"].set()
+        _wait_until(
+            lambda: manager.get_session(gen_first["session_id"])["state"] == "idle"
+            and manager.get_session(gen_second["session_id"])["state"] == "idle"
+        )
+        assert llm.overlap is False
+    finally:
+        llm.gates["gen-a"].set()
+        llm.gates["gen-b"].set()
+        llm.gates["shell-a"].set()
+        llm.gates["shell-b"].set()
+        manager.close()
+
+
 def test_max_concurrent_children_caps_parallel_sessions(tmp_path: Path, monkeypatch):
     llm = GateLLM(["one", "two", "three"])
     monkeypatch.setattr("mydive.child_sessions.create_llm", lambda cfg: llm)

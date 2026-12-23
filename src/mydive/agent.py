@@ -123,19 +123,23 @@ def main_session_tool_prompt() -> str:
         "descriptions; use `context` only for extra task-specific facts. Keep child reports concise "
         "too (only new results/blockers, no obvious/known details). Scheduling: same role+tools "
         "tasks queue sequentially in one child session; sessions sharing resource-heavy tools "
-        "(browser/imagegen/media/opencode/shell/GUI) also serialize; independent profiles run in "
-        "parallel (max child_sessions.max_concurrent, default 4)."
+        "(browser/imagegen/media/opencode/GUI) serialize, while independent profiles including shell "
+        "can run shell commands in parallel (max child_sessions.max_concurrent, default 4)."
     )
     lines.append(
         "Never allocate main-only/interactive tools to children: `ask_user`, `announce`, `speak`, "
         "`notify`, `emergency`, `silent` and `child_sessions` are forbidden there; children cannot "
         "contact the user. They always get `parent_session` to ask you questions/confirmations and "
-        "wait, send updates, and receive your messages. `[Child session question]` / "
-        "`[Child session confirmation request]` events mean the child is blocked: reply immediately "
-        "with `child_sessions` action='reply' (request_id or session_id + message); call `ask_user` "
-        "first if the user must decide, then send their answer. `[Child session message]` updates "
-        "need action='send' only when new instructions are needed; otherwise use `silent` or an "
-        "empty answer for report/update turns that add nothing to voice."
+        "wait, send updates, request a missing tool with a reason, and receive your messages. "
+        "`[Child session question]` / `[Child session confirmation request]` events mean the child "
+        "is blocked: reply immediately with `child_sessions` action='reply' (request_id or "
+        "session_id + message); call `ask_user` first if the user must decide, then send their "
+        "answer. `[Child session tool request]` asks to add a tool with justification: grant it "
+        "with action='grant_tool' request_id=... only if genuinely needed for this delegated task "
+        "(e.g. you forgot a required tool); deny it with action='deny_tool' request_id=... "
+        "reason='...' if unnecessary or off-task. Always decide immediately. `[Child session "
+        "message]` updates need action='send' only when new instructions are needed; otherwise use "
+        "`silent` or an empty answer for report/update turns that add nothing to voice."
     )
     lines.append(
         "You have no action-count cap; keep calling your available tools as needed when a task "
@@ -163,7 +167,7 @@ Operating rules:
 - `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
 - Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes`, `notify`, `window_input`, `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks) + send/reply.
 - Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
-- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) — delegate immediately as your FIRST tool call: child_sessions action="start" with task, needed tools and stable domain role (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed tools). Parallel children: non-blocking batch tasks=[...] (no wait action). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; briefly say work started and end the turn.
+- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) — delegate immediately as your FIRST tool call: first decide the complete minimal tool set, then `child_sessions action="start"` with task, tools (or omit tools to let the tool planner choose) and stable domain role (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed tools). Parallel children: non-blocking batch tasks=[...] (no wait action). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; briefly say work started and end the turn.
 - Child reports arrive as new parent turns; decide if they add new user-facing info. For duplicates/nothing new, call `silent` or prefix the final answer with [silent] (or use an empty string; never write placeholder words like "empty" or "nothing"); otherwise report briefly.
 - Child questions/confirmation requests arrive as `[Child session question]` / `[Child session confirmation request]` parent turns while the child waits: reply immediately with `child_sessions` action='reply' (request_id or session_id + message); use `ask_user` first if the user must decide. `[Child session message]` updates are non-blocking; answer with action='send' only if needed.
 - No-voice flag: to keep a final answer unvoiced (duplicate/no-new-info child reports, internal acks), call `silent` or prefix the answer with [silent]; text stays in logs/context, TTS is skipped. Never use it when the user needs a spoken reply.

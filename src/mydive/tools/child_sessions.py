@@ -16,21 +16,27 @@ class ChildSessionsTool(Tool):
         "screenshots/mouse/keyboard/input_queue/windows, media, imagegen, web pages, processes and "
         "logs are NOT available to it but can be allocated by name via `tools`. REQUIRED ROUTING: "
         "any task needing unavailable tools or multiple/time-consuming steps MUST be delegated "
-        "immediately with action='start' as your FIRST tool call. Allocate only needed tools (e.g. "
+        "immediately with action='start' as your FIRST tool call. BEFORE creating the child think "
+        "which tools the task needs and pass the complete minimal set in `tools` (or omit `tools` "
+        "to let MyDive's tool planner pick them before the session is created). Examples: "
         "research: role='research', tools=['browser']; images: role='imagegen', "
         "tools=['imagegen','overlay']; media: tools=['ffmpeg','imagemagick']; coding: "
-        "tools=['opencode']; GUI: screenshot/mouse/keyboard/input_queue/windows). Stable role+tools "
+        "tools=['opencode']; GUI: screenshot/mouse/keyboard/input_queue/windows. Stable role+tools "
         "REUSED for idle sessions (history kept), so similar follow-up tasks continue in the same "
         "worker; busy same-profile tasks queue sequentially there; shared resource-heavy tools "
-        "serialize; independent profiles run in parallel (max child_sessions.max_concurrent=4). "
-        "Keep `task` concise: Do NOT copy memory/skills entries, tool descriptions or exact steps "
-        "(the child sees them); put extra facts in `context`. Children cannot listen to the user, "
-        "ask or notify the user, or create children; they use `parent_session` to ask you and wait "
-        "or send updates. After starting, briefly confirm and end the turn (never wait/poll); "
-        "reports/questions/confirmations arrive as parent turns — answer questions immediately "
-        "with action='reply', redirect with action='send' only if needed (sending to an idle child wakes it with the message as a new task), and use `silent`/empty "
-        "when nothing needs voicing. Actions: start/batch/list/list_active/status/send/reply/"
-        "cancel/cancel_all/delete/clear; no blocking wait; batch starts parallel tasks and returns."
+        "(imagegen/browser/media/opencode/GUI) serialize, while independent profiles including "
+        "shell run in parallel (max child_sessions.max_concurrent=4). Keep `task` concise: Do NOT "
+        "copy memory/skills entries, tool descriptions or exact steps (the child sees them); put "
+        "extra facts in `context`. Children cannot listen to the user, ask or notify the user, or "
+        "create children; they use `parent_session` to ask you, send updates, or request a missing "
+        "tool with a justification (answer tool requests with action='grant_tool' or "
+        "action='deny_tool'; deny unrelated/off-task requests). After starting, briefly confirm "
+        "and end the turn (never wait/poll); reports/questions/confirmation/tool requests arrive "
+        "as parent turns — answer immediately, redirect with action='send' only if needed "
+        "(sending to an idle child wakes it with the message as a new task), and use "
+        "`silent`/empty when nothing needs voicing. Actions: start/batch/list/list_active/status/"
+        "send/reply/grant_tool/deny_tool/cancel/cancel_all/delete/clear; no blocking wait; batch "
+        "starts parallel tasks and returns."
     )
     parameters = {
         "type": "object",
@@ -45,12 +51,14 @@ class ChildSessionsTool(Tool):
                     "status",
                     "send",
                     "reply",
+                    "grant_tool",
+                    "deny_tool",
                     "cancel",
                     "cancel_all",
                     "delete",
                     "clear",
                 ],
-                "description": "Operation (default 'start'). 'send' messages a child (waking an idle session with the message as a new task) or answers its pending question; 'reply' answers a child question/confirmation request.",
+                "description": "Operation (default 'start'). 'send' messages a child (waking an idle session with the message as a new task) or answers its pending question; 'reply' answers a child question/confirmation request; 'grant_tool'/'deny_tool' decide a [Child session tool request]."
             },
             "message": {
                 "type": "string",
@@ -58,7 +66,15 @@ class ChildSessionsTool(Tool):
             },
             "request_id": {
                 "type": "string",
-                "description": "For action='reply'/'send': request id from a [Child session question]/[Child session confirmation request] event.",
+                "description": "Parent request id (from a [Child session question]/[Child session confirmation request]/[Child session tool request] event) for reply/grant_tool/deny_tool.",
+            },
+            "tool": {
+                "type": "string",
+                "description": "For action='grant_tool': optional tool name confirmation (defaults to the tool requested in the pending request).",
+            },
+            "reason": {
+                "type": "string",
+                "description": "For action='deny_tool': concise reason sent to the child explaining why the requested tool was refused.",
             },
             "interrupt": {
                 "type": "boolean",
@@ -84,7 +100,7 @@ class ChildSessionsTool(Tool):
             "tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Tool names allocated to the child (required for start; e.g. ['browser'], ['imagegen','overlay'], ['shell']). Interactive/user-facing tools ask_user/announce/speak/notify/emergency/silent/child_sessions are not allowed; every child also gets the child-only parent_session tool automatically.",
+                "description": "Minimal complete tool names allocated to the child (e.g. ['browser'], ['imagegen','overlay'], ['shell']). If omitted for start/batch, MyDive first asks its tool planner which tools this task needs, then creates the session. Interactive/user-facing tools ask_user/announce/speak/notify/emergency/silent/child_sessions are not allowed; every child also gets the child-only parent_session tool automatically.",
             },
             "role": {
                 "type": "string",
@@ -148,6 +164,15 @@ class ChildSessionsTool(Tool):
             summary["cancelled"] = bool(info["cancelled"])
         return summary
 
+    def _plan_tools(self, manager: Any, task: str, context: str = "") -> list[str]:
+        cfg = self.options.get("_cfg") or getattr(manager, "cfg", None)
+        if cfg is None:
+            return []
+        from ..child_sessions import plan_child_tools
+
+        log = getattr(manager, "log", None)
+        return plan_child_tools(cfg, task, context, log=log if callable(log) else None)
+
     def _get_manager(self):
         if self._manager is not None:
             return self._manager
@@ -173,15 +198,17 @@ class ChildSessionsTool(Tool):
             )
         op = str(action or "start").strip().lower()
         if op in {"start", "spawn", "create"}:
+            task_text = str(kwargs.get("task") or "")
+            context_text = str(kwargs.get("context") or "")
             tools = kwargs.get("tools")
             if tools is None:
-                raise ValueError("tools is required for action='start' (list of tool names for the child)")
+                tools = self._plan_tools(manager, task_text, context_text)
             result = manager.start_task(
-                task=str(kwargs.get("task") or ""),
+                task=task_text,
                 tools=tools,
                 role=str(kwargs.get("role") or ""),
                 name=str(kwargs.get("name") or ""),
-                context=str(kwargs.get("context") or ""),
+                context=context_text,
                 notify_parent=bool(kwargs.get("notify_parent", True)),
                 reuse=bool(kwargs.get("reuse", True)),
             )
@@ -207,7 +234,13 @@ class ChildSessionsTool(Tool):
                     started.append({"index": index, "error": "task must be an object"})
                     continue
                 task_text = item.get("task", item.get("prompt"))
-                tools_value = item.get("tools", shared_tools if shared_tools is not None else [])
+                context = str(item.get("context") or "")
+                if "tools" in item and item.get("tools") is not None:
+                    tools_value = item.get("tools")
+                elif shared_tools is not None:
+                    tools_value = shared_tools
+                else:
+                    tools_value = self._plan_tools(manager, str(task_text or ""), context)
                 role = str(item.get("role") or kwargs.get("role") or "").strip()
                 name = str(item.get("name") or role or f"batch-{index}")
                 context = str(item.get("context") or "")
@@ -257,6 +290,20 @@ class ChildSessionsTool(Tool):
                     ]
             summaries = [self._session_summary(item) for item in sessions]
             return ToolResult(text=json.dumps(summaries, ensure_ascii=False, indent=2))
+        if op in {"grant_tool", "allow_tool", "grant"}:
+            result = manager.grant_tool(
+                session_id=str(kwargs.get("session_id") or kwargs.get("id") or "").strip(),
+                request_id=str(kwargs.get("request_id") or "").strip(),
+                tool=str(kwargs.get("tool") or "").strip(),
+            )
+            return ToolResult(text=json.dumps(result, ensure_ascii=False))
+        if op in {"deny_tool", "reject_tool", "deny"}:
+            result = manager.deny_tool(
+                session_id=str(kwargs.get("session_id") or kwargs.get("id") or "").strip(),
+                request_id=str(kwargs.get("request_id") or "").strip(),
+                reason=str(kwargs.get("reason") or kwargs.get("message") or "").strip(),
+            )
+            return ToolResult(text=json.dumps(result, ensure_ascii=False))
         if op in {"send", "reply", "answer", "message"}:
             message = str(kwargs.get("message") or kwargs.get("text") or "").strip()
             if not message:

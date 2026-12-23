@@ -48,6 +48,12 @@ Rules for child sessions:
     instead of guessing, refusing silently or not waiting. If the request times out, continue with
     the most reasonable assumption or finish with a clear blocker report.
   * action='send' sends a concise progress update/status to the parent without waiting.
+  * action='request_tool' asks the parent to add a missing tool to your session: pass the
+    `tool` name and a concise `reason` tying it directly to the delegated task, and WAIT for
+    the parent's decision (`granted=true/false`). Ask only for tools genuinely required to
+    complete the task; do not request unrelated tools to wander off-task. When granted, the
+    tool appears on your next step. If denied or it times out, continue with the tools you
+    have or report the blocker.
   * Parent messages may arrive at any time while you work; follow them.
   * If a tool needs confirmation, the runtime automatically asks the parent and waits for its
     decision before running it.
@@ -83,7 +89,7 @@ CHILD_RESOURCE_GROUPS: dict[str, str] = {
     "ffmpeg": "media",
     "imagemagick": "media",
     "opencode": "opencode",
-    "shell": "shell",
+    # shell is intentionally NOT exclusive: multiple child sessions may run shell commands concurrently.
     "screenshot": "desktop",
     "screenshot_area": "desktop",
     "screenshot_batch": "desktop",
@@ -105,17 +111,19 @@ def _reply_confirms(text: str) -> bool:
     if not tokens:
         return False
     negatives = {
-        "no", "n", "nope", "not", "deny", "denied", "refuse", "refused", "cancel",
-        "cancelled", "canceled", "stop", "never",
+        "no", "n", "nope", "not", "deny", "denied", "reject", "rejected", "refuse", "refused",
+        "cancel", "cancelled", "canceled", "stop", "never",
         "нет", "не", "нельзя", "запрещено", "запретил", "запретила", "запретить",
-        "отмена", "отмени", "отменено", "отклонил", "отклонила", "отклонено", "стоп",
+        "отмена", "отмени", "отменено", "отклонил", "отклонила", "отклонено", "откажи",
+        "отказать", "отказ", "стоп",
     }
     positives = {
         "yes", "y", "yeah", "yep", "ok", "okay", "sure", "allow", "allowed", "approve",
-        "approved", "confirm", "confirmed", "proceed", "go", "do",
+        "approved", "confirm", "confirmed", "proceed", "go", "do", "grant", "granted",
         "да", "ага", "угу", "ок", "окей", "можно", "разрешаю", "разрешил", "разрешила",
         "разрешено", "подтверждаю", "подтвердил", "подтвердила", "подтверждено",
         "согласен", "согласна", "давай", "конечно", "выполняй", "продолжай",
+        "выдать", "выдай",
     }
     for token in tokens:
         if token in negatives:
@@ -140,6 +148,8 @@ class _ParentRequest:
     reply: str = ""
     answered: bool = False
     cancelled: bool = False
+    requested_tool: str = ""
+    granted: bool | None = None
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -160,6 +170,110 @@ def _normalize_tools(tools: Any) -> list[str]:
         if item and item not in result:
             result.append(item)
     return result
+
+
+def _available_child_tool_names(cfg: Config) -> list[str]:
+    disabled = {str(x).lower() for x in (cfg.get("tools.disabled", []) or [])}
+    images_enabled = bool(cfg.get("images.enabled", False))
+    names: list[str] = []
+    for name in sorted(BUILTIN_TOOL_CLASSES):
+        if name in FORBIDDEN_CHILD_TOOLS or name in CHILD_ALLOWED_IMPLICIT_TOOLS or name == "child_sessions":
+            continue
+        if name in disabled:
+            continue
+        if name == "imagegen" and not images_enabled:
+            continue
+        names.append(name)
+    return names
+
+
+def _parse_tool_plan(content: str, allowed: list[str]) -> list[str]:
+    """Parse a planner response into a de-duplicated list of allowed child tool names."""
+    text = str(content or "").strip()
+    if not text:
+        return []
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.MULTILINE).strip()
+    allowed_set = set(allowed)
+    raw_items: list[Any] | None = None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:  # noqa: BLE001
+        match = re.search(r"\[[\s\S]*?\]", cleaned)
+        parsed = None
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+            except Exception:  # noqa: BLE001
+                parsed = None
+    if isinstance(parsed, dict):
+        parsed = parsed.get("tools")
+    if isinstance(parsed, list):
+        raw_items = parsed
+    elif isinstance(cleaned, str):
+        # Fallback for a plain comma/space/newline separated tool list.
+        raw_items = [part for part in re.split(r"[,\n;]+", cleaned) if part.strip()]
+    result: list[str] = []
+    for item in raw_items or []:
+        name = str(item or "").strip().strip("-*`'\"").lower()
+        if name in allowed_set and name not in result:
+            result.append(name)
+    return result
+
+
+def plan_child_tools(
+    cfg: Config,
+    task: str,
+    context: str = "",
+    *,
+    llm: Any = None,
+    log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Ask the LLM which tools a new child session needs before creating it."""
+    task_text = " ".join(str(task or "").split()).strip()
+    if not task_text:
+        return []
+    allowed = _available_child_tool_names(cfg)
+    if not allowed:
+        return []
+    catalog_lines: list[str] = []
+    for name in allowed:
+        cls = BUILTIN_TOOL_CLASSES.get(name)
+        desc = ""
+        if cls is not None:
+            desc = " ".join(str(getattr(cls, "description", "") or "").splitlines()[0].split())[:150]
+        catalog_lines.append(f"- {name}: {desc}" if desc else f"- {name}")
+    context_text = str(context or "").strip()
+    user = "Task:\n" + task_text
+    if context_text:
+        user += "\n\nAdditional context:\n" + context_text
+    user += "\n\nAVAILABLE TOOLS:\n" + "\n".join(catalog_lines)
+    system = (
+        "You plan which tools a background child session needs to complete one task autonomously. "
+        "Choose the minimal complete set of tool names from AVAILABLE TOOLS that are genuinely "
+        "required for the task (including helper tools needed to finish it). Never choose "
+        "user-facing/interactive tools. Reply with ONLY a JSON array of tool names, e.g. "
+        '["shell", "read_file"], or [] when no tools are needed.'
+    )
+    client = llm
+    try:
+        if client is None:
+            client = create_llm(cfg)
+        response = client.complete(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            tools=None,
+            session_id="mydive-child-tool-planner",
+        )
+        return _parse_tool_plan(str(getattr(response, "content", "") or ""), allowed)
+    except Exception as exc:  # noqa: BLE001 - planner failure falls back to [] (child can request tools)
+        if log is not None:
+            try:
+                log(f"[child] tool planner failed: {type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
+        return []
 
 
 @dataclass
@@ -291,6 +405,7 @@ class ChildSessionManager:
         self.on_log = on_log
         self.on_state_changed = on_state_changed
         self._lock = threading.RLock()
+        self._resource_cond = threading.Condition(self._lock)
         self._sessions: dict[str, ChildSession] = {}
         self._closed = False
         self._state_path = cfg.resolve_path(state_path or ".mydive/child_sessions.json")
@@ -732,6 +847,31 @@ class ChildSessionManager:
         request: _ParentRequest,
         timeout_s: float,
     ) -> str:
+        if request.kind == "tool_request":
+            header = "[Child session tool request]"
+            allowed_tools = ", ".join(session.allowed_tools) or "none"
+            instruction = (
+                "The child is blocked waiting for your decision on adding a tool. Decide from the "
+                "delegated task and the child's justification: grant it when the tool is genuinely "
+                "required to complete this task (including a tool you forgot to allocate or a "
+                "necessary helper), deny it when the request is unnecessary or the child is drifting "
+                "off the assigned task. To allow, call child_sessions action=\"grant_tool\" "
+                f"request_id=\"{request.id}\" (or session_id=\"{session.id}\"); to refuse, call "
+                f"action=\"deny_tool\" request_id=\"{request.id}\" reason=\"...\". Do not finish your "
+                "turn without deciding."
+            )
+            lines = [
+                header,
+                f"Session: {session.name} ({session.id}); role: {session.role or 'general'}",
+                f"Request: {request.id}",
+                f"Task: {session.current_task or session.last_task}",
+                f"Allowed tools: {allowed_tools}",
+                f"Requested tool: {request.requested_tool}",
+                f"Child's justification:\n{request.message}",
+                instruction,
+                f"The child waits up to {int(timeout_s)}s; if it times out, it continues without your reply.",
+            ]
+            return "\n".join(lines)
         if request.kind == "confirmation_request":
             header = "[Child session confirmation request]"
             instruction = (
@@ -810,8 +950,9 @@ class ChildSessionManager:
         kind: str = "question",
         timeout_s: float = DEFAULT_PARENT_REQUEST_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
+        requested_tool: str = "",
     ) -> dict[str, Any]:
-        """Send a question/confirmation request to the parent session and wait for its reply."""
+        """Send a question/confirmation/tool request to the parent session and wait for its reply."""
         sid = str(session_id or "").strip()
         text = str(message or "").strip()
         if not sid:
@@ -830,6 +971,7 @@ class ChildSessionManager:
                 session_id=sid,
                 kind=str(kind or "question"),
                 message=text,
+                requested_tool=str(requested_tool or "").strip().lower(),
             )
             self._parent_requests[request.id] = request
         try:
@@ -862,6 +1004,7 @@ class ChildSessionManager:
             with self._lock:
                 self._parent_requests.pop(request.id, None)
         reply = request.reply if status == "replied" else ""
+        granted = bool(request.granted) if status == "replied" and request.kind == "tool_request" else False
         if status == "replied":
             self._add_session_log(sid, f"[parent] reply ({request.id}): {reply[:500]}")
         elif status == "timeout":
@@ -870,12 +1013,258 @@ class ChildSessionManager:
             )
         elif status == "cancelled":
             self._add_session_log(sid, f"[parent] request {request.id} cancelled")
-        return {
+        if status == "replied" and request.kind == "tool_request":
+            if granted:
+                activated = self._activate_granted_tool(
+                    sid, request.requested_tool, cancel_event=cancel_event
+                )
+                if not activated:
+                    status = "cancelled"
+                    granted = False
+            else:
+                self._add_session_log(
+                    sid, f"[parent] tool request denied: {request.requested_tool}"
+                )
+        result: dict[str, Any] = {
             "status": status,
             "request_id": request.id,
             "session_id": sid,
             "reply": reply,
         }
+        if request.requested_tool:
+            result["tool"] = request.requested_tool
+            result["granted"] = bool(granted and status == "replied")
+        return result
+
+    # --- dynamic tool requests -----------------------------------------
+    def _validate_grantable_tool(self, tool: str) -> str:
+        name = str(tool or "").strip().lower()
+        if not name:
+            raise ValueError("tool name must not be empty")
+        if name in FORBIDDEN_CHILD_TOOLS or name in CHILD_ALLOWED_IMPLICIT_TOOLS or name == "child_sessions":
+            raise ValueError(f"tool '{name}' cannot be allocated to child sessions")
+        if name not in BUILTIN_TOOL_CLASSES:
+            raise ValueError(
+                f"unknown tool '{name}'; available: {', '.join(sorted(BUILTIN_TOOL_CLASSES))}"
+            )
+        disabled = {str(x).lower() for x in (self.cfg.get("tools.disabled", []) or [])}
+        if name in disabled:
+            raise ValueError(f"tool '{name}' is disabled in settings")
+        if name == "imagegen" and not bool(self.cfg.get("images.enabled", False)):
+            raise ValueError("tool 'imagegen' is disabled in settings (images.enabled=false)")
+        return name
+
+    @staticmethod
+    def _tool_resource_key(tool_name: str) -> str:
+        group = CHILD_RESOURCE_GROUPS.get(str(tool_name or "").strip().lower())
+        return f"resource:{group}" if group else ""
+
+    def request_tool(
+        self,
+        session_id: str,
+        tool: str,
+        reason: str,
+        *,
+        timeout_s: float = DEFAULT_PARENT_REQUEST_TIMEOUT_S,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Ask the parent session to grant an extra tool to this child, with justification."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        name = self._validate_grantable_tool(tool)
+        text = str(reason or "").strip()
+        if not text:
+            raise ValueError("reason is required for request_tool")
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise ValueError(f"child session '{sid}' not found")
+            if name in session.allowed_tools:
+                return {
+                    "status": "already_allowed",
+                    "request_id": "",
+                    "session_id": sid,
+                    "reply": "",
+                    "tool": name,
+                    "granted": True,
+                }
+        return self.request_parent(
+            sid,
+            text,
+            kind="tool_request",
+            timeout_s=timeout_s,
+            cancel_event=cancel_event,
+            requested_tool=name,
+        )
+
+    def _find_tool_request_locked(
+        self, session_id: str = "", request_id: str = ""
+    ) -> _ParentRequest:
+        rid = str(request_id or "").strip()
+        sid = str(session_id or "").strip()
+        if rid:
+            request = self._parent_requests.get(rid)
+            if (
+                request is None
+                or request.kind != "tool_request"
+                or request.answered
+                or request.cancelled
+            ):
+                raise ValueError(f"pending tool request '{rid}' not found or already answered")
+            if sid and sid != request.session_id:
+                raise ValueError("session_id does not match request_id")
+            return request
+        if not sid:
+            raise ValueError("request_id or session_id is required for a tool request decision")
+        candidates = [
+            request
+            for request in self._parent_requests.values()
+            if request.session_id == sid
+            and request.kind == "tool_request"
+            and not request.answered
+            and not request.cancelled
+        ]
+        if not candidates:
+            raise ValueError(f"no pending tool request for child session '{sid}'")
+        return max(candidates, key=lambda item: item.created_at)
+
+    def grant_tool(
+        self,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+        tool: str = "",
+    ) -> dict[str, Any]:
+        """Grant a child's pending tool request (optionally validating the expected tool name)."""
+        requested = str(tool or "").strip().lower()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("child session manager is closed")
+            request = self._find_tool_request_locked(session_id, request_id)
+            if requested and requested != request.requested_tool:
+                raise ValueError(
+                    f"request {request.id} asks for tool '{request.requested_tool}', not '{requested}'"
+                )
+            tool_name = self._validate_grantable_tool(request.requested_tool)
+            session = self._sessions.get(request.session_id)
+            if session is None:
+                raise ValueError(f"child session '{request.session_id}' not found")
+            request.granted = True
+            request.reply = "granted"
+            request.answered = True
+            request.event.set()
+            self.log(f"[{request.session_id}] tool request {request.id} granted: {tool_name}")
+            self._add_session_log(
+                request.session_id,
+                f"[parent] grant_tool {tool_name} ({request.id})",
+            )
+            return {
+                "granted": True,
+                "status": "granted",
+                "tool": tool_name,
+                "session_id": request.session_id,
+                "request_id": request.id,
+                "mode": "reply",
+            }
+
+    def deny_tool(
+        self,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Deny a child's pending tool request."""
+        reason_text = str(reason or "").strip() or "denied"
+        with self._lock:
+            request = self._find_tool_request_locked(session_id, request_id)
+            request.granted = False
+            request.reply = reason_text
+            request.answered = True
+            request.event.set()
+            self.log(
+                f"[{request.session_id}] tool request {request.id} denied: "
+                f"{request.requested_tool} ({reason_text[:120]})"
+            )
+            self._add_session_log(
+                request.session_id,
+                f"[parent] deny_tool {request.requested_tool} ({request.id}): {reason_text[:200]}",
+            )
+            return {
+                "granted": False,
+                "status": "denied",
+                "tool": request.requested_tool,
+                "session_id": request.session_id,
+                "request_id": request.id,
+                "reason": reason_text,
+                "mode": "reply",
+            }
+
+    def _activate_granted_tool(
+        self,
+        session_id: str,
+        tool_name: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        """Add a granted tool to the child session, waiting for any exclusive resource group."""
+        name = self._validate_grantable_tool(tool_name)
+        resource_key = self._tool_resource_key(name)
+        with self._resource_cond:
+            while True:
+                if self._closed:
+                    return False
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                session = self._sessions.get(session_id)
+                if session is None:
+                    return False
+                if resource_key:
+                    owner = self._active_resource_owners.get(resource_key)
+                    if owner not in (None, session_id):
+                        self._resource_cond.wait(0.1)
+                        continue
+                    self._active_resource_owners[resource_key] = session_id
+                    if resource_key not in session.active_resources:
+                        session.active_resources = tuple(
+                            sorted(set(session.active_resources) | {resource_key})
+                        )
+                if name not in session.allowed_tools:
+                    session.allowed_tools.append(name)
+                agent = session.agent
+                break
+        try:
+            if agent is not None and agent.registry.get(name) is None:
+                tool_registry = build_default_registry(
+                    self.cfg,
+                    overlay=self.overlay,
+                    only={name},
+                    mcp_manager=self.mcp_manager,
+                    confirm=lambda reason: self._confirm_child_action(session, reason),
+                )
+                tool = tool_registry.get(name)
+                if tool is None:
+                    raise RuntimeError(f"tool '{name}' is not available in this configuration")
+                agent.registry.register(tool)
+        except Exception:
+            with self._resource_cond:
+                current = self._sessions.get(session_id)
+                if current is not None:
+                    if current.agent is None or current.agent.registry.get(name) is None:
+                        if name in current.allowed_tools:
+                            current.allowed_tools.remove(name)
+                    if resource_key and self._active_resource_owners.get(resource_key) == session_id:
+                        self._active_resource_owners.pop(resource_key, None)
+                        current.active_resources = tuple(
+                            key for key in current.active_resources if key != resource_key
+                        )
+                    self._resource_cond.notify_all()
+            raise
+        self._save_metadata()
+        self._add_session_log(session_id, f"[session] tool granted: {name}")
+        self._emit_state_changed()
+        return True
 
     def notify_parent(self, session_id: str, message: str) -> dict[str, Any]:
         """Send a non-blocking update/message from a child session to the parent session."""
@@ -942,6 +1331,8 @@ class ChildSessionManager:
                 if session is None:
                     raise ValueError(f"child session '{request.session_id}' not found")
                 request.reply = text
+                if request.kind == "tool_request":
+                    request.granted = bool(_reply_confirms(text))
                 request.answered = True
                 request.event.set()
                 fulfilled = request
@@ -1097,6 +1488,7 @@ class ChildSessionManager:
         for key, owner in list(self._active_resource_owners.items()):
             if owner == session_id:
                 self._active_resource_owners.pop(key, None)
+        self._resource_cond.notify_all()
 
     def _schedule_pending_locked(self) -> None:
         if self._closed:
@@ -1162,10 +1554,13 @@ class ChildSessionManager:
         session.current_tool = ""
         session.current_task = ""
         session.current_task_spec = None
-        session.state = final_state
         session.thread = None
         session.done_event.set()
         self._release_session_resources_locked(session.id)
+        # Persist before publishing the idle state so a reader that sees "idle"
+        # can immediately restart the manager and still load the latest prompt/result.
+        self._save_metadata()
+        session.state = final_state
 
     def _session_worker_loop(self, session_id: str) -> None:
         session = self._sessions.get(session_id)

@@ -474,6 +474,7 @@ class DesktopController(QObject):
                 "report": "reported back to parent session",
                 "question": "question waiting for parent reply",
                 "confirmation_request": "confirmation request waiting for parent reply",
+                "tool_request": "tool request waiting for parent decision",
                 "message": "sent message to parent session",
             }
             self.activity.add(f"[child-session] {sid} {labels.get(kind, 'message for parent session')}")
