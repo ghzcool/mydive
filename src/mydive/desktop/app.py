@@ -84,6 +84,45 @@ def _controller_has_active_child_sessions(controller: Any) -> bool:
         return False
 
 
+def _controller_should_autohide_indicator(controller: Any) -> bool:
+    indicator = getattr(controller, "indicator", None)
+    state_fn = getattr(indicator, "state", None)
+    state = state_fn() if callable(state_fn) else "waiting_wake"
+    return bool(
+        getattr(controller, "_indicator_enabled", False)
+        and getattr(controller, "_indicator_auto_hide", False)
+        and not getattr(controller, "_muted", False)
+        and state == "waiting_wake"
+        and not _controller_has_active_child_sessions(controller)
+    )
+
+
+def _controller_update_indicator_autohide_watch(controller: Any) -> None:
+    timer = getattr(controller, "_indicator_autohide_timer", None)
+    if timer is None:
+        return
+    if _controller_should_autohide_indicator(controller):
+        if not timer.isActive():
+            timer.start()
+    else:
+        timer.stop()
+
+
+def _controller_enforce_indicator_autohide(controller: Any) -> None:
+    if not _controller_should_autohide_indicator(controller):
+        timer = getattr(controller, "_indicator_autohide_timer", None)
+        if timer is not None:
+            timer.stop()
+        return
+    indicator = getattr(controller, "indicator", None)
+    if indicator is None or not indicator.isVisible() or indicator.is_fading_out():
+        return
+    indicator.fade_out(
+        int(getattr(controller, "_indicator_hide_delay_ms", 1200)),
+        int(getattr(controller, "_indicator_fade_ms", 450)),
+    )
+
+
 def _guard_slot(fn):
     """Protect Qt slots/virtual callbacks: log exceptions instead of letting PySide abort the app."""
 
@@ -195,6 +234,11 @@ class DesktopController(QObject):
         self._child_refresh_timer = QTimer(self)
         self._child_refresh_timer.setSingleShot(True)
         self._child_refresh_timer.timeout.connect(self._flush_child_state_refresh)
+        # Enforce auto-hide while idle in waiting_wake, even if the indicator
+        # was shown again without a subsequent state transition.
+        self._indicator_autohide_timer = QTimer(self)
+        self._indicator_autohide_timer.setInterval(200)
+        self._indicator_autohide_timer.timeout.connect(self._enforce_indicator_autohide)
         self.bridge = _Bridge(self)
 
         self.activity = ActivityLog(self.cfg.root / "logs" / "activity.log")
@@ -1369,26 +1413,33 @@ class DesktopController(QObject):
             )
         return tr("Контекст сессии: —")
 
+    @_guard_slot
+    def _enforce_indicator_autohide(self) -> None:
+        _controller_enforce_indicator_autohide(self)
+
     def _sync_indicator(self, state: str, initial: bool = False) -> None:
         if not self._indicator_enabled:
             self.indicator.hide_now()
+            _controller_update_indicator_autohide_watch(self)
             return
         active_children = _controller_has_active_child_sessions(self)
         if (
             self._indicator_auto_hide
             and state == "waiting_wake"
             and not active_children
+            and not getattr(self, "_muted", False)
         ):
             if initial:
                 # Wait until the assistant is actually ready to listen (on_ready) before showing.
                 self.indicator.hide_now()
             elif self.indicator.is_fading_out():
                 # Keep the original hide deadline instead of restarting it on duplicate updates.
+                _controller_update_indicator_autohide_watch(self)
                 return
             elif self.indicator.isVisible():
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
-            # Keep the indicator visible while any child session is still active.
+            # Keep the indicator visible while a child session is active or mute is on.
             try:
                 already_shown = bool(
                     hasattr(self.indicator, "windowOpacity")
@@ -1404,6 +1455,7 @@ class DesktopController(QObject):
             if not already_shown:
                 self.indicator.cancel_fade()
                 self.indicator.show_with_fade()
+        _controller_update_indicator_autohide_watch(self)
 
     @_guard_slot
     def _on_ready_to_listen(self) -> None:
@@ -1951,6 +2003,8 @@ class DesktopController(QObject):
             self._log_window.setWindowIcon(self._icon(self.indicator.state()))
         if hasattr(self, "bound_indicator"):
             self._apply_state(self.indicator.state(), self.indicator.detail())
+        else:
+            _controller_update_indicator_autohide_watch(self)
         self._position_child_dots()
 
     @_guard_slot
@@ -1964,10 +2018,12 @@ class DesktopController(QObject):
                 self._indicator_auto_hide
                 and self.indicator.state() == "waiting_wake"
                 and not _controller_has_active_child_sessions(self)
+                and not getattr(self, "_muted", False)
             ):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             self.indicator.hide_now()
+        _controller_update_indicator_autohide_watch(self)
         self._refresh_child_dots()
 
     def _restore_indicator(self) -> None:
@@ -1999,6 +2055,8 @@ class DesktopController(QObject):
         try:
             if getattr(self, "_service_watchdog", None) is not None:
                 self._service_watchdog.stop()
+            if getattr(self, "_indicator_autohide_timer", None) is not None:
+                self._indicator_autohide_timer.stop()
             self.activity.add("[desktop] quit requested")
         except Exception:  # noqa: BLE001
             pass

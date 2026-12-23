@@ -1717,7 +1717,7 @@ def test_voice_mute_toggle_ignores_wake_word_and_keeps_text_commands():
     assistant.close()
 
 
-def test_muted_indicator_fades_with_auto_hide_and_fade_is_not_restarted(monkeypatch):
+def test_muted_indicator_stays_visible_with_auto_hide_and_fade_deadline_not_restarted(monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -1773,16 +1773,137 @@ def test_muted_indicator_fades_with_auto_hide_and_fade_is_not_restarted(monkeypa
         _indicator_fade_ms=450,
         _muted=True,
     )
-    # Auto-hide now applies while muted too (a muted indicator is not stuck visible).
+    # Mute keeps the indicator visible (no auto-hide fade); if it was hidden it
+    # is shown again and never faded out.
+    calls.clear()
+    controller.indicator._visible = False
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("show", 180) in calls
+    assert not any(call[0] in {"fade_out", "hide_now"} for call in calls)
+    calls.clear()
+    controller.indicator._visible = True
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert not any(call[0] in {"fade_out", "hide_now"} for call in calls)
+    # Unmuting restores auto-hide; repeated waiting_wake updates do not restart its deadline.
+    calls.clear()
+    controller._muted = False
+    controller.indicator._visible = True
+    controller.indicator._fading = False
     DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
     assert ("fade_out", 1200, 450) in calls
-    # Repeated waiting_wake updates while already fading keep the original deadline.
     calls.clear()
     DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
     assert calls == []
     # A different state cancels the fade and shows the indicator again.
     DesktopController._sync_indicator(controller, "thinking", initial=False)
     assert ("cancel_fade",) in calls and ("show", 180) in calls
+
+
+def test_unmuted_indicator_autohide_watchdog_reapplies_fade_and_respects_mute(monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from mydive.desktop.app import DesktopController
+
+    calls: list[tuple[Any, ...]] = []
+
+    class FakeTimer:
+        def __init__(self):
+            self.active = False
+
+        def start(self):
+            self.active = True
+
+        def stop(self):
+            self.active = False
+
+        def isActive(self):
+            return self.active
+
+    class FakeIndicator:
+        def __init__(self):
+            self._visible = True
+            self._fading = False
+            self._ratio = 0.85
+
+        def state(self):
+            return "waiting_wake"
+
+        def isVisible(self):
+            return self._visible
+
+        def is_fading_out(self):
+            return self._fading
+
+        def windowOpacity(self):
+            return self._ratio
+
+        def opacity_level(self):
+            return self._ratio
+
+        def cancel_fade(self):
+            self._fading = False
+            calls.append(("cancel_fade",))
+
+        def show_with_fade(self, duration=180):
+            self._visible = True
+            self._fading = False
+            calls.append(("show", duration))
+
+        def fade_out(self, delay=0, duration=450):
+            self._fading = True
+            calls.append(("fade_out", delay, duration))
+
+        def hide_now(self):
+            self._visible = False
+            self._fading = False
+            calls.append(("hide_now",))
+
+    children: list[dict[str, Any]] = []
+    timer = FakeTimer()
+    controller = types.SimpleNamespace(
+        activity=types.SimpleNamespace(add=lambda line: None),
+        indicator=FakeIndicator(),
+        child_manager=types.SimpleNamespace(list_active_sessions=lambda: list(children)),
+        _indicator_enabled=True,
+        _indicator_auto_hide=True,
+        _indicator_hide_delay_ms=1200,
+        _indicator_fade_ms=450,
+        _indicator_autohide_timer=timer,
+        _muted=False,
+    )
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("fade_out", 1200, 450) in calls
+    assert timer.isActive() is True
+
+    # Even if something re-shows the idle indicator without a state change,
+    # the watchdog re-applies the configured fade-out.
+    calls.clear()
+    controller.indicator._visible = True
+    controller.indicator._fading = False
+    DesktopController._enforce_indicator_autohide(controller)
+    assert ("fade_out", 1200, 450) in calls
+
+    # Muted state keeps the indicator visible and stops the auto-hide watchdog.
+    calls.clear()
+    controller._muted = True
+    controller.indicator._visible = True
+    controller.indicator._fading = False
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert not any(call[0] in {"fade_out", "hide_now"} for call in calls)
+    assert timer.isActive() is False
+    DesktopController._enforce_indicator_autohide(controller)
+    assert not any(call[0] == "fade_out" for call in calls)
+
+    # Active child sessions also suppress auto-hide and the watchdog.
+    calls.clear()
+    controller._muted = False
+    children.append({"session_id": "child-1", "state": "running"})
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert not any(call[0] == "fade_out" for call in calls)
+    assert timer.isActive() is False
 
 
 def test_desktop_controller_mute_toggle_updates_indicator_and_service():

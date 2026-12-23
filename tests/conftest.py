@@ -22,3 +22,14 @@ def _default_ui_language():
     set_language("ru")
     yield
     set_language(previous)
+
+
+@pytest.fixture(autouse=True)
+def _stub_settings_autostart(monkeypatch):
+    """Settings dialog saves in tests must never touch the real Windows Run key."""
+    import importlib.util
+
+    if importlib.util.find_spec("PySide6") is None:
+        return
+    monkeypatch.setattr("mydive.desktop.settings_dialog.is_autostart_enabled", lambda: False)
+    monkeypatch.setattr("mydive.desktop.settings_dialog.set_autostart", lambda *args, **kwargs: None)
