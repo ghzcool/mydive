@@ -19,7 +19,7 @@ from ..audio.wav import AudioClip, pcm16_to_float32
 from ..config import Config
 from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
-from ..speech import get_speech_coordinator, wav_duration_s
+from ..speech import get_speech_coordinator, speech_texts_restatement, wav_duration_s
 from ..stt import create_stt
 from ..tools.base import ToolResult
 from ..tts import create_tts
@@ -318,6 +318,8 @@ class VoiceAssistant:
         self.chunk_max_chars = max(self.chunk_first_max_chars, int(chunk_max_chars))
         self._parent_events: list[str] = []
         self._parent_events_lock = threading.Lock()
+        self._parent_answer_history: dict[tuple[str, str], list[str]] = {}
+        self._parent_history_lock = threading.Lock()
         self._text_commands: list[str] = []
         self._text_commands_lock = threading.Lock()
         self.emergency_callback = emergency_callback
@@ -535,6 +537,84 @@ class VoiceAssistant:
 
     def _take_parent_events(self) -> str | None:
         return self._take_parent_event()
+
+    @staticmethod
+    def _is_child_status_event(text: str) -> bool:
+        head = str(text or "").lstrip()
+        return head.startswith("[Child session report]") or head.startswith("[Child session message]")
+
+    @staticmethod
+    def _is_final_child_report(text: str) -> bool:
+        return str(text or "").lstrip().startswith("[Child session report]")
+
+    @staticmethod
+    def _parent_event_key(text: str) -> tuple[str, str] | None:
+        raw = str(text or "")
+        session_match = re.search(r"(?m)^Session:.*?\(([^()]+)\)", raw)
+        if not session_match:
+            return None
+        session_id = " ".join(session_match.group(1).split()).strip().lower()
+        task_match = re.search(
+            r"(?ms)^Task:\s*(.*?)\n(?:Status|From child|The child sent|Decide whether)",
+            raw,
+        )
+        if task_match:
+            task = task_match.group(1)
+        else:
+            line_match = re.search(r"(?m)^Task:\s*(.+)$", raw)
+            task = line_match.group(1) if line_match else ""
+        task_key = " ".join(str(task).split()).strip()
+        if len(task_key) > 400:
+            task_key = task_key[:400]
+        return session_id, task_key
+
+    def _prior_parent_answers(self, text: str) -> list[str]:
+        if not self._is_child_status_event(text):
+            return []
+        key = self._parent_event_key(text)
+        if key is None:
+            return []
+        with self._parent_history_lock:
+            return list(self._parent_answer_history.get(key, []))
+
+    def _remember_parent_answer(self, event_text: str, answer: str) -> None:
+        message = str(answer or "").strip()
+        if not message or not self._is_child_status_event(event_text):
+            return
+        key = self._parent_event_key(event_text)
+        if key is None:
+            return
+        with self._parent_history_lock:
+            entries = self._parent_answer_history.setdefault(key, [])
+            entries.append(message)
+            del entries[:-6]
+            if len(self._parent_answer_history) > 200:
+                oldest = next(iter(self._parent_answer_history))
+                if oldest != key:
+                    self._parent_answer_history.pop(oldest, None)
+
+    def _parent_answer_is_duplicate(self, event_text: str, answer: str) -> bool:
+        if not self._is_final_child_report(event_text):
+            return False
+        return any(
+            speech_texts_restatement(answer, prior)
+            for prior in self._prior_parent_answers(event_text)
+        )
+
+    def _parent_event_for_agent(self, text: str) -> str:
+        if not self._is_final_child_report(text):
+            return text
+        prior = self._prior_parent_answers(text)
+        if not prior:
+            return text
+        previous = " ".join(prior[-1].split())[:400]
+        return (
+            text.rstrip()
+            + "\n\n[Parent note: you already told the user about this child task earlier: "
+            + f'"{previous}". If this final report only confirms or rephrases that earlier '
+            + "update, call `silent` or finish with an empty answer instead of repeating it in "
+            + "different words.]"
+        )
 
     def _speech_chunks(self, text: str) -> list[str]:
         normalized = " ".join(str(text or "").split())
@@ -1829,12 +1909,14 @@ class VoiceAssistant:
         self._stop_task_event.clear()
         processed = False
         while True:
+            parent_event_text = ""
             if not self._continue():
                 self._stop_task_event.clear()
                 self._set_state("waiting_wake")
                 return processed
             if is_parent_event:
                 cleaned = text.strip()
+                parent_event_text = cleaned
             else:
                 cleaned = self._strip_wake_prefix(text) or text.strip()
                 self._emit_transcript(cleaned)
@@ -1883,7 +1965,12 @@ class VoiceAssistant:
 
                 threading.Thread(target=delayed_progress, daemon=True, name="mydive-progress-timer").start()
             try:
-                answer = self.agent.run(cleaned)
+                agent_input = (
+                    self._parent_event_for_agent(cleaned)
+                    if is_parent_event and parent_event_text
+                    else cleaned
+                )
+                answer = self.agent.run(agent_input)
             except TaskCancelled:
                 cancelled = True
                 answer = ""
@@ -1905,6 +1992,18 @@ class VoiceAssistant:
                 if answer:
                     print(f"[voice] ignoring placeholder child-report answer: {answer!r}", flush=True)
                 answer = ""
+                answer_silent = True
+            if (
+                is_parent_event
+                and answer
+                and not answer_silent
+                and self._parent_answer_is_duplicate(parent_event_text, answer)
+            ):
+                print(
+                    "[voice] duplicate child-report answer suppressed (already voiced for this child task): "
+                    f"{answer[:120]}",
+                    flush=True,
+                )
                 answer_silent = True
             if captured_text:
                 if self.is_muted() or self._is_screen_locked(force=True):
@@ -1930,6 +2029,8 @@ class VoiceAssistant:
                         return True
             if answer:
                 self._emit_answer(answer)
+                if is_parent_event and not answer_silent:
+                    self._remember_parent_answer(parent_event_text, answer)
                 if answer_silent:
                     print(
                         f"[voice] answer marked as not voiced (silent flag): {answer[:120]}",

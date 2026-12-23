@@ -20,7 +20,6 @@ from .memory import MemoryStore, _merge_duplicate_entries, _normalize_entry, _si
 
 DEFAULT_PAGES_DIR = ".mydive/memory_pages"
 PAGE_INDEX_NAME = "index.json"
-MIN_PAGE_CHARS = 160
 MAX_PAGE_CHARS = 2_000_000
 
 
@@ -297,8 +296,9 @@ class MemoryPageStore:
             return ""
         header = [
             "## Memory pages (situational memory; titles/descriptions only, content NOT included)",
-            "Pages hold large thematic memory kept out of main memory to save context. "
-            "When a task or request relates to a page description, use `pages` action='read' to read that page fully. "
+            "Pages hold situational/topic-specific memory kept out of main memory to save context. "
+            "When a task/request relates to a page description, use `pages` action='read' to read it fully; "
+            "save new situational facts to a matching page or create one with `pages` action='save' (title + description). "
             "Never duplicate page content in main memory.",
         ]
         return "\n".join(header + lines)
@@ -360,12 +360,6 @@ class MemoryPageStore:
                 "updated_at": _now_iso(),
             }
             pages.append(meta)
-        # Enforce substantial thematic pages; more entries can be added later.
-        if chars < MIN_PAGE_CHARS:
-            raise ValueError(
-                f"memory page is too small ({chars} chars; minimum {MIN_PAGE_CHARS}); "
-                "keep small facts in main memory or combine a larger thematic section into the page"
-            )
         result = self._write_page_entries(meta, entries, remove_from_main=remove_from_main)
         meta["updated_at"] = _now_iso()
         self._save_index(pages)
@@ -461,14 +455,6 @@ class MemoryPageStore:
         combined = _merge_duplicate_entries(existing_entries + cleaned)
         if _entries_chars(combined) > MAX_PAGE_CHARS:
             raise ValueError(f"page content is too large ({_entries_chars(combined)} chars; max {MAX_PAGE_CHARS})")
-        if _entries_chars(combined) < MIN_PAGE_CHARS:
-            # Roll back a newly appended page metadata entry before failing.
-            if found is None and pages and pages[-1]["id"] == meta["id"]:
-                pages.pop()
-            raise ValueError(
-                f"memory page would be too small ({_entries_chars(combined)} chars; minimum {MIN_PAGE_CHARS}); "
-                "keep small facts in main memory or combine a larger thematic section"
-            )
         result = self._write_page_entries(meta, combined, remove_from_main=True)
         meta["updated_at"] = _now_iso()
         self._save_index(pages)
@@ -626,7 +612,6 @@ class MemoryPageStore:
         page_entries: list[tuple[dict[str, Any], list[str]]] = []
         all_page_entries: list[str] = []
         kept_pages: list[dict[str, Any]] = []
-        released_to_memory: list[str] = []
         removed_page_duplicates = 0
         removed_pages = 0
         for meta in pages:
@@ -645,15 +630,6 @@ class MemoryPageStore:
                     pass
                 removed_pages += 1
                 continue
-            if self.memory_store is not None and _entries_chars(unique) < MIN_PAGE_CHARS:
-                # Avoid tiny pages: keep their facts in main memory instead of a page.
-                released_to_memory.extend(unique)
-                try:
-                    self._page_path(meta).unlink(missing_ok=True)
-                except OSError:
-                    pass
-                removed_pages += 1
-                continue
             page_entries.append((meta, unique))
             kept_pages.append(meta)
 
@@ -662,7 +638,7 @@ class MemoryPageStore:
         if self.memory_store is not None:
             memory_items = self.memory_store.load()
             kept_memory: list[str] = []
-            merged_memory = _merge_duplicate_entries(memory_items + released_to_memory)
+            merged_memory = _merge_duplicate_entries(memory_items)
             removed_from_main += max(0, len(memory_items) - len(_merge_duplicate_entries(memory_items)))
             page_facts = [entry for _meta, entries in page_entries for entry in entries]
             for item in merged_memory:
@@ -690,7 +666,6 @@ class MemoryPageStore:
             "removed_from_main": removed_from_main,
             "removed_page_duplicates": removed_page_duplicates,
             "removed_pages": removed_pages,
-            "released_to_memory": len(released_to_memory),
             "memory_count": len(memory_items),
             "pages": [
                 self._metadata(meta, entries)
@@ -720,11 +695,6 @@ class MemoryPageStore:
             used_ids.add(pid)
             title = " ".join(str(raw.get("title") or pid).split()).strip()[:120] or pid
             description = " ".join(str(raw.get("description") or "").split()).strip()[:400]
-            chars = _entries_chars(entries)
-            if chars < MIN_PAGE_CHARS:
-                # Do not create tiny pages: move their facts back into main memory.
-                memory_entries = list(memory_entries) + entries
-                continue
             if not description:
                 description = title
             meta = {
@@ -743,9 +713,6 @@ class MemoryPageStore:
                 unique_entries.append(entry)
                 page_entries_all.append(entry)
             if not unique_entries:
-                continue
-            if _entries_chars(unique_entries) < MIN_PAGE_CHARS:
-                memory_entries = list(memory_entries) + unique_entries
                 continue
             cleaned_pages.append(meta)
             self._write_page_entries(meta, unique_entries, remove_from_main=False)

@@ -66,6 +66,10 @@ class IndicatorWindow(QWidget):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._start_fade_out)
+        # Failsafe: always finish hiding even if the animation never reports finished.
+        self._fade_finish_timer = QTimer(self)
+        self._fade_finish_timer.setSingleShot(True)
+        self._fade_finish_timer.timeout.connect(self._finish_fade_out)
         self.setWindowOpacity(self._opacity_level)
 
     # --- opacity / width / fade ----------------------------------------
@@ -99,6 +103,7 @@ class IndicatorWindow(QWidget):
 
     def hide_now(self) -> None:
         self._hide_timer.stop()
+        self._fade_finish_timer.stop()
         self._fade_out_pending = False
         if self._fade_anim.state() == QPropertyAnimation.State.Running:
             self._fade_anim.stop()
@@ -107,6 +112,7 @@ class IndicatorWindow(QWidget):
 
     def cancel_fade(self) -> None:
         self._hide_timer.stop()
+        self._fade_finish_timer.stop()
         self._fade_out_pending = False
         if self._fade_anim.state() == QPropertyAnimation.State.Running:
             self._fade_anim.stop()
@@ -116,6 +122,7 @@ class IndicatorWindow(QWidget):
     def show_with_fade(self, duration_ms: int = 180) -> None:
         """Show the indicator (if needed) and animate opacity up to the configured level."""
         self._hide_timer.stop()
+        self._fade_finish_timer.stop()
         self._fade_out_pending = False
         if self._fade_anim.state() == QPropertyAnimation.State.Running:
             self._fade_anim.stop()
@@ -141,6 +148,7 @@ class IndicatorWindow(QWidget):
     def fade_out(self, delay_ms: int = 0, duration_ms: int = 450) -> None:
         """Fade the indicator out smoothly, optionally after a delay, then hide it."""
         self._hide_timer.stop()
+        self._fade_finish_timer.stop()
         if not self.isVisible() and not self._fade_out_pending:
             return
         if self._fade_anim.state() == QPropertyAnimation.State.Running:
@@ -149,24 +157,37 @@ class IndicatorWindow(QWidget):
         self._fade_out_pending = True
         if delay_ms > 0:
             self._hide_timer.start(int(delay_ms))
+            self._fade_finish_timer.start(int(delay_ms) + self._fade_duration_ms + 100)
         else:
             self._start_fade_out()
 
     def _start_fade_out(self) -> None:
+        self._hide_timer.stop()
         if not self.isVisible():
             self._fade_out_pending = False
+            self._fade_finish_timer.stop()
             return
         self._fade_anim.stop()
         self._fade_anim.setDuration(int(getattr(self, "_fade_duration_ms", 450)))
         self._fade_anim.setStartValue(float(self.windowOpacity()))
         self._fade_anim.setEndValue(0.0)
         self._fade_anim.start()
+        self._fade_finish_timer.start(int(getattr(self, "_fade_duration_ms", 450)) + 100)
+
+    def _finish_fade_out(self) -> None:
+        if not self._fade_out_pending:
+            return
+        self._hide_timer.stop()
+        self._fade_finish_timer.stop()
+        self._fade_out_pending = False
+        if self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        self.hide()
+        self.setWindowOpacity(self._opacity_level)
 
     def _on_fade_finished(self) -> None:
-        if self._fade_out_pending and self.windowOpacity() <= 0.01:
-            self._fade_out_pending = False
-            self.hide()
-            self.setWindowOpacity(self._opacity_level)
+        if self._fade_out_pending:
+            self._finish_fade_out()
 
     # --- state ----------------------------------------------------------
     def state(self) -> str:

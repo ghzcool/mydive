@@ -16,15 +16,17 @@ class SkillsTool(Tool):
         "methods that reduce the number of actions/steps or clearly make future tasks faster/better, and were "
         "discovered empirically or taught/suggested by the user. Never save junk, task summaries, common sense, "
         "or obvious advice (e.g. verify result, check errors, read before editing, use the appropriate tool, "
-        "be careful, retry). A skill is an abstract, task-independent technique, tool order, workflow rule or "
-        "pitfall fix that helps with FUTURE different tasks; generalize it to the reusable tool/process/block "
-        "family rather than one narrow sub-type (e.g. a positioning trick found on an image block belongs to "
-        "working with blocks generally, unless inherently specific). It must include NO concrete names, paths, "
-        "URLs, site/project specifics, user data or facts about the current task (use the memory tool for user "
+        "be careful, retry). Every saved skill should have a short purpose-descriptive `name` stating what "
+        "the skill is for (e.g. 'Anchor overlay blocks with auto_height'), shown before the method in the "
+        "prompt; content is an abstract, task-independent technique, tool order, workflow rule or pitfall fix "
+        "that helps with FUTURE different tasks; generalize it to the reusable tool/process/block family rather "
+        "than one narrow sub-type (e.g. a positioning trick found on an image block belongs to working with "
+        "blocks generally, unless inherently specific). It must include NO concrete names, paths, URLs, "
+        "site/project specifics, user data or facts about the current task (use the memory tool for user "
         "facts/preferences). Use action='list' to review (stable [id] shown), action='search' with query, "
         "action='delete' by index/id/content (or batch ids/contents/indices), action='replace' by id/index/content "
-        "with new_content, and action='clear' to erase all. Learned skills are included in the system prompt; "
-        "duplicates and near-duplicates are merged into one entry on save."
+        "with new_content (and optional name), and action='clear' to erase all. Learned skills are included in "
+        "the system prompt; duplicates and near-duplicates are merged into one entry on save."
     )
     parameters = {
         "type": "object",
@@ -36,8 +38,12 @@ class SkillsTool(Tool):
             },
             "operations": {
                 "type": "array",
-                "description": "For action='batch': list of operations {action:'save'|'delete'|'replace'|'search'|'list', content?, new_content?, id?, index?, ids?, contents?, indices?, query?}.",
+                "description": "For action='batch': list of operations {action:'save'|'delete'|'replace'|'search'|'list', name?, content?, new_content?, id?, index?, ids?, contents?, indices?, query?}.",
                 "items": {"type": "object"},
+            },
+            "name": {
+                "type": "string",
+                "description": "Short purpose-descriptive skill name (save/replace), e.g. 'Anchor overlay blocks with auto_height'; says what the skill is for.",
             },
             "content": {
                 "type": "string",
@@ -132,6 +138,7 @@ class SkillsTool(Tool):
     def run(
         self,
         action: str,
+        name: str | None = None,
         content: str | None = None,
         index: int | None = None,
         id: str | None = None,  # noqa: A002 - tool schema name
@@ -142,7 +149,7 @@ class SkillsTool(Tool):
         query: str | None = None,
         operations: list[dict[str, Any]] | None = None,
     ) -> ToolResult:
-        from ..memory import entry_id
+        from ..memory import entry_id, parse_skill_entry
 
         action = str(action).lower()
         if action == "batch":
@@ -165,6 +172,7 @@ class SkillsTool(Tool):
                 try:
                     result = self.run(
                         action=op_action,
+                        name=op.get("name"),
                         content=op.get("content"),
                         new_content=op.get("new_content"),
                         index=op.get("index"),
@@ -185,7 +193,7 @@ class SkillsTool(Tool):
         if action == "save":
             if content is None or not str(content).strip():
                 raise ValueError("content is required for action='save'")
-            idx = self.store.save(str(content))
+            idx = self.store.save(str(content), name=name)
             items = self.store.load()
             stored = items[idx - 1] if 0 < idx <= len(items) else self._normalize(content)
             return ToolResult(text=f"Saved general skill (#{idx}): {stored}")
@@ -236,8 +244,16 @@ class SkillsTool(Tool):
             updated_text = self._normalize(new_content)
             if not updated_text:
                 raise ValueError("new_content is required for action='replace'")
-            updated_text = self.store.validate(updated_text)
             old_text = items[target_index]
+            old_name, _old_content = parse_skill_entry(old_text)
+            new_bracket_name, _new_content = parse_skill_entry(updated_text)
+            if name is not None and str(name).strip():
+                effective_name = str(name)
+            elif new_bracket_name:
+                effective_name = None  # allow bracket-prefixed new_content to set the name
+            else:
+                effective_name = old_name or None
+            updated_text = self.store.validate(updated_text, name=effective_name)
             items[target_index] = updated_text
             self.store.replace(items)
             return ToolResult(

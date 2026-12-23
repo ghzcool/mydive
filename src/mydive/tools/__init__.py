@@ -43,6 +43,7 @@ from .skills import SkillsTool
 from .speak import SpeakTool
 from .state import StateTool
 from .sync import SyncTool
+from .tool_feedback import ToolFeedbackTool
 from .system import SystemTool
 from .view_image import ViewImageTool
 from .webui import WebUITool
@@ -69,6 +70,7 @@ BUILTIN_TOOL_CLASSES: dict[str, type[Tool]] = {
     "memory": MemoryTool,
     "pages": PagesTool,
     "skills": SkillsTool,
+    "tool_feedback": ToolFeedbackTool,
     "settings": SettingsTool,
     "automations": AutomationTool,
     "input_queue": InputQueueTool,

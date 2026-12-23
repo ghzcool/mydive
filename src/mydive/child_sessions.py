@@ -805,8 +805,10 @@ class ChildSessionManager:
             "Decide whether the user needs a spoken reply. If this result adds nothing new, duplicates an "
             "answer or announcement already spoken, or no user-facing voice output is needed, finish with an "
             "empty string (no text at all; never write words like 'пусто' or 'empty') so nothing is voiced. "
-            "Otherwise briefly inform the user about the outcome in their language without repeating the task, "
-            "and never start a second narration while another speech is active."
+            "If you already told the user about this child task's progress/result earlier, do NOT repeat it "
+            "in different words: finish with an empty string instead. Otherwise briefly inform the user "
+            "about the outcome in their language without repeating the task, and never start a second "
+            "narration while another speech is active."
         )
         return "\n".join(lines)
 
@@ -911,7 +913,8 @@ class ChildSessionManager:
                 "The child sent this update without waiting for a reply. If it needs new instructions "
                 f"or an answer, send them with child_sessions action=\"send\" session_id=\"{session.id}\" "
                 "message=\"...\". If no user-facing update is needed, do not voice anything (use `silent` "
-                "or finish with an empty answer)."
+                "or finish with an empty answer). If you do voice an update, never repeat the same "
+                "information in different words when the child's final report arrives."
             ),
         ]
         return "\n".join(lines)

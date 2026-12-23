@@ -299,6 +299,9 @@ log_dir = ".mydive/shell"     # background job log directory
 timeout_s = 60
 max_output_chars = 6000
 
+[tools.tool_feedback]
+path = ".mydive/tool_feedback.jsonl"  # appended feedback records about tool behavior/improvements
+
 [tools.browser]
 headless = true            # hide MyDive's own automation browser (menu option «Скрытый браузер»)
 channel = ""               # "" = auto (Chrome, then Edge); or "chrome"/"msedge"

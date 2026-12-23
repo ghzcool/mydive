@@ -115,6 +115,7 @@ def run_selfcheck() -> int:
         "mydive.companion.tunnel",
         "mydive.tools.memory",
         "mydive.tools.pages",
+        "mydive.tools.tool_feedback",
         "mydive.desktop.companion_ui",
         "cryptography",
         "qrcode",

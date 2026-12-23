@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,40 @@ def test_indicator_renders_all_states(qapp):
     assert not window.grab().isNull()
     window.set_context(1.5)
     assert window.context_ratio() == pytest.approx(1.0)
+    window.close()
+
+
+def test_indicator_auto_hide_fade_hides_and_fallback_never_leaves_it_visible(qapp):
+    window = IndicatorWindow()
+    window.show_with_fade(0)
+    qapp.processEvents()
+    assert window.isVisible() is True
+    window.fade_out(0, 80)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and window.isVisible():
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert window.isVisible() is False
+    assert window.is_fading_out() is False
+
+    # Even if the opacity animation never reports finished, the failsafe hides the window.
+    window.show_with_fade(0)
+    qapp.processEvents()
+    window.fade_out(0, 10000)
+    assert window.is_fading_out() is True
+    window._finish_fade_out()
+    assert window.isVisible() is False
+    assert window.is_fading_out() is False
+
+    # A queued fade-out cancelled by a new state/show does not hide the indicator.
+    window.show_with_fade(0)
+    qapp.processEvents()
+    window.fade_out(600, 450)
+    window.cancel_fade()
+    window.set_state("speaking")
+    qapp.processEvents()
+    assert window.isVisible() is True
+    window.hide_now()
     window.close()
 
 

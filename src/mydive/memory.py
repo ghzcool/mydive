@@ -36,6 +36,23 @@ _SKILL_PLACEHOLDERS = {
     "без навыка",
 }
 
+_SKILL_NAME_MAX = 80
+_SKILL_NAME_PLACEHOLDERS = {
+    "skill",
+    "new skill",
+    "unnamed",
+    "name",
+    "title",
+    "general skill",
+    "learned skill",
+    "навык",
+    "новый навык",
+    "без названия",
+    "название",
+    "общий навык",
+}
+_SKILL_ENTRY_RE = re.compile(r"^\[([^\]\n]{2,120})\]\s+(.+)$", re.DOTALL)
+
 _SKILL_LOW_VALUE_RE = re.compile(
     r"^(?:(?:always|never)\s+)?(?:"
     r"be careful|be attentive|double[- ]?check(?:\s+(?:the\s+)?(?:result|work|output|answer|changes?))?|"
@@ -106,6 +123,65 @@ def entry_id(text: str) -> str:
 
 def _normalize_entry(text: str) -> str:
     return " ".join(str(text or "").split()).strip()
+
+
+def validate_skill_name(name: str) -> str:
+    """Validate and normalize a concise skill name that describes what the skill is for."""
+    value = _normalize_entry(name)
+    if not value:
+        raise ValueError("skill name must not be empty")
+    if "[" in value or "]" in value:
+        raise ValueError("skill name must not contain brackets")
+    if len(value) < 3:
+        raise ValueError("skill name is too short")
+    if value.lower().replace("ё", "е").strip(" .!?:;") in _SKILL_NAME_PLACEHOLDERS:
+        raise ValueError("skill name must describe what the skill is for, not a placeholder")
+    if not re.search(r"[0-9a-zа-я]", value.lower()):
+        raise ValueError("skill name must contain letters or digits")
+    if len(value) > _SKILL_NAME_MAX:
+        trimmed = value[:_SKILL_NAME_MAX]
+        if " " in trimmed:
+            trimmed = trimmed.rsplit(" ", 1)[0]
+        value = trimmed.rstrip(" -—:;,.!?")
+    return value
+
+
+def parse_skill_entry(entry: str) -> tuple[str, str]:
+    """Split a stored skill line into (name, content); legacy unnamed lines return name=''."""
+    text = _normalize_entry(entry)
+    match = _SKILL_ENTRY_RE.match(text)
+    if match:
+        name = _normalize_entry(match.group(1))
+        content = _normalize_entry(match.group(2))
+        if name and content:
+            return name, content
+    return "", text
+
+
+def format_skill_entry(name: str | None, content: str) -> str:
+    clean_content = _normalize_entry(content)
+    clean_name = _normalize_entry(name) if name else ""
+    if clean_name:
+        return f"[{clean_name}] {clean_content}"
+    return clean_content
+
+
+def derive_skill_name(content: str) -> str:
+    """Derive a short purpose-descriptive name when a caller did not provide one."""
+    text = _normalize_entry(content)
+    clause = re.split(r"[.!?;:](?:\s|$)", text, maxsplit=1)[0].strip()
+    words = clause.split()
+    if len(words) > 9:
+        clause = " ".join(words[:9])
+    clause = clause.strip(" -—:;,.!?")
+    if len(clause) < 3:
+        clause = "General skill"
+    return validate_skill_name(clause)
+
+
+def skill_display_text(entry: str) -> str:
+    name, content = parse_skill_entry(entry)
+    return f"{name} — {content}" if name else content
 
 
 def _similar_entries(first: str, second: str) -> bool:
@@ -254,20 +330,30 @@ class SkillStore(MemoryStore):
         super().__init__(path, header=SKILLS_HEADER)
 
     @staticmethod
-    def validate(text: str) -> str:
+    def validate(text: str, name: str | None = None) -> str:
         item = _normalize_entry(text)
         if not item:
             raise ValueError("skill content must not be empty")
-        if is_low_value_skill(item):
+        parsed_name, content = parse_skill_entry(item)
+        if not content:
+            raise ValueError("skill content must not be empty")
+        if is_low_value_skill(content):
             raise ValueError(
                 "skill rejected: too generic/obvious, junk, or overly narrow. Save only a non-obvious "
                 "method that saves actions or clearly improves quality, found empirically or taught by the user, "
                 "and expressed as a general approach for the reusable tool/block family (not one sub-type or task)."
             )
-        return item
+        provided_name = str(name or "").strip()
+        if provided_name:
+            clean_name = validate_skill_name(provided_name)
+        elif parsed_name:
+            clean_name = validate_skill_name(parsed_name)
+        else:
+            clean_name = ""
+        return format_skill_entry(clean_name, content) if clean_name else content
 
-    def save(self, text: str) -> int:
-        item = self.validate(text)
+    def save(self, text: str, name: str | None = None) -> int:
+        item = self.validate(text, name=name)
         return super().save(item)
 
     def as_prompt(self) -> str:
@@ -276,8 +362,13 @@ class SkillStore(MemoryStore):
             return ""
         lines = [
             "## Learned general skills (reusable across tasks)",
-            "These abstract skills were learned from earlier work. Apply them whenever they are relevant "
-            "to a new task; they intentionally contain no task-specific details:",
+            "Each skill has a short purpose-descriptive name (bold) followed by the reusable method. "
+            "Apply relevant skills to new tasks; they intentionally contain no task-specific details:",
         ]
-        lines.extend(f"- {item}" for item in items)
+        for item in items:
+            name, content = parse_skill_entry(item)
+            if name:
+                lines.append(f"- **{name}** — {content}")
+            else:
+                lines.append(f"- {content}")
         return "\n".join(lines)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -190,14 +191,17 @@ def test_skill_store_and_tool(tmp_path: Path):
 
 
 def test_agent_injects_skills_and_auto_learns(tmp_path: Path):
+    from mydive.memory import parse_skill_entry
+
     store = SkillStore(tmp_path / "skills.md")
     store.save("Always verify focus before typing.")
     learned = "Use block anchor and auto_height together when positioning blocks to avoid manual resize corrections."
+    learned_name = "Anchor overlay blocks with auto_height"
     llm = ScriptedLLM(
         [
             LLMResponse(tool_calls=[ToolCall(id="c1", name="echo", arguments={"text": "hi"})]),
             LLMResponse(content="All done."),
-            LLMResponse(content=learned),
+            LLMResponse(content=json.dumps({"name": learned_name, "content": learned})),
         ]
     )
     registry = ToolRegistry()
@@ -205,11 +209,55 @@ def test_agent_injects_skills_and_auto_learns(tmp_path: Path):
     agent = Agent(llm, registry, skill_store=store, auto_learn_skills=True)
     assert "Always verify focus before typing." in agent.messages[0]["content"]
     assert agent.run("do the task") == "All done."
-    assert _wait_until(lambda: learned in store.load())
-    assert len(store.load()) == 2
+    assert _wait_until(lambda: len(store.load()) == 2)
+    entries = store.load()
+    assert any(parse_skill_entry(item) == (learned_name, learned) for item in entries)
+    assert f"**{learned_name}**" in store.as_prompt() and learned in store.as_prompt()
     extraction_prompt = str(llm.calls[-1][0].get("content") or "")
     assert "generalize" in extraction_prompt.lower()
     assert "action" in extraction_prompt.lower() and "user" in extraction_prompt.lower()
+    assert "name" in extraction_prompt.lower() and "what the skill is for" in extraction_prompt.lower()
+
+
+def test_skill_names_describe_purpose_in_store_prompt_and_tool(tmp_path: Path):
+    from mydive.memory import parse_skill_entry, validate_skill_name
+
+    store = SkillStore(tmp_path / "skills.md")
+    content = "Use block anchor and auto_height together when positioning blocks to avoid manual resize corrections."
+    name = "Anchor overlay blocks with auto_height"
+    store.save(content, name=name)
+    stored = store.load()
+    assert stored == [f"[{name}] {content}"]
+    assert parse_skill_entry(stored[0]) == (name, content)
+    prompt = store.as_prompt()
+    assert f"- **{name}** — {content}" in prompt
+
+    with pytest.raises(ValueError, match="placeholder"):
+        store.save(content, name="skill")
+    with pytest.raises(ValueError, match="brackets"):
+        validate_skill_name("bad [name]")
+    long_name = " ".join(["descriptive"] * 12)
+    assert len(validate_skill_name(long_name)) <= 80
+
+    tool = SkillsTool({"_root": str(tmp_path), "path": "skills.md"})
+    tool_name = "Batch independent file reads in one call"
+    tool.run(action="save", name=tool_name, content="Use batch_files for several related reads instead of repeated single reads.")
+    listed = tool.run(action="list").text
+    assert tool_name in listed and "batch_files" in listed
+    replaced = tool.run(
+        action="replace",
+        content="batch_files",
+        new_content="Use batch_files to read several related files in one call and reduce round trips.",
+    ).text
+    assert "Replaced" in replaced
+    renamed = tool.run(
+        action="replace",
+        content="round trips",
+        name="Batch related file operations",
+        new_content="Use batch_files to read several related files in one call and reduce round trips.",
+    ).text
+    assert "Batch related file operations" in renamed
+    assert "name" in json.dumps(tool.schema(), ensure_ascii=False)
 
 
 def test_skill_quality_guard_rejects_junk_obvious_and_overly_narrow(tmp_path: Path):
@@ -1669,7 +1717,7 @@ def test_voice_mute_toggle_ignores_wake_word_and_keeps_text_commands():
     assistant.close()
 
 
-def test_muted_indicator_stays_visible_with_auto_hide(monkeypatch):
+def test_muted_indicator_fades_with_auto_hide_and_fade_is_not_restarted(monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -1681,14 +1729,15 @@ def test_muted_indicator_stays_visible_with_auto_hide(monkeypatch):
 
     class FakeIndicator:
         def __init__(self):
-            self._visible = False
+            self._visible = True
+            self._fading = False
             self._ratio = 0.85
 
         def isVisible(self):
             return self._visible
 
         def is_fading_out(self):
-            return False
+            return self._fading
 
         def windowOpacity(self):
             return self._ratio
@@ -1697,16 +1746,21 @@ def test_muted_indicator_stays_visible_with_auto_hide(monkeypatch):
             return self._ratio
 
         def cancel_fade(self):
+            self._fading = False
             calls.append(("cancel_fade",))
 
         def show_with_fade(self, duration=180):
             self._visible = True
+            self._fading = False
             calls.append(("show", duration))
 
         def fade_out(self, delay=0, duration=450):
+            self._fading = True
             calls.append(("fade_out", delay, duration))
 
         def hide_now(self):
+            self._visible = False
+            self._fading = False
             calls.append(("hide_now",))
 
     controller = types.SimpleNamespace(
@@ -1719,14 +1773,16 @@ def test_muted_indicator_stays_visible_with_auto_hide(monkeypatch):
         _indicator_fade_ms=450,
         _muted=True,
     )
-    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
-    assert not any(call[0] in {"fade_out", "hide_now"} for call in calls)
-    assert ("show", 180) in calls
-    # Unmuting restores the normal auto-hide fade-out while waiting for the wake word.
-    calls.clear()
-    controller._muted = False
+    # Auto-hide now applies while muted too (a muted indicator is not stuck visible).
     DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
     assert ("fade_out", 1200, 450) in calls
+    # Repeated waiting_wake updates while already fading keep the original deadline.
+    calls.clear()
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert calls == []
+    # A different state cancels the fade and shows the indicator again.
+    DesktopController._sync_indicator(controller, "thinking", initial=False)
+    assert ("cancel_fade",) in calls and ("show", 180) in calls
 
 
 def test_desktop_controller_mute_toggle_updates_indicator_and_service():

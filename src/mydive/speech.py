@@ -18,6 +18,76 @@ def normalize_speech_text(text: str) -> str:
     return " ".join(value.split())
 
 
+_SPEECH_SUFFIX_RE = re.compile(
+    r"(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ией|иях|иям|ов|ев|ам|ям|ах|ях|ом|ем|"
+    r"ой|ей|ий|ый|ая|яя|ое|ее|ые|ие|ую|юю|а|я|о|е|и|ы|у|ю|ь)$"
+)
+_SPEECH_STOPWORDS = frozenset(
+    {
+        "это", "этот", "эта", "эти", "этого", "этой", "этом", "как", "так", "уже",
+        "еще", "все", "всё", "что", "чтобы", "или", "для", "при", "над", "под", "без",
+        "про", "через", "после", "перед", "между", "тоже", "также", "только", "очень",
+        "можно", "нужно", "было", "были", "быть", "есть", "его", "ее", "её", "их",
+        "она", "они", "оно", "если", "когда", "тогда", "там", "тут", "здесь", "меня",
+        "тебя", "вас", "нам", "вам", "мой", "твой", "свой", "наш", "ваш", "который",
+        "которая", "которое", "которые", "сессия", "сессии", "сессию", "сообщает",
+        "сообщил", "сообщила", "сообщение", "готово", "выполнено", "сделано", "задача",
+        "задачи", "задачу", "результат", "статус", "отчет", "отчёт", "работа",
+        "работает", "работу", "пожалуйста",
+        "the", "and", "that", "this", "with", "have", "has", "was", "were", "are",
+        "for", "from", "done", "ready", "completed", "status", "report", "session",
+        "task", "result", "already", "now", "will", "can", "could", "should", "just",
+        "very",
+    }
+)
+
+
+def _speech_stem(word: str) -> str:
+    stem = _SPEECH_SUFFIX_RE.sub("", word)
+    if len(stem) < 3:
+        stem = word
+    return stem[:6]
+
+
+def speech_content_tokens(text: str) -> list[str]:
+    """Return coarse content-word stems used to detect paraphrased duplicates."""
+    words = normalize_speech_text(text).split()
+    tokens: list[str] = []
+    for word in words:
+        if len(word) < 3 or word in _SPEECH_STOPWORDS:
+            continue
+        stem = _speech_stem(word)
+        if stem not in tokens:
+            tokens.append(stem)
+    return tokens
+
+
+def speech_texts_restatement(first: str, second: str) -> bool:
+    """Return True when two answers communicate essentially the same thing in different words."""
+    if speech_texts_similar(first, second):
+        return True
+    a = normalize_speech_text(first)
+    b = normalize_speech_text(second)
+    if not a or not b:
+        return False
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 12 and shorter in longer and len(shorter) / float(len(longer)) >= 0.6:
+        return True
+    ratio = 0.0
+    if min(len(a), len(b)) >= 16:
+        ratio = difflib.SequenceMatcher(None, a, b).ratio()
+        if ratio >= 0.62:
+            return True
+    tokens_a = speech_content_tokens(first)
+    tokens_b = speech_content_tokens(second)
+    shared = set(tokens_a) & set(tokens_b)
+    if len(shared) >= 2:
+        overlap = (2.0 * len(shared)) / float(len(tokens_a) + len(tokens_b))
+        if overlap >= 0.5 and ratio >= 0.48:
+            return True
+    return False
+
+
 def speech_texts_similar(first: str, second: str) -> bool:
     """Return True when two utterances are essentially the same for duplicate suppression."""
     a = normalize_speech_text(first)

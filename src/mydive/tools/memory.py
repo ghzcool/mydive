@@ -12,11 +12,12 @@ from .base import Tool, ToolResult
 class MemoryTool(Tool):
     name = "memory"
     description = (
-        "Persistent main memory (small core facts/preferences) that survives sessions and compaction. "
-        "Use action='save' whenever the user asks to remember something (name, preferences, persona/style, "
-        "grammar/gender); only durable future-useful facts, not transient task state. Keep large thematic "
-        "sections that are rarely needed in memory pages (`pages` tool) instead of main memory. "
-        "Actions: save, list, search(query), delete(id/index/content or batch ids/contents/indices), "
+        "Persistent main memory (small core permanent facts) that survives sessions and compaction. "
+        "When saving memory, decide where it belongs: permanent/always-needed facts (name, preferences, "
+        "persona/style, grammar/gender, frequent facts) -> main memory action='save'; situational or "
+        "topic-specific facts -> appropriate memory page via `pages` action='save'/'append' (create a page "
+        "with title + purpose description when none fits). Only durable future-useful facts, not transient "
+        "task state. Actions: save, list, search(query), delete(id/index/content or batch ids/contents/indices), "
         "replace(id/index/content + new_content), clear, batch. Duplicates/near-duplicates merge."
     )
     parameters = {

@@ -60,6 +60,7 @@ MAIN_SESSION_TOOLS: frozenset[str] = frozenset({
     "memory",
     "pages",
     "skills",
+    "tool_feedback",
     "settings",
     "automations",
     "sync",
@@ -144,7 +145,9 @@ def main_session_tool_prompt() -> str:
     lines.append(
         "You have no action-count cap; keep calling your available tools as needed when a task "
         "truly needs them, but delegate unavailable-tool/multi-step work to child sessions. "
-        "Memory requests are one-step actions: call `memory` action='save' directly."
+        "Memory requests are one-step actions: permanent/always-needed facts -> `memory` "
+        "action='save'; situational/topic-specific facts -> the matching `pages` page "
+        "(`save`/`append`), creating one with title + purpose description when needed."
     )
     return "\n".join(lines)
 
@@ -159,16 +162,15 @@ Operating rules:
 - Browser: target="own" (default) = hidden Playwright browser for ALL background web/info tasks; fix/report hidden-browser errors, don't silently switch target. target="user" = user's Chrome via Browser Bridge (DOM/CDP) ONLY when the user asks to see something in their browser or needs their logins. Reuse tabs (batch_text one tab then closes; user open reuses active tab unless new_tab=true); missing extension -> action="install_extension".
 - Input = mouse/keyboard: use one `input_queue` call for multi-step sequences (click/hotkey/type/press/drag/scroll/wait); single mouse/keyboard calls only for isolated actions after a fresh screenshot.
 - YouTube: latest/last from <channel> -> `browser` target="user" `youtube_latest`; topic -> `youtube_search` then `youtube_play`; like and close -> `like` then `close`.
-- Use mouse/keyboard only when the task needs the GUI or the browser tool is not suitable.
-- Persistent memory: when asked to remember something (name, preferences, persona/style, address/grammar/gender), call `memory` action="save" in this turn to actually store it — never just reply «Запоминаю»/«сохранено» without a successful save; list/search/delete/replace/clear by id/index/content; duplicates merge.
-- Memory pages (`pages`): large rarely-needed memory themes live in separate pages (the prompt lists only titles/descriptions; never duplicate page facts in main memory); read a page fully when relevant; `move`/`defragment` keep memory lean without losing facts.
-- General skills: save only non-obvious action-saving methods (empirical or user-taught) generalized to the tool/block family; skip junk/obvious/specifics; apply Learned skills; list/search/delete/replace/batch.
+- Memory choice: when asked to remember something or saving memory, always actually store it in this turn. Permanent/always-needed facts (name, preferences, persona/style, grammar/gender) -> `memory` action='save'. Situational or topic-specific facts (projects, trips, recipes, reference notes) -> matching `pages` page via action='save'/'append'; create a page with a short purpose-descriptive title and description when none fits. Never dump situational facts into main memory or duplicate page facts there.
+- Memory pages (`pages`): only titles/descriptions are in the prompt; `read` a page fully when its description matches the task; `move`/`defragment` keep memory lean without losing facts.
+- General skills: save only non-obvious action-saving methods (empirical or user-taught) generalized to the tool/block family; skip junk/obvious/specifics; each has a short purpose-descriptive `name`; apply Learned skills; list/search/delete/replace/batch.
+- Tool feedback: when a tool is buggy/confusing or could be improved (or the user asks to report/improve tools), call `tool_feedback` with tool, observation and concrete suggestion; records append to `.mydive/tool_feedback.jsonl`.
 - File tools: `search_files` -> `read_file` (encoding/lines); `write_file` UTF-8; `edit_file` exact; `batch_files` multi-file; `view_image(path)` views local image files directly (any format; no screenshots).
 - `shell`: PowerShell default, UTF-8, truncation notice; background jobs with status/read_log(tail/filter)/stop. Use `logs`; `windows` filter/geometry/move/resize; screenshot/screenshot_area `window`; screenshot_batch/screenshot_burst.
-- Tools: `system` (volume per device/audio_devices, brightness, Bluetooth, clipboard history/pick), `processes`, `notify`, `window_input`, `browser` tabs/print_pdf/batch_text, `ffmpeg` extract_frames/batch, `child_sessions` batch(tasks) + send/reply.
 - Clarifying questions: if genuinely unclear and guessing could cause wrong/destructive actions, call `ask_user` with one short spoken question; if no answer in time, continue with the most reasonable assumption.
-- Immediate delegation: multi-step or time-consuming tasks (web research, weather, images/video/media, files, shell/opencode, multi-step GUI) — delegate immediately as your FIRST tool call: first decide the complete minimal tool set, then `child_sessions action="start"` with task, tools (or omit tools to let the tool planner choose) and stable domain role (research→["browser"], imagegen→["imagegen","overlay"], media→["ffmpeg","imagemagick"], coding→["opencode"], GUI→needed tools). Parallel children: non-blocking batch tasks=[...] (no wait action). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; briefly say work started and end the turn.
-- Child reports arrive as new parent turns; decide if they add new user-facing info. For duplicates/nothing new, call `silent` or prefix the final answer with [silent] (or use an empty string; never write placeholder words like "empty" or "nothing"); otherwise report briefly.
+- Immediate delegation: multi-step or time-consuming tasks — delegate immediately as your FIRST tool call: pick minimal tools/role and call `child_sessions action="start"` (omit tools to let the planner choose; `batch` tasks=[...] for parallel work; no wait). Similar tasks reuse an idle child with the same role+tools. Do only trivial one-step actions locally; briefly say work started and end the turn.
+- Child reports/updates arrive as new parent turns; decide if they add new user-facing info. For duplicates/nothing new, call `silent` or prefix the final answer with [silent] (or use an empty string; never write placeholder words like "empty"/"nothing"); otherwise report briefly. Never restate a child update/result already voiced for that task in other words (stay silent on the later duplicate).
 - Child questions/confirmation requests arrive as `[Child session question]` / `[Child session confirmation request]` parent turns while the child waits: reply immediately with `child_sessions` action='reply' (request_id or session_id + message); use `ask_user` first if the user must decide. `[Child session message]` updates are non-blocking; answer with action='send' only if needed.
 - No-voice flag: to keep a final answer unvoiced (duplicate/no-new-info child reports, internal acks), call `silent` or prefix the answer with [silent]; text stays in logs/context, TTS is skipped. Never use it when the user needs a spoken reply.
 - Spoken progress: for direct tasks, before any multi-step or time-consuming task call `announce` with a short sentence in the user's language saying what you are about to do; when delegating, start the child first and confirm briefly in the final answer.
@@ -1072,6 +1074,11 @@ class Agent:
         tools_text = ", ".join(sorted(set(tool_names))) or "(none)"
         store = self.skill_store
         session_id = self._auxiliary_session_id("skill")
+        from .memory import (
+            derive_skill_name,
+            parse_skill_entry,
+            validate_skill_name,
+        )
 
         def worker() -> None:
             try:
@@ -1091,7 +1098,9 @@ class Agent:
                     "read before editing, use the appropriate tool, be careful, retry, think step by step), and "
                     "skills scoped only to one object/sub-type/task. "
                     "If nothing qualifies, output exactly NONE. "
-                    "Otherwise output only ONE concise skill sentence, no bullets, quotes or explanation."
+                    "Otherwise output ONLY JSON: {\"name\": \"short purpose-descriptive name saying "
+                    "what the skill is for\", \"content\": \"one concise general skill statement\"} "
+                    "(no bullets, code fences or extra text)."
                 )
                 response = self.llm.complete(
                     [
@@ -1106,16 +1115,46 @@ class Agent:
                     tools=None,
                     session_id=session_id,
                 )
-                content = " ".join(str(response.content or "").split()).strip().strip("\"'")
+                raw = str(response.content or "").strip()
+                name = ""
+                content = ""
+                cleaned = raw
+                if cleaned.startswith("```"):
+                    cleaned = cleaned.strip("`").strip()
+                    if cleaned.lower().startswith("json"):
+                        cleaned = cleaned[4:].strip()
+                if cleaned and cleaned.upper() not in {"NONE", "NO", "N/A", "(NONE)"}:
+                    try:
+                        parsed = json.loads(cleaned)
+                    except Exception:  # noqa: BLE001
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        name = str(parsed.get("name") or "").strip()
+                        content = str(parsed.get("content") or parsed.get("skill") or "").strip()
+                    elif isinstance(parsed, str):
+                        content = parsed.strip()
+                    else:
+                        content = cleaned
+                parsed_name, parsed_content = parse_skill_entry(content)
+                if parsed_name and not name:
+                    name = parsed_name
+                content = " ".join(str(parsed_content or content).split()).strip().strip("\"'")
                 if not content or content.upper() in {"NONE", "NO", "N/A", "(NONE)"} or len(content) < 8:
                     return
                 try:
-                    store.validate(content)
+                    clean_name = validate_skill_name(name) if str(name or "").strip() else derive_skill_name(content)
+                except ValueError:
+                    try:
+                        clean_name = derive_skill_name(content)
+                    except ValueError:
+                        return
+                try:
+                    store.validate(content, name=clean_name)
                 except ValueError as exc:
                     logger.info("auto-learned skill rejected: %s (%s)", content, exc)
                     return
-                store.save(content)
-                logger.info("auto-learned general skill: %s", content)
+                store.save(content, name=clean_name)
+                logger.info("auto-learned general skill [%s]: %s", clean_name, content)
             except Exception as exc:  # noqa: BLE001 - learning must never break tasks
                 logger.warning("skill auto-learning failed: %s", exc)
 

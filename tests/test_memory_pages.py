@@ -13,7 +13,7 @@ from mydive.app import build_agent
 from mydive.config import Config
 from mydive.llm.base import LLMClient, LLMResponse, ToolCall
 from mydive.memory import MemoryStore, entry_id
-from mydive.memory_pages import MIN_PAGE_CHARS, MemoryPageStore, split_entries
+from mydive.memory_pages import MemoryPageStore, split_entries
 from mydive.tools.base import ToolRegistry
 from mydive.tools.memory import MemoryTool
 from mydive.tools.pages import DEFAULT_LLM_SESSION_ID, PagesTool
@@ -52,14 +52,17 @@ def _stores(tmp_path: Path) -> tuple[MemoryStore, MemoryPageStore]:
     return memory, pages
 
 
-def test_page_store_crud_index_is_content_free_and_enforces_minimum(tmp_path: Path):
+def test_page_store_crud_index_is_content_free_and_allows_small_pages(tmp_path: Path):
     memory, pages = _stores(tmp_path)
     memory.save("User lives in Tallinn")
     assert pages.list_pages() == []
     assert pages.as_prompt() == ""
 
-    with pytest.raises(ValueError, match="too small"):
-        pages.save_page(title="Tiny", description="too small", content="short fact")
+    # Tiny pages are allowed: a single situational fact can live in its own page.
+    tiny = pages.save_page(title="Tiny", description="Coffee preference", content="short fact")
+    assert tiny["id"] == "tiny" and tiny["entries"] == 1 and tiny["chars"] < 160
+    assert "short fact" not in pages.as_prompt()
+    pages.delete_page("tiny")
     with pytest.raises(ValueError, match="title is required"):
         pages.save_page(description="missing title", content=BIG_CONTENT)
     with pytest.raises(ValueError, match="description is required"):
@@ -68,7 +71,7 @@ def test_page_store_crud_index_is_content_free_and_enforces_minimum(tmp_path: Pa
     saved = pages.save_page(title="Phoenix", description="Deployment and incident notes", content=BIG_CONTENT)
     assert saved["id"] == "phoenix"
     assert saved["entries"] == 3
-    assert saved["chars"] >= MIN_PAGE_CHARS
+    assert saved["chars"] == sum(len(item) for item in BIG_ENTRIES)
     assert (tmp_path / ".mydive" / "memory_pages" / "phoenix.md").is_file()
     assert (tmp_path / ".mydive" / "memory_pages" / "index.json").is_file()
 
@@ -133,16 +136,6 @@ def test_move_from_memory_ids_and_indices_removes_from_main(tmp_path: Path):
     for item in group:
         memory.save(item)
 
-    with pytest.raises(ValueError, match="too small"):
-        pages.move_from_memory(
-            page="home-server",
-            title="Home server",
-            description="Home server notes",
-            contents=[group[0]],
-        )
-    assert len(pages.list_pages()) == 0
-    assert len(memory.load()) == 4
-
     by_id = pages.move_from_memory(
         page="home-server",
         title="Home server",
@@ -164,6 +157,18 @@ def test_move_from_memory_ids_and_indices_removes_from_main(tmp_path: Path):
     assert removed["removed_entries"] == 1
     assert group[0] not in pages.read_page("home-server")["content"]
     assert group[1] in pages.read_page("home-server")["content"]
+
+    # Moving a single short fact can create a tiny page.
+    memory.save("Bike lock code is 4821")
+    tiny = pages.move_from_memory(
+        page="bike",
+        title="Bike",
+        description="Bike lock info",
+        contents=["4821"],
+    )
+    assert tiny["entries"] == 1 and tiny["chars"] < 160
+    assert "Bike lock code is 4821" not in memory.load()
+    assert "Bike lock code is 4821" in pages.read_page("bike")["content"]
 
 
 def test_move_between_pages_and_memory_tool_dedups_pages(tmp_path: Path):
@@ -213,17 +218,21 @@ def test_pages_tool_actions_and_compact_schemas(tmp_path: Path):
         {"_root": str(tmp_path), "path": str(memory_path), "_pages_dir": str(pages_dir)}
     )
     schema_text = json.dumps(tool.schema(), ensure_ascii=False)
-    assert "Situational memory pages" in schema_text
+    assert "Situational/topic-specific memory pages" in schema_text
     assert "read loads one page fully" in schema_text
-    assert "min ~160 chars" in schema_text
+    assert "tiny pages are allowed" in schema_text
+    assert "min ~160" not in schema_text
 
     memory_tool.run(action="save", content="User prefers concise answers")
     for item in BIG_ENTRIES[:2]:
         memory_tool.run(action="save", content=item)
     assert "Memory pages: none" in tool.run(action="list").text
 
-    with pytest.raises(ValueError, match="too small"):
-        tool.run(action="save", title="Tiny", description="tiny page", content="just one short line")
+    tiny = json.loads(
+        tool.run(action="save", title="Tiny", description="tiny page", content="just one short line").text
+    )
+    assert tiny["saved"]["entries"] == 1 and tiny["saved"]["chars"] < 160
+    tool.run(action="delete", page="tiny")
     created = json.loads(tool.run(action="save", page="phoenix", title="Phoenix", description="Project notes", content=BIG_CONTENT).text)
     assert created["saved"]["id"] == "phoenix"
     # Saving the page removed matching facts from main memory.
@@ -260,7 +269,7 @@ def test_pages_tool_actions_and_compact_schemas(tmp_path: Path):
     assert "Memory pages: none" in tool.run(action="list").text
 
 
-def test_defragment_deterministic_merges_and_releases_small_pages(tmp_path: Path):
+def test_defragment_deterministic_merges_and_keeps_small_pages(tmp_path: Path):
     memory, pages = _stores(tmp_path)
     pages.save_page(
         title="Phoenix",
@@ -285,7 +294,7 @@ def test_defragment_deterministic_merges_and_releases_small_pages(tmp_path: Path
     assert BIG_ENTRIES[0] in page_content
     assert BIG_ENTRIES[1] in page_content and BIG_ENTRIES[2] in page_content
 
-    # A page whose facts are below the minimum is moved back to memory.
+    # A page whose facts are below the old minimum stays a page (tiny pages are allowed).
     memory2, pages2 = _stores(tmp_path / "second")
     small_facts = [
         "Garage code note: stored in hallway drawer.",
@@ -301,10 +310,13 @@ def test_defragment_deterministic_merges_and_releases_small_pages(tmp_path: Path
     )
     assert pages2.list_pages()
     result2 = pages2.defragment_deterministic()
-    assert pages2.list_pages() == []
-    assert result2["released_to_memory"] == 2
-    assert any("Garage code" in item for item in memory2.load())
-    assert any("Garage door remote" in item for item in memory2.load())
+    assert [page["id"] for page in pages2.list_pages()] == ["small"]
+    assert result2["removed_pages"] == 0
+    assert "released_to_memory" not in result2
+    assert "Garage code" in pages2.read_page("small")["content"]
+    assert "Garage door remote" in pages2.read_page("small")["content"]
+    assert not any("Garage code" in item for item in memory2.load())
+    assert not any("Garage door remote" in item for item in memory2.load())
 
 
 def test_defragment_llm_compresses_without_loss_and_falls_back(tmp_path: Path):
@@ -322,7 +334,13 @@ def test_defragment_llm_compresses_without_loss_and_falls_back(tmp_path: Path):
                 "title": "Phoenix",
                 "description": "Phoenix project operations",
                 "entries": BIG_ENTRIES,
-            }
+            },
+            {
+                "id": "trip",
+                "title": "Trip",
+                "description": "Small trip notes",
+                "entries": ["Passport expires in May 2028."],
+            },
         ],
     }
     llm = ScriptedLLM([LLMResponse(content="```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```")])
@@ -343,6 +361,9 @@ def test_defragment_llm_compresses_without_loss_and_falls_back(tmp_path: Path):
     assert full["description"] == "Phoenix project operations"
     for entry in BIG_ENTRIES:
         assert entry in full["content"]
+    # Small pages from LLM defragmentation are preserved instead of being dumped into main memory.
+    assert pages.read_page("trip")["content"] == "Passport expires in May 2028."
+    assert "Passport expires in May 2028." not in memory.load()
 
     # Broken LLM JSON falls back to safe deterministic defragmentation.
     bad_llm = ScriptedLLM([LLMResponse(content="not json at all")])
@@ -476,6 +497,27 @@ def test_compaction_does_not_duplicate_memory_or_tools_and_reinjects_page_index(
     assert "Project Phoenix deployment checklist" not in system
     assert "Earlier conversation summary (compacted)" in system
     assert "no open questions" in system
+
+
+def test_memory_saving_guides_permanent_vs_situational_choice_and_pages_tool(tmp_path: Path):
+    from mydive.agent import default_system_prompt, main_session_tool_prompt
+    from mydive.tools.memory import MemoryTool
+    from mydive.tools.pages import PagesTool
+
+    memory_tool = MemoryTool({"_root": str(tmp_path)})
+    pages_tool = PagesTool({"_memory_path": str(tmp_path / ".mydive" / "memory.md"), "_pages_dir": str(tmp_path / ".mydive" / "memory_pages")})
+    memory_text = json.dumps(memory_tool.schema(), ensure_ascii=False)
+    pages_text = json.dumps(pages_tool.schema(), ensure_ascii=False)
+    assert "decide where it belongs" in memory_text
+    assert "permanent/always-needed facts" in memory_text
+    assert "situational or topic-specific facts" in memory_text
+    assert "appropriate memory page" in memory_text
+    assert "When saving memory" in pages_text and "create one as needed" in pages_text
+    assert "tiny pages are allowed" in pages_text
+    default = default_system_prompt()
+    assert "Memory choice" in default and "Situational or topic-specific facts" in default
+    assert "create a page with a short purpose-descriptive title and description" in default
+    assert "situational/topic-specific facts" in main_session_tool_prompt()
 
 
 def test_build_agent_wires_pages_tool_and_page_index(tmp_path: Path, monkeypatch):

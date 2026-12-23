@@ -1378,12 +1378,14 @@ class DesktopController(QObject):
             self._indicator_auto_hide
             and state == "waiting_wake"
             and not active_children
-            and not getattr(self, "_muted", False)
         ):
             if initial:
                 # Wait until the assistant is actually ready to listen (on_ready) before showing.
                 self.indicator.hide_now()
-            elif self.indicator.isVisible() or self.indicator.is_fading_out():
+            elif self.indicator.is_fading_out():
+                # Keep the original hide deadline instead of restarting it on duplicate updates.
+                return
+            elif self.indicator.isVisible():
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:
             # Keep the indicator visible while any child session is still active.
@@ -1962,7 +1964,6 @@ class DesktopController(QObject):
                 self._indicator_auto_hide
                 and self.indicator.state() == "waiting_wake"
                 and not _controller_has_active_child_sessions(self)
-                and not getattr(self, "_muted", False)
             ):
                 self.indicator.fade_out(self._indicator_hide_delay_ms, self._indicator_fade_ms)
         else:

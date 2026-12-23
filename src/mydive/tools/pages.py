@@ -17,15 +17,15 @@ DEFAULT_LLM_SESSION_ID = "mydive-pages-defrag"
 class PagesTool(Tool):
     name = "pages"
     description = (
-        "Situational memory pages kept outside main memory to save context. "
+        "Situational/topic-specific memory pages kept outside main memory to save context. "
+        "When saving memory, route permanent/always-needed facts to `memory` and situational/topic-specific "
+        "facts here: use a matching page or create one as needed (`save` with page/title, a short purpose "
+        "description and content; tiny pages are allowed; matching facts are removed from main memory). "
         "list/search show only titles/descriptions; read loads one page fully. "
-        "save creates/replaces a substantial thematic page (description required; min ~160 chars; "
-        "matching facts are removed from main memory), append adds entries, move transfers main-memory "
-        "entries (ids/indices/contents) or from_page entries into a page and removes them from the source, "
-        "delete removes a page, defragment merges/deduplicates/compresses main memory and pages without "
-        "losing facts (summarize=true uses the LLM). Store only durable future-useful facts; keep core "
-        "identity/preferences in main memory and put large rarely-needed themes in pages; never duplicate "
-        "page content in main memory."
+        "append adds entries, move transfers main-memory entries (ids/indices/contents) or from_page "
+        "entries into a page and removes them from the source, delete removes a page, defragment "
+        "merges/deduplicates/compresses main memory and pages without losing facts (summarize=true "
+        "uses the LLM). Store only durable future-useful facts; never duplicate page content in main memory."
     )
     parameters = {
         "type": "object",
@@ -156,9 +156,9 @@ class PagesTool(Tool):
             "You defragment the assistant's persistent memory and separate memory pages without losing any "
             "information. Preserve every distinct fact, name, preference, number, path, rule and instruction; "
             "only merge duplicates, compress wording, reorder logically and group related facts. Keep core "
-            "identity/preferences/constantly needed facts in 'memory'. Keep large thematic rarely-needed sections "
-            "in 'pages' (one substantial page per theme, description required, avoid tiny pages; do not duplicate "
-            "page facts in 'memory'). Return ONLY valid JSON: "
+            "identity/preferences/constantly needed facts in 'memory'. Keep situational/topic-specific sections "
+            "in 'pages' (create a page as needed; any page size including small focused pages is allowed; "
+            "description required; do not duplicate page facts in 'memory'). Return ONLY valid JSON: "
             '{"memory":["..."],"pages":[{"id":"...","title":"...","description":"...","entries":["..."]}]}'
         )
         payload = json.dumps({"memory": memory_items, "pages": pages_payload}, ensure_ascii=False)
