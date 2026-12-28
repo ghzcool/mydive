@@ -7,6 +7,7 @@ EN: dict[str, str] = {
     "Жду «Алиса»": "Waiting for “Alice”",
     "Жду «{}»": "Waiting for “{}”",
     "Слушаю фон": "Listening to ambient speech",
+    "Пауза в конце команды: завершает запись после кодового слова и используется как длительность голосовой паузы, завершающей фразу, в режиме непрерывного слушания.": "Pause at the end of a command: ends recording after the wake word and is used as the voice pause duration that ends an utterance in continuous listening mode.",
     "Режим слушания:": "Listening mode",
     "Пробуждение по кодовому слову (Vosk)": "Wake word (Vosk)",
     "Непрерывное слушание (Whisper)": "Continuous listening (Whisper)",

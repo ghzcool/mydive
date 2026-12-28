@@ -249,7 +249,6 @@ model = "small"
 device = "cpu"
 compute_type = "int8"
 language = ""          # empty = stt.local_whisper.language (ru)
-pause_ms = 700
 min_speech_ms = 200
 pre_roll_ms = 320
 speech_pad_ms = 250

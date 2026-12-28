@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -175,12 +176,14 @@ class _FakeMic:
         self.chunks = list(chunks)
         self.index = 0
         self.active = False
+        self.stop_calls = 0
 
     def start(self):
         self.active = True
 
     def stop(self):
         self.active = False
+        self.stop_calls += 1
 
     def flush(self):
         pass
@@ -300,6 +303,31 @@ def _make_continuous_assistant(segmenter, stt, filter_obj, *, chunks=None, agent
     return assistant, mic, tts, player, agent_obj
 
 
+def test_continuous_mode_skips_audio_when_screen_locked():
+    stt = _FakeSTT("закрой хром")
+    flt = _FakeFilter(
+        [{"decision": "command", "command": "закрой Chrome", "confidence": 0.9, "reason": "ok"}]
+    )
+    seg = _FakeSegmenter([_segment()])
+    assistant, mic, _tts, _player, agent = _make_continuous_assistant(
+        seg,
+        stt,
+        flt,
+        chunks=[b"\x00" * 1600] * 4,
+        is_locked=lambda: True,
+    )
+    # Stop after a short while: locked loop closes the microphone and never
+    # feeds VAD/Whisper/LLM or the agent.
+    deadline = time.monotonic() + 0.25
+    assistant.should_continue = lambda: time.monotonic() < deadline
+    assert assistant.run_once() is False
+    assert agent.inputs == []
+    assert stt.calls == 0
+    assert flt.calls == []
+    assert mic.stop_calls >= 1
+    assistant.close()
+
+
 def test_continuous_mode_command_goes_straight_to_agent():
     stt = _FakeSTT("закрой хром")
     flt = _FakeFilter(
@@ -374,10 +402,12 @@ def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
             "llm": {"active": "opencode"},
             "audio": {
                 "listening_mode": "continuous_whisper",
+                "silence_ms": 900,
                 "continuous": {
                     "model": "tiny",
                     "filter_criterion": "Только команды про файлы",
                     "clarify_timeout_s": 7,
+                    "pause_ms": 700,
                 },
             },
         },
@@ -411,6 +441,7 @@ def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
     assert captured["stt_options"]["model"] == "tiny"
     assert captured["stt_options"]["device"] == "cpu"
     assert captured["criterion"] == "Только команды про файлы"
+    assert assistant.continuous_options["pause_ms"] == 900
     assert assistant.continuous_clarify_timeout_s == 7.0
     assistant.close()
 
@@ -427,7 +458,7 @@ def test_settings_tool_supports_continuous_paths(tmp_path: Path):
             "audio.listening_mode": "continuous_whisper",
             "audio.continuous.model": "tiny",
             "audio.continuous.filter_criterion": "Только файлы",
-            "audio.continuous.pause_ms": 900,
+            "audio.silence_ms": 900,
         },
     )
     assert not result.is_error
@@ -435,7 +466,7 @@ def test_settings_tool_supports_continuous_paths(tmp_path: Path):
     assert saved.get("audio.listening_mode") == "continuous_whisper"
     assert saved.get("audio.continuous.model") == "tiny"
     assert saved.get("audio.continuous.filter_criterion") == "Только файлы"
-    assert saved.get("audio.continuous.pause_ms") == 900
+    assert saved.get("audio.silence_ms") == 900
     summary = tool.run(action="get").text
     assert "continuous_whisper" in summary
 

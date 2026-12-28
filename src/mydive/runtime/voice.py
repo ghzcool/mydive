@@ -305,6 +305,10 @@ class VoiceAssistant:
         self.continuous_filter = continuous_filter
         self.continuous_segmenter = continuous_segmenter
         self.continuous_options = dict(continuous_options or {})
+        if "pause_ms" not in self.continuous_options:
+            self.continuous_options["pause_ms"] = int(
+                self.audio_options.get("silence_ms", 2000) or 2000
+            )
         self.continuous_clarify_timeout_s = max(
             1.0, float(self.continuous_options.get("clarify_timeout_s", 10.0) or 10.0)
         )
@@ -1811,7 +1815,7 @@ class VoiceAssistant:
         self.continuous_segmenter = PauseSegmenter(
             threshold=float(opts.get("vad_threshold", 0.5)),
             neg_threshold=neg,
-            pause_ms=int(opts.get("pause_ms", 700)),
+            pause_ms=int(opts.get("pause_ms", self.audio_options.get("silence_ms", 2000))),
             min_speech_ms=int(opts.get("min_speech_ms", 200)),
             pre_roll_ms=int(opts.get("pre_roll_ms", 320)),
             speech_pad_ms=int(opts.get("speech_pad_ms", 250)),
@@ -1899,6 +1903,30 @@ class VoiceAssistant:
                     except Exception:  # noqa: BLE001
                         pass
                     continue
+            if self._is_screen_locked():
+                try:
+                    segmenter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._close_mic()
+                except Exception:  # noqa: BLE001
+                    pass
+                mic_ok = True  # reopen lazily on the next chunk after unlock
+                time.sleep(0.2)
+                continue
+            if self.is_muted():
+                try:
+                    segmenter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._close_mic()
+                except Exception:  # noqa: BLE001
+                    pass
+                mic_ok = True
+                time.sleep(0.05)
+                continue
             try:
                 chunk = self._read_chunk()
             except Exception as exc:  # noqa: BLE001
@@ -2519,6 +2547,8 @@ def build_voice_assistant(
     if continuous_mode:
         cont = cfg.section("audio.continuous")
         continuous_options = dict(cont)
+        # Use the shared "pause at end of command" setting instead of a separate hardcoded pause.
+        continuous_options["pause_ms"] = int(cfg.get("audio.silence_ms", 2000) or 2000)
         continuous_options["clarify_timeout_s"] = float(
             cont.get("clarify_timeout_s", cfg.get("audio.clarify_timeout_s", 10.0)) or 10.0
         )
@@ -2551,7 +2581,7 @@ def build_voice_assistant(
         continuous_segmenter = PauseSegmenter(
             threshold=float(cont.get("vad_threshold", 0.5)),
             neg_threshold=neg_threshold,
-            pause_ms=int(cont.get("pause_ms", 700)),
+            pause_ms=int(continuous_options["pause_ms"]),
             min_speech_ms=int(cont.get("min_speech_ms", 200)),
             pre_roll_ms=int(cont.get("pre_roll_ms", 320)),
             speech_pad_ms=int(cont.get("speech_pad_ms", 250)),

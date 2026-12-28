@@ -2479,6 +2479,12 @@ class SettingsDialog(QDialog):
         self._silence_ms.setSingleStep(100)
         self._silence_ms.setSuffix(" мс")
         self._silence_ms.setValue(int(self.cfg.get("audio.silence_ms", 2000)))
+        self._silence_ms.setToolTip(
+            tr(
+                "Пауза в конце команды: завершает запись после кодового слова и используется как длительность "
+                "голосовой паузы, завершающей фразу, в режиме непрерывного слушания."
+            )
+        )
         form.addRow("Пауза в конце команды (конец записи):", self._silence_ms)
 
         self._max_command_s = QSpinBox(tab)

@@ -84,7 +84,7 @@ class PauseSegmenter:
         frame_size: int = FRAME_SIZE,
         threshold: float = 0.5,
         neg_threshold: float | None = None,
-        pause_ms: int = 700,
+        pause_ms: int = 2000,
         min_speech_ms: int = 200,
         pre_roll_ms: int = 320,
         speech_pad_ms: int = 250,

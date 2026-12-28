@@ -192,7 +192,6 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "audio.listening_mode": _enum("wake_word", "continuous_whisper"),
     "audio.continuous.model": _nonempty_str,
     "audio.continuous.filter_criterion": _string,
-    "audio.continuous.pause_ms": _int_range(200, 5000),
     "audio.continuous.clarify_timeout_s": _float_range(1.0, 120.0),
     # Tools
     "tools.shell.shell": _enum("powershell", "cmd"),
@@ -338,7 +337,8 @@ class SettingsTool(Tool):
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
         "wake word, s); audio.max_command_s; audio.rms_threshold; "
         "audio.listening_mode (wake_word default | continuous_whisper); audio.continuous.model (Whisper model for continuous listening); "
-        "audio.continuous.filter_criterion (text criterion for the LLM filter); audio.continuous.pause_ms; audio.continuous.clarify_timeout_s; "
+        "audio.continuous.filter_criterion (text criterion for the LLM filter); audio.continuous.clarify_timeout_s; "
+        "(continuous pause uses audio.silence_ms); "
         "wake.phrase; wake.aliases (list); "
         "wake.vosk.model_path (Vosk wake-word model folder: models/vosk-model-small-ru-0.22 fast default, "
         "models/vosk-model-ru-0.22 or models/vosk-model-ru-0.42 full models with fewer false wake-word triggers); "
@@ -477,7 +477,6 @@ class SettingsTool(Tool):
                 "listening_mode": cfg.get("audio.listening_mode", "wake_word"),
                 "continuous.model": cfg.get("audio.continuous.model", "small"),
                 "continuous.filter_criterion": cfg.get("audio.continuous.filter_criterion", ""),
-                "continuous.pause_ms": cfg.get("audio.continuous.pause_ms", 700),
                 "continuous.clarify_timeout_s": cfg.get("audio.continuous.clarify_timeout_s", 10.0),
             },
             "tools": {
