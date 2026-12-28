@@ -86,6 +86,8 @@ def display_text(state: str, detail: str = "", wake_phrase: str | None = None) -
     """Return the localized label shown in the indicator and tray."""
     info = state_info(state)
     if state == "waiting_wake":
+        if str(detail or "").strip().lower() == "continuous":
+            return tr("Слушаю фон")
         wake = wake_display_name(wake_phrase or (detail if detail.startswith("wake:") else "алиса"))
         return tr("Жду «{}»",).format(wake)
     label = tr(str(info["label"]))

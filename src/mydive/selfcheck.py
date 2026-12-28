@@ -93,9 +93,11 @@ def run_selfcheck() -> int:
         "mydive.images.openrouter",
         "mydive.tts.openrouter",
         "mydive.wake.vosk_wake",
+        "mydive.audio.continuous",
         "mydive.stt.local_whisper",
         "mydive.stt.compat",
         "mydive.stt.whisper_models",
+        "mydive.runtime.continuous",
         "mydive.tools.skills",
         "mydive.tools.ask_user",
         "mydive.tools.announce",
@@ -161,6 +163,17 @@ def run_selfcheck() -> int:
         except Exception as exc:  # noqa: BLE001
             checks[f"dep:{name}"] = f"FAIL: {type(exc).__name__}: {exc}"
             ok = False
+
+    try:
+        from faster_whisper.utils import get_assets_path
+
+        silero_path = Path(get_assets_path()) / "silero_vad_v6.onnx"
+        checks["silero_vad_asset"] = "ok" if silero_path.is_file() else f"MISSING: {silero_path}"
+        if not silero_path.is_file():
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        checks["silero_vad_asset"] = f"FAIL: {type(exc).__name__}: {exc}"
+        ok = False
 
     try:
         if is_frozen():

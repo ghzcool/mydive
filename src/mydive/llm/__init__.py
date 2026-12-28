@@ -16,12 +16,24 @@ BUILTINS: dict[str, Callable[[dict[str, Any]], LLMClient]] = {
 }
 
 
-def create_llm(cfg: Config, name: str | None = None) -> LLMClient:
-    """Create the active LLM provider from configuration."""
+def create_llm(
+    cfg: Config,
+    name: str | None = None,
+    *,
+    reasoning_effort: str | None = None,
+) -> LLMClient:
+    """Create the active LLM provider from configuration.
+
+    ``reasoning_effort`` overrides the global ``llm.reasoning_effort`` for this
+    client only (used by the continuous-listening filter with ``none``/``minimal``).
+    """
     active = name or str(cfg.get("llm.active", "opencode"))
     section = f"llm.{active}" if ":" not in active else "llm.custom"
     options = dict(cfg.section(section))
-    options.setdefault("reasoning_effort", cfg.get("llm.reasoning_effort", "high"))
+    if reasoning_effort is not None:
+        options["reasoning_effort"] = reasoning_effort
+    else:
+        options.setdefault("reasoning_effort", cfg.get("llm.reasoning_effort", "high"))
     return load_provider("llm", active, options, BUILTINS)
 
 

@@ -76,6 +76,7 @@ from ..models import (
     wake_model_preset,
 )
 from ..mcp import MCPManager, MCPTrustError
+from ..runtime.continuous import DEFAULT_CONTINUOUS_FILTER_CRITERION
 from ..sync import SYNC_CHOICES, resolve_store_paths, sync_all, sync_status
 from ..tts import piper_voices as piper_voice_store
 from .autostart import autostart_command, is_autostart_enabled, set_autostart
@@ -705,6 +706,100 @@ class SettingsDialog(QDialog):
             start_whisper_download(root, model)
         self._update_whisper_status()
 
+    def _on_continuous_whisper_model_changed(self, _index: int = 0) -> None:
+        mode = getattr(self, "_listening_mode", None)
+        if mode is not None and mode.currentData() != "continuous_whisper":
+            return
+        combo = getattr(self, "_continuous_whisper_model", None)
+        root = getattr(self, "_continuous_whisper_download_root", None)
+        if combo is None or root is None:
+            return
+        model = str(combo.currentData() or "")
+        if not model:
+            return
+        state = whisper_download_state(root, model)
+        if state.get("state") in {"missing", "error"}:
+            start_whisper_download(root, model)
+        self._update_continuous_whisper_status()
+
+    def _sync_listening_mode_ui(self, *_args: Any) -> None:
+        combo = getattr(self, "_listening_mode", None)
+        if combo is None:
+            return
+        continuous = combo.currentData() == "continuous_whisper"
+        for widget in getattr(self, "_wake_mode_widgets", []):
+            try:
+                widget.setEnabled(not continuous)
+            except Exception:  # noqa: BLE001
+                pass
+        for widget in getattr(self, "_continuous_mode_widgets", []):
+            try:
+                widget.setEnabled(continuous)
+            except Exception:  # noqa: BLE001
+                pass
+        if continuous:
+            self._on_continuous_whisper_model_changed()
+        self._update_continuous_whisper_status()
+
+    def _update_continuous_whisper_status(self) -> None:
+        label = getattr(self, "_continuous_whisper_status", None)
+        progress = getattr(self, "_continuous_whisper_progress", None)
+        combo = getattr(self, "_continuous_whisper_model", None)
+        root = getattr(self, "_continuous_whisper_download_root", None)
+        if label is None or progress is None or combo is None or root is None:
+            return
+        model = str(combo.currentData() or "")
+        if not model:
+            label.setText("")
+            progress.setVisible(False)
+            return
+        state = whisper_download_state(root, model)
+        status = str(state.get("state", "missing"))
+        if status == "ready":
+            size = int(state.get("downloaded") or state.get("total") or 0)
+            label.setText(
+                tr("Модель «{}» готова ✓{}").format(
+                    model, f" ({format_bytes(size)})" if size else ""
+                )
+            )
+            label.setStyleSheet("color: #2e7d32;")
+            progress.setVisible(False)
+        elif status == "downloading":
+            downloaded = int(state.get("downloaded") or 0)
+            total = int(state.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(downloaded * 100 / total)))
+                progress.setRange(0, 100)
+                progress.setValue(percent)
+                label.setText(
+                    tr("Скачивается модель «{}»: {}% ({} из {})").format(
+                        model, percent, format_bytes(downloaded), format_bytes(total)
+                    )
+                )
+            else:
+                progress.setRange(0, 0)
+                label.setText(
+                    tr("Скачивается модель «{}»: {}").format(model, format_bytes(downloaded))
+                )
+            label.setStyleSheet("color: #1565c0;")
+            progress.setVisible(True)
+        elif status == "error":
+            label.setText(
+                tr("Ошибка загрузки модели «{}»: {}").format(
+                    model, state.get("error") or tr("неизвестная ошибка")
+                )
+            )
+            label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+        else:
+            label.setText(
+                tr("Модель «{}» не загружена — загрузка начнётся после включения непрерывного слушания или выбора модели.").format(
+                    model
+                )
+            )
+            label.setStyleSheet("color: #666;")
+            progress.setVisible(False)
+
     def _update_whisper_status(self) -> None:
         combo = getattr(self, "_whisper_model_combo", None)
         label = getattr(self, "_whisper_status_label", None)
@@ -759,6 +854,7 @@ class SettingsDialog(QDialog):
             )
             label.setStyleSheet("color: #666;")
             progress.setVisible(False)
+        self._update_continuous_whisper_status()
 
     def _build_tts_tab(self) -> None:
         def builder(page: QWidget, form: QFormLayout, value: str) -> dict[str, Any]:
@@ -2221,6 +2317,62 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self._listening_mode = self._combo(
+            [
+                ("wake_word", tr("Пробуждение по кодовому слову (Vosk)")),
+                ("continuous_whisper", tr("Непрерывное слушание (Whisper)")),
+            ],
+            str(self.cfg.get("audio.listening_mode", "wake_word") or "wake_word"),
+        )
+        self._continuous_whisper_model = self._combo(
+            WHISPER_MODELS,
+            str(self.cfg.get("audio.continuous.model", "small") or "small"),
+        )
+        self._continuous_whisper_model.setToolTip(
+            tr("Модель faster-whisper для непрерывного слушания на CPU (int8). Модель скачивается в папку models/whisper.")
+        )
+        self._continuous_whisper_download_root = self.cfg.resolve_path(
+            str(self.cfg.get("stt.local_whisper.download_root", "models/whisper") or "models/whisper")
+        )
+        self._continuous_whisper_status = QLabel(tab)
+        self._continuous_whisper_status.setWordWrap(True)
+        self._continuous_whisper_progress = QProgressBar(tab)
+        self._continuous_whisper_progress.setRange(0, 100)
+        self._continuous_whisper_progress.setTextVisible(False)
+        self._continuous_whisper_progress.setFixedHeight(12)
+        self._continuous_whisper_progress.setVisible(False)
+        criterion_text = str(self.cfg.get("audio.continuous.filter_criterion", "") or "")
+        if not criterion_text.strip():
+            criterion_text = DEFAULT_CONTINUOUS_FILTER_CRITERION
+        self._continuous_filter_criterion = QPlainTextEdit(tab)
+        self._continuous_filter_criterion.setPlainText(criterion_text)
+        self._continuous_filter_criterion.setPlaceholderText(
+            tr("Опишите, что считать запросом к MyDive, а что игнорировать. Пустое поле использует встроенный критерий.")
+        )
+        self._continuous_filter_criterion.setFixedHeight(110)
+        self._continuous_filter_criterion.setToolTip(
+            tr(
+                "Текст передаётся текущей LLM из настроек (с выключенным размышлением) вместе с распознанной фразой. "
+                "Модель должна отфильтровать явно неподходящее, переспросить сомнительное и сразу выполнить явные команды."
+            )
+        )
+        continuous_note = QLabel(
+            tr(
+                "Непрерывное слушание: речь нарезается по голосовой паузе, распознаётся локальным faster-whisper на CPU, "
+                "затем текущая LLM из настроек решает: отфильтровать, переспросить или сразу выполнить. "
+                "Модель предупреждается о возможных созвучных ошибках распознавания и должна предполагать, что хотел сказать пользователь; "
+                "если непонятно — переспрашивает. Пустой критерий использует встроенный."
+            ),
+            tab,
+        )
+        continuous_note.setWordWrap(True)
+        continuous_note.setStyleSheet("color: #666;")
+        form.addRow("Режим слушания:", self._listening_mode)
+        form.addRow("Модель Whisper (непрерывное слушание):", self._continuous_whisper_model)
+        form.addRow("Готовность модели:", self._continuous_whisper_status)
+        form.addRow("", self._continuous_whisper_progress)
+        form.addRow("Критерий фильтрации голосовых запросов (LLM):", self._continuous_filter_criterion)
+        form.addRow("", continuous_note)
         self._wake_phrase = self._line(self._val("wake", "vosk", "phrase"))
         self._wake_phrase.setPlaceholderText("например: алиса")
         aliases = self._val("wake", "vosk", "aliases")
@@ -2272,6 +2424,20 @@ class SettingsDialog(QDialog):
         self._wake_model_progress.setVisible(False)
         self._wake_model_path.currentTextChanged.connect(lambda _text: self._update_wake_model_status())
         self._update_wake_model_status()
+        self._wake_mode_widgets = [
+            self._wake_phrase,
+            self._wake_aliases,
+            self._wake_model_path,
+            wake_download_row,
+            self._wake_model_status,
+            self._wake_model_progress,
+        ]
+        self._continuous_mode_widgets = []
+        self._listening_mode.currentIndexChanged.connect(self._sync_listening_mode_ui)
+        self._continuous_whisper_model.currentIndexChanged.connect(
+            self._on_continuous_whisper_model_changed
+        )
+        self._sync_listening_mode_ui()
         form.addRow("Кодовое слово:", self._wake_phrase)
         form.addRow("Доп. варианты (через запятую):", self._wake_aliases)
         form.addRow("Модель распознавания Vosk:", self._wake_model_path)
@@ -2704,6 +2870,11 @@ class SettingsDialog(QDialog):
             "silence_ms": int(self._silence_ms.value()),
             "max_command_s": int(self._max_command_s.value()),
             "rms_threshold": float(self._rms_threshold.value()),
+            "listening_mode": str(self._listening_mode.currentData() or "wake_word"),
+            "continuous": {
+                "model": str(self._continuous_whisper_model.currentData() or "small"),
+                "filter_criterion": self._continuous_filter_criterion.toPlainText().strip(),
+            },
         }
         updates["tools"] = {
             "screenshot": {
@@ -2772,10 +2943,19 @@ class SettingsDialog(QDialog):
                 openrouter = images.get("openrouter", {})
                 if not openrouter.get("base_url") or not openrouter.get("model"):
                     return "Выберите модель и Base URL для генерации изображений через OpenRouter."
-        if not updates["wake"]["vosk"].get("phrase"):
-            return "Укажите кодовое слово для пробуждения."
-        if not str(updates["wake"]["vosk"].get("model_path", "") or "").strip():
-            return "Выберите модель распознавания Vosk."
+        audio = updates.get("audio", {})
+        listening_mode = str(audio.get("listening_mode", "wake_word") or "wake_word")
+        if listening_mode not in {"wake_word", "continuous_whisper"}:
+            return "Неподдерживаемый режим слушания."
+        if listening_mode == "continuous_whisper":
+            continuous = audio.get("continuous", {})
+            if not str(continuous.get("model", "") or "").strip():
+                return "Выберите модель Whisper для непрерывного слушания."
+        else:
+            if not updates["wake"]["vosk"].get("phrase"):
+                return "Укажите кодовое слово для пробуждения."
+            if not str(updates["wake"]["vosk"].get("model_path", "") or "").strip():
+                return "Выберите модель распознавания Vosk."
         sync = updates.get("sync", {})
         sync_active = str(sync.get("active", "local") or "local")
         if sync_active != "local":
@@ -2901,6 +3081,14 @@ class SettingsDialog(QDialog):
                 state = whisper_download_state(root, model)
                 if state.get("state") in {"missing", "error"}:
                     start_whisper_download(root, model)
+        audio_updates = updates.get("audio", {})
+        if str(audio_updates.get("listening_mode", "wake_word")) == "continuous_whisper":
+            continuous_model = str(audio_updates.get("continuous", {}).get("model") or "")
+            root = getattr(self, "_continuous_whisper_download_root", None)
+            if continuous_model and root is not None:
+                state = whisper_download_state(root, continuous_model)
+                if state.get("state") in {"missing", "error"}:
+                    start_whisper_download(root, continuous_model)
         self._apply_memory_edits()
         new_language = resolve_ui_language(str(updates.get("desktop", {}).get("language", "") or ""))
         if new_language != self._language_before:

@@ -10,9 +10,12 @@ import time
 import uuid
 from typing import Any, Callable
 
+import numpy as np
+
 from ..agent import TaskCancelled, is_silent_child_report_answer
 from ..app import build_agent
 from ..audio.capture import Microphone
+from ..audio.continuous import PauseSegmenter, SpeechSegment
 from ..audio.player import AudioPlayer
 from ..audio.vad import Endpointer
 from ..audio.wav import AudioClip, pcm16_to_float32
@@ -21,9 +24,11 @@ from ..desktop.screen_lock import is_screen_locked
 from ..llm.base import ToolCall
 from ..speech import get_speech_coordinator, speech_texts_restatement, wav_duration_s
 from ..stt import create_stt
+from ..stt.local_whisper import LocalWhisperSTT
 from ..tools.base import ToolResult
 from ..tts import create_tts
 from ..wake import create_wake
+from .continuous import ContinuousCommandFilter, DEFAULT_CONTINUOUS_FILTER_CRITERION
 
 ERROR_SPEECH = "Не получилось выполнить команду."
 PARENT_EVENT_MARK = "\x00parent-event\x00"
@@ -282,6 +287,11 @@ class VoiceAssistant:
         emergency_callback: Callable[[str], None] | None = None,
         on_speech_event: Callable[[dict[str, Any]], None] | None = None,
         on_mic_level: Callable[[float | None], None] | None = None,
+        continuous_mode: bool = False,
+        continuous_stt: Any | None = None,
+        continuous_filter: Any | None = None,
+        continuous_segmenter: Any | None = None,
+        continuous_options: dict[str, Any] | None = None,
     ):
         self.mic = mic
         self.wake = wake
@@ -290,6 +300,14 @@ class VoiceAssistant:
         self.player = player
         self.agent = agent
         self.audio_options = dict(audio_options or {})
+        self.continuous_mode = bool(continuous_mode)
+        self.continuous_stt = continuous_stt
+        self.continuous_filter = continuous_filter
+        self.continuous_segmenter = continuous_segmenter
+        self.continuous_options = dict(continuous_options or {})
+        self.continuous_clarify_timeout_s = max(
+            1.0, float(self.continuous_options.get("clarify_timeout_s", 10.0) or 10.0)
+        )
         self.speak_replies = bool(speak_replies)
         self.notifications_enabled = bool(notifications_enabled)
         self.language = language or None
@@ -1781,12 +1799,247 @@ class VoiceAssistant:
                 synth_thread.join(timeout=0.2)
 
     # --- main loop ------------------------------------------------------
+    def _make_continuous_segmenter(self) -> Any:
+        if self.continuous_segmenter is not None:
+            return self.continuous_segmenter
+        opts = self.continuous_options
+        raw_neg = opts.get("vad_neg_threshold")
+        try:
+            neg = None if raw_neg in (None, "") else float(raw_neg)
+        except (TypeError, ValueError):
+            neg = None
+        self.continuous_segmenter = PauseSegmenter(
+            threshold=float(opts.get("vad_threshold", 0.5)),
+            neg_threshold=neg,
+            pause_ms=int(opts.get("pause_ms", 700)),
+            min_speech_ms=int(opts.get("min_speech_ms", 200)),
+            pre_roll_ms=int(opts.get("pre_roll_ms", 320)),
+            speech_pad_ms=int(opts.get("speech_pad_ms", 250)),
+        )
+        return self.continuous_segmenter
+
+    def _continuous_transcribe(self, segment: SpeechSegment) -> str:
+        if self.continuous_stt is None:
+            raise RuntimeError("continuous Whisper STT is not configured")
+        clip = AudioClip(np.asarray(segment.samples, dtype=np.float32), self.sample_rate)
+        with self._stt_lock:
+            return str(self.continuous_stt.transcribe(clip, language=None) or "").strip()
+
+    def _listen_command_continuous(self) -> str:
+        """Continuously listen without a wake word, segment by pauses and filter via LLM."""
+        self._set_state("waiting_wake", "continuous")
+        print("[voice] continuous listening (Whisper); no wake word required.", flush=True)
+        mic_ok = False
+        try:
+            self._open_mic()
+            self._flush_mic()
+            mic_ok = True
+        except Exception as exc:  # noqa: BLE001 - typed commands must still work
+            print(
+                f"[voice] microphone unavailable: {type(exc).__name__}: {exc}; waiting for typed commands",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                self._close_mic()
+            except Exception:  # noqa: BLE001
+                pass
+        self._emit_ready_once()
+        segmenter = self._make_continuous_segmenter()
+        try:
+            segmenter.reset()
+        except Exception:  # noqa: BLE001
+            pass
+        pending: dict[str, Any] | None = None
+        clarify_rounds = 0
+        parent_pending_since: float | None = None
+        mic_retry_at = 0.0
+
+        while True:
+            if not self._continue():
+                return ""
+            typed = self._take_text_command()
+            if typed is not None:
+                try:
+                    self._stop_playback()
+                except Exception:  # noqa: BLE001
+                    pass
+                return TEXT_COMMAND_MARK + typed
+            if self._has_parent_events():
+                if parent_pending_since is None:
+                    parent_pending_since = time.monotonic()
+                quiet_since = max(parent_pending_since, self._last_mic_activity_at)
+                if time.monotonic() - quiet_since >= self._parent_event_quiet_s:
+                    event = self._take_parent_event()
+                    if event is not None:
+                        return PARENT_EVENT_MARK + event
+                    parent_pending_since = None
+                else:
+                    time.sleep(0.01)
+            else:
+                parent_pending_since = None
+            if not mic_ok:
+                now = time.monotonic()
+                if now < mic_retry_at:
+                    time.sleep(0.03)
+                    continue
+                mic_retry_at = now + 2.0
+                try:
+                    self._open_mic()
+                    self._flush_mic()
+                    segmenter.reset()
+                    mic_ok = True
+                    print(
+                        "[voice] microphone available again; continuous listening resumed.",
+                        flush=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    try:
+                        self._close_mic()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+            try:
+                chunk = self._read_chunk()
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._close_mic()
+                except Exception:  # noqa: BLE001
+                    pass
+                mic_ok = False
+                mic_retry_at = time.monotonic() + 2.0
+                print(
+                    f"[voice] microphone unavailable: {type(exc).__name__}: {exc}; waiting for typed commands",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if self.is_muted() or self._is_screen_locked():
+                try:
+                    segmenter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            if pending is not None and time.monotonic() > float(pending.get("deadline", 0.0)):
+                print("[voice] continuous clarification timeout; continuing listening.", flush=True)
+                pending = None
+                clarify_rounds = 0
+                self._set_state("waiting_wake", "continuous")
+            try:
+                segments = segmenter.feed_samples(pcm16_to_float32(chunk))
+            except Exception as exc:  # noqa: BLE001 - a bad VAD frame must not kill listening
+                print(f"[voice] continuous VAD error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                try:
+                    segmenter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            for segment in segments:
+                if not self._continue():
+                    return ""
+                if self.is_muted() or self._is_screen_locked(force=True):
+                    try:
+                        segmenter.reset()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                transcript = ""
+                result: dict[str, Any] | None = None
+                self._set_state("thinking")
+                self._begin_voice_input()
+                try:
+                    transcript = self._continuous_transcribe(segment)
+                    if transcript and self.continuous_filter is not None:
+                        context = ""
+                        if pending is not None:
+                            context = (
+                                "Исходная фраза пользователя (распознана с возможными ошибками): "
+                                f"{pending.get('original', '')}\n"
+                                "Уточняющий вопрос ассистента: "
+                                f"{pending.get('question', '')}\n"
+                                "Ответ пользователя (распознан, возможно с ошибками): "
+                                f"{transcript}"
+                            )
+                        result = self.continuous_filter.classify(
+                            transcript,
+                            context=context,
+                        )
+                except Exception as exc:  # noqa: BLE001 - keep ambient listening alive
+                    print(
+                        f"[voice] continuous segment error: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                finally:
+                    self._end_voice_input()
+                if not transcript:
+                    self._set_state("waiting_wake", "continuous")
+                    continue
+                if result is None:
+                    result = {
+                        "decision": "ignore",
+                        "reason": "LLM-фильтр непрерывного слушания не настроен",
+                    }
+                decision = str(result.get("decision") or "ignore").strip().lower()
+                reason = str(result.get("reason") or "").strip()
+                if decision == "command":
+                    command = str(result.get("command") or "").strip() or transcript
+                    command = self._strip_wake_prefix(command) or command
+                    print(f"[voice] continuous command: {command}", flush=True)
+                    pending = None
+                    clarify_rounds = 0
+                    return command
+                if decision == "clarify":
+                    clarify_rounds += 1
+                    if clarify_rounds <= 2:
+                        question = (
+                            str(result.get("clarify_question") or "").strip()
+                            or "Уточните, пожалуйста, что вы хотели сказать?"
+                        )
+                        original = transcript
+                        if pending is not None:
+                            original = f"{pending.get('original', '')}; ответ: {transcript}"
+                        print(f"[voice] continuous clarify: {question}", flush=True)
+                        self._emit_answer(question)
+                        if self.speak_replies:
+                            self._set_state("speaking")
+                            self._speak(
+                                question,
+                                cancel_event=self._stop_task_event,
+                                recent_window_s=0,
+                            )
+                        try:
+                            time.sleep(0.15)
+                            self._flush_mic()
+                            segmenter.reset()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        pending = {
+                            "original": original,
+                            "question": question,
+                            "deadline": time.monotonic() + self.continuous_clarify_timeout_s,
+                        }
+                        self._set_state("waiting_wake", "continuous")
+                        if not self._continue():
+                            return ""
+                        break
+                    print("[voice] continuous clarification limit reached; ignoring.", flush=True)
+                    pending = None
+                    clarify_rounds = 0
+                else:
+                    print(f"[voice] continuous ignored: {transcript!r} — {reason}", flush=True)
+                    pending = None
+                    clarify_rounds = 0
+                self._set_state("waiting_wake", "continuous")
+
     def _listen_command(self) -> str:
         """Wait for a typed command, queued parent event, or wake word + command.
 
         If the microphone is unavailable, keep waiting for typed commands and
         periodic parent events, retrying the microphone quietly every few seconds.
         """
+        if self.continuous_mode:
+            return self._listen_command_continuous()
         self._set_state("waiting_wake")
         print("[voice] listening for wake word...", flush=True)
         mic_ok = False
@@ -2257,6 +2510,52 @@ def build_voice_assistant(
         emergency_callback=emergency_callback,
         state_provider=state_provider,
     )
+    listening_mode = str(cfg.get("audio.listening_mode", "wake_word") or "wake_word").strip().lower()
+    continuous_mode = listening_mode in {"continuous_whisper", "continuous", "whisper"}
+    continuous_options: dict[str, Any] = {}
+    continuous_stt: Any | None = None
+    continuous_filter: Any | None = None
+    continuous_segmenter: Any | None = None
+    if continuous_mode:
+        cont = cfg.section("audio.continuous")
+        continuous_options = dict(cont)
+        continuous_options["clarify_timeout_s"] = float(
+            cont.get("clarify_timeout_s", cfg.get("audio.clarify_timeout_s", 10.0)) or 10.0
+        )
+        language = str(
+            cont.get("language")
+            or cfg.get("stt.local_whisper.language")
+            or cfg.get("voice.language")
+            or "ru"
+        ).strip()
+        continuous_stt = LocalWhisperSTT(
+            {
+                "model": str(cont.get("model") or cfg.get("stt.local_whisper.model", "small")),
+                "device": str(cont.get("device") or "cpu"),
+                "compute_type": str(cont.get("compute_type") or "int8"),
+                "language": language,
+                "download_root": str(cfg.get("stt.local_whisper.download_root", "models/whisper")),
+                "_root": str(cfg.root),
+                "beam_size": int(cont.get("beam_size", 5) or 5),
+            }
+        )
+        criterion = str(
+            cont.get("filter_criterion") or DEFAULT_CONTINUOUS_FILTER_CRITERION
+        ).strip()
+        continuous_filter = ContinuousCommandFilter(cfg, criterion=criterion)
+        raw_neg = cont.get("vad_neg_threshold")
+        try:
+            neg_threshold = None if raw_neg in (None, "") else float(raw_neg)
+        except (TypeError, ValueError):
+            neg_threshold = None
+        continuous_segmenter = PauseSegmenter(
+            threshold=float(cont.get("vad_threshold", 0.5)),
+            neg_threshold=neg_threshold,
+            pause_ms=int(cont.get("pause_ms", 700)),
+            min_speech_ms=int(cont.get("min_speech_ms", 200)),
+            pre_roll_ms=int(cont.get("pre_roll_ms", 320)),
+            speech_pad_ms=int(cont.get("speech_pad_ms", 250)),
+        )
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),
         wake=create_wake(cfg),
@@ -2286,6 +2585,11 @@ def build_voice_assistant(
         emergency_callback=emergency_callback,
         on_speech_event=on_speech_event,
         on_mic_level=on_mic_level,
+        continuous_mode=continuous_mode,
+        continuous_stt=continuous_stt,
+        continuous_filter=continuous_filter,
+        continuous_segmenter=continuous_segmenter,
+        continuous_options=continuous_options,
     )
     holder["assistant"] = assistant
     return assistant

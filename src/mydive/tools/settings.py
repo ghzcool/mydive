@@ -189,6 +189,11 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "audio.rms_threshold": _float_range(0.005, 0.5),
     "audio.block_ms": _int_range(20, 500),
     "audio.pre_roll_ms": _int_range(0, 2000),
+    "audio.listening_mode": _enum("wake_word", "continuous_whisper"),
+    "audio.continuous.model": _nonempty_str,
+    "audio.continuous.filter_criterion": _string,
+    "audio.continuous.pause_ms": _int_range(200, 5000),
+    "audio.continuous.clarify_timeout_s": _float_range(1.0, 120.0),
     # Tools
     "tools.shell.shell": _enum("powershell", "cmd"),
     "tools.shell.encoding": _nonempty_str,
@@ -331,7 +336,10 @@ class SettingsTool(Tool):
         "tts.openrouter.reference_image; tts.openrouter.speed (0.5-2.0); tts.openrouter.sample_rate; tts.openrouter.base_url; "
         "audio.input_device (microphone name; empty = system default microphone that automatically follows Windows default changes); "
         "audio.silence_ms (pause that ends the command, ms); audio.start_timeout_s (wait for command after "
-        "wake word, s); audio.max_command_s; audio.rms_threshold; wake.phrase; wake.aliases (list); "
+        "wake word, s); audio.max_command_s; audio.rms_threshold; "
+        "audio.listening_mode (wake_word default | continuous_whisper); audio.continuous.model (Whisper model for continuous listening); "
+        "audio.continuous.filter_criterion (text criterion for the LLM filter); audio.continuous.pause_ms; audio.continuous.clarify_timeout_s; "
+        "wake.phrase; wake.aliases (list); "
         "wake.vosk.model_path (Vosk wake-word model folder: models/vosk-model-small-ru-0.22 fast default, "
         "models/vosk-model-ru-0.22 or models/vosk-model-ru-0.42 full models with fewer false wake-word triggers); "
         "voice.speak_replies (bool); voice.language; voice.speak_progress (bool); "
@@ -466,6 +474,11 @@ class SettingsTool(Tool):
                 "clarify_timeout_s": cfg.get("audio.clarify_timeout_s", 10.0),
                 "max_command_s": cfg.get("audio.max_command_s", 60),
                 "rms_threshold": cfg.get("audio.rms_threshold", 0.02),
+                "listening_mode": cfg.get("audio.listening_mode", "wake_word"),
+                "continuous.model": cfg.get("audio.continuous.model", "small"),
+                "continuous.filter_criterion": cfg.get("audio.continuous.filter_criterion", ""),
+                "continuous.pause_ms": cfg.get("audio.continuous.pause_ms", 700),
+                "continuous.clarify_timeout_s": cfg.get("audio.continuous.clarify_timeout_s", 10.0),
             },
             "tools": {
                 "screenshot.max_width": cfg.get("tools.screenshot.max_width", 1600),

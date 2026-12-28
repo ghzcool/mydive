@@ -1,8 +1,9 @@
 # Ambient Whisper MVP (standalone)
 
-`scripts/ambient_whisper_mvp.py` is the second standalone ambient command-gate
-prototype. It replaces the Omni audio-model MVP's weak Russian recognition with
-a two-stage pipeline:
+`scripts/ambient_whisper_mvp.py` is the standalone prototype of the continuous
+Whisper pipeline. The same pipeline is now integrated into the app
+(`audio.listening_mode = "continuous_whisper"`, see `docs/DESKTOP.md` and
+`docs/MODULES.md`); the script remains useful for manual experiments.
 
 ```text
 microphone 16 kHz -> Silero VAD per 32 ms frame -> voice-pause segmenter
@@ -10,7 +11,8 @@ microphone 16 kHz -> Silero VAD per 32 ms frame -> voice-pause segmenter
     -> print command that would be sent to MyDive
 ```
 
-It is not wired into the MyDive runtime, installer or `--selfcheck`.
+The standalone script itself is not imported by the app; the integrated mode
+lives in `mydive.audio.continuous` / `mydive.runtime.continuous`.
 
 ## Audio segmentation: pause-based, not timer-based
 

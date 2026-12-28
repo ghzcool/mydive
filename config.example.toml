@@ -242,6 +242,21 @@ clarify_timeout_s = 10        # how long ask_user waits for a spoken answer befo
 clarify_silence_ms = 900
 clarify_max_duration_s = 15
 block_ms = 50
+listening_mode = "wake_word"   # wake_word (Vosk) | continuous_whisper (Silero pause + faster-whisper CPU + LLM filter)
+
+[audio.continuous]
+model = "small"
+device = "cpu"
+compute_type = "int8"
+language = ""          # empty = stt.local_whisper.language (ru)
+pause_ms = 700
+min_speech_ms = 200
+pre_roll_ms = 320
+speech_pad_ms = 250
+vad_threshold = 0.5
+vad_neg_threshold = 0.35
+clarify_timeout_s = 10.0
+filter_criterion = "Реагируй на команды и вопросы, адресованные голосовому ассистенту MyDive (в том числе с обращением «Компьютер», «MyDive», «Ассистент»): управление компьютером, файлами, браузером, программами, окнами, памятью, напоминания, поиск информации, погода/время и подобные задачи. Игнорируй разговоры людей между собой, речь телевизора, видео, музыки или подкаста, бытовые просьбы к человеку рядом («передай соль», «закрой окно, а то холодно»), обрывки фраз, шум и неречевые звуки."
 
 [voice]
 speak_replies = true
