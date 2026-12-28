@@ -36,10 +36,17 @@ It is not wired into the MyDive runtime, installer or `--selfcheck`.
 
 ## Text LLM gate
 
-- The transcript is sent to a local `Qwen3-4B-Instruct-2507-Q4_K_S.gguf` through
-  `llama-server` on `127.0.0.1:8098` (found in repo `models/` or
-  `%LOCALAPPDATA%\MyDive\models`), or to any OpenAI-compatible endpoint via
-  `--llm-url`.
+- The transcript is sent by default to OpenCode Go
+  `https://opencode.ai/inference/go/openai/v1` with model
+  `deepseek-v4.1-flash`. The API key is read from `OPENCODE_API_KEY` in the
+  environment or the untracked repo `.env` file (never printed or stored in the
+  script); `--llm-api-key-env` selects another env variable, `--llm-url`
+  overrides the endpoint and `--llm-reasoning none` disables extra reasoning by
+  default for fast classification.
+- Optional local mode `--llm-local` starts `llama-server` with
+  `Qwen3-4B-Instruct-2507-Q4_K_S.gguf` on `127.0.0.1:8098` instead (found in
+  repo `models/` or `%LOCALAPPDATA%\MyDive\models`) with a Windows kill-on-close
+  Job Object and stale-server cleanup.
 - The LLM returns JSON `{is_command, command, confidence, reason}`. It accepts
   explicit addressing (`Компьютер`, `MyDive`, `Ассистент`) or clear
   digital/informational commands, and rejects human-to-human chat, household
@@ -48,7 +55,8 @@ It is not wired into the MyDive runtime, installer or `--selfcheck`.
   `>>> В MyDive: ...`; ignored utterances show the transcript and reason unless
   `--hide-ignored` is set.
 - `llama-server` runs under a Windows kill-on-close Job Object and a stale
-  Qwen3-4B server on the chosen port is stopped automatically on startup.
+  Qwen3-4B server on the chosen port is stopped automatically on startup (local
+  mode only; default cloud mode does not touch the GPU).
 
 ## Usage
 
@@ -64,18 +72,24 @@ uv run python scripts\ambient_whisper_mvp.py --list-devices
 uv run python scripts\ambient_whisper_mvp.py --device 1 --seconds 30 --pause-ms 800
 uv run python scripts\ambient_whisper_mvp.py --hide-ignored
 
-# Use a remote/local OpenAI-compatible API instead of starting llama-server
-uv run python scripts\ambient_whisper_mvp.py --llm-url http://127.0.0.1:8080 --llm-model-name qwen3-4b
+# Use optional local Qwen3-4B llama-server instead of OpenCode Go
+uv run python scripts\ambient_whisper_mvp.py --llm-local
+
+# Use another OpenAI-compatible endpoint/key env
+uv run python scripts\ambient_whisper_mvp.py --llm-url https://example/v1 --llm-model-name model --llm-api-key-env SOME_KEY
 ```
 
-Model/VRAM options: `--llm-model PATH`, `--llm-port`, `--llm-ctx-size`,
-`--llm-gpu-layers`, `--llm-fit-target MB`, `--llama-server PATH`.
+Model/VRAM options (local mode): `--llm-model PATH`, `--llm-port`,
+`--llm-ctx-size`, `--llm-gpu-layers`, `--llm-fit-target MB`,
+`--llama-server PATH`.
 
 ## Verification
 
 - Live microphone playback test recognized `поставь таймер на 10 минут` and
   `какая сегодня погода`, ignored `передай мне соль, пожалуйста`; STT on CPU
-  took ~1.2 s and the text LLM ~1-2 s per utterance on this machine.
+  took ~1.2 s and the text LLM ~1-2 s per utterance. With OpenCode Go
+  `deepseek-v4.1-flash` all 9 WAV test phrases were classified correctly
+  (4 commands / 5 ignored) with no GPU server process running.
 - Pause segmentation test: 1 s gaps split utterances, short 0.3 s gaps did not
   produce separate commands.
 - Unit tests in `tests/test_ambient_whisper_mvp.py` cover JSON parsing/command
@@ -89,5 +103,7 @@ Model/VRAM options: `--llm-model PATH`, `--llm-port`, `--llm-ctx-size`,
   audio. Use `--whisper-model large-v3-turbo` (or medium) if CPU speed allows.
 - No speaker diarization, echo cancellation against MyDive TTS, or multi-turn
   context yet; the LLM sees one transcript at a time.
-- The LLM is local by default, but `--llm-url` can point to an external
-  OpenAI-compatible endpoint (transcripts then leave the machine).
+- The default LLM is the cloud OpenCode Go API configured from the user's
+  subscription; transcripts leave the machine then. Use `--llm-local` for the
+  local Qwen3-4B gate. There is no speaker diarization, echo cancellation against
+  MyDive TTS, or multi-turn context yet; the LLM sees one transcript at a time.

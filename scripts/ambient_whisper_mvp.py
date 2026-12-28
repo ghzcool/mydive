@@ -40,8 +40,11 @@ import numpy as np
 SAMPLE_RATE = 16000
 FRAME_SIZE = 512  # 32 ms at 16 kHz, Silero VAD v6 frame
 VAD_CONTEXT_SIZE = 64
+DEFAULT_LLM_URL = "https://opencode.ai/inference/go/openai/v1"
+DEFAULT_LLM_MODEL_NAME = "deepseek-v4.1-flash"
+DEFAULT_LLM_API_KEY_ENV = "OPENCODE_API_KEY"
 DEFAULT_LLM_PORT = 8098
-DEFAULT_LLM_MODEL = "Qwen3-4B-Instruct-2507-Q4_K_S.gguf"
+LOCAL_LLM_MODEL = "Qwen3-4B-Instruct-2507-Q4_K_S.gguf"
 
 SYSTEM_PROMPT = """Ты — текстовый фильтр-сторож голосового ассистента MyDive.
 Тебе дают текст, распознанный из фоновой речи в комнате. Реши, содержит ли этот текст команду или запрос, который человек адресует именно голосовому ассистенту MyDive.
@@ -107,6 +110,30 @@ _INSTRUCTION_MARKERS = (
 
 def _log(message: str) -> None:
     print(message, flush=True)
+
+
+def load_dotenv(path: Path) -> None:
+    """Load simple KEY=VALUE lines into os.environ without overriding existing values."""
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception:  # noqa: BLE001 - .env must never break the listener
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
 
 
 def _now_stamp() -> str:
@@ -232,8 +259,8 @@ def find_llama_server(explicit: str | None = None) -> Path:
 
 def default_llm_model_path(root: Path) -> Path:
     candidates = [
-        root / "models" / DEFAULT_LLM_MODEL,
-        Path(os.environ.get("LOCALAPPDATA", "")) / "MyDive" / "models" / DEFAULT_LLM_MODEL,
+        root / "models" / LOCAL_LLM_MODEL,
+        Path(os.environ.get("LOCALAPPDATA", "")) / "MyDive" / "models" / LOCAL_LLM_MODEL,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -478,21 +505,36 @@ class LlamaServer:
 class TextJudge:
     """Text-only command/ignore classifier using an OpenAI-compatible LLM endpoint."""
 
-    def __init__(self, base_url: str, model_name: str = "qwen3-4b", timeout_s: float = 90.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model_name: str = DEFAULT_LLM_MODEL_NAME,
+        *,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
+        timeout_s: float = 90.0,
+    ) -> None:
         base_url = base_url.rstrip("/")
         if base_url.endswith("/v1"):
             base_url = base_url[:-3]
+        headers = {"User-Agent": "mydive/0.1"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if "opencode.ai" in base_url:
+            headers["x-opencode-session"] = "ambient-whisper-mvp"
         self.client = httpx.Client(
             base_url=base_url,
+            headers=headers,
             timeout=httpx.Timeout(connect=10.0, read=timeout_s, write=30.0, pool=10.0),
         )
         self.model_name = model_name
+        self.reasoning_effort = (reasoning_effort or "").strip()
 
     def close(self) -> None:
         self.client.close()
 
     def classify(self, text: str) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -512,9 +554,14 @@ class TextJudge:
                 },
             },
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         response = self.client.post("/v1/chat/completions", json=payload)
-        if response.status_code == 400:
+        if response.status_code == 400 and "response_format" in payload:
             payload.pop("response_format", None)
+            response = self.client.post("/v1/chat/completions", json=payload)
+        if response.status_code == 400 and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort", None)
             response = self.client.post("/v1/chat/completions", json=payload)
         response.raise_for_status()
         data = response.json()
@@ -1005,7 +1052,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Standalone MVP: Silero pause segmentation + faster-whisper small on CPU "
-            "+ local text LLM gate. Prints commands that would go to MyDive."
+            "+ LLM gate (OpenCode Go deepseek-v4.1-flash by default). "
+            "Prints commands that would go to MyDive."
         )
     )
     parser.add_argument("--wav", action="append", default=[], help="WAV file(s) to process and exit")
@@ -1033,10 +1081,21 @@ def build_parser() -> argparse.ArgumentParser:
     whisper.add_argument("--beam-size", type=int, default=5)
 
     llm = parser.add_argument_group("text LLM gate")
-    llm.add_argument("--llm-url", default=None, help="Use existing OpenAI-compatible API instead of local llama-server")
-    llm.add_argument("--llm-model-name", default="qwen3-4b", help="Model field for /v1/chat/completions")
-    llm.add_argument("--llm-model", default=None, help="Path to local GGUF model for llama-server")
-    llm.add_argument("--llama-server", default=None, help="Path to llama-server.exe")
+    llm.add_argument("--llm-url", default=DEFAULT_LLM_URL, help="OpenAI-compatible API base URL")
+    llm.add_argument("--llm-model-name", default=DEFAULT_LLM_MODEL_NAME)
+    llm.add_argument("--llm-api-key-env", default=DEFAULT_LLM_API_KEY_ENV)
+    llm.add_argument(
+        "--llm-reasoning",
+        default="none",
+        help="reasoning_effort value (default none; empty string = omit)",
+    )
+    llm.add_argument(
+        "--llm-local",
+        action="store_true",
+        help="Use local Qwen3-4B llama-server instead of the cloud API",
+    )
+    llm.add_argument("--llm-model", default=None, help="Local GGUF model path (with --llm-local)")
+    llm.add_argument("--llama-server", default=None, help="Path to llama-server.exe (with --llm-local)")
     llm.add_argument("--llm-port", type=int, default=DEFAULT_LLM_PORT)
     llm.add_argument("--llm-ctx-size", type=int, default=2048)
     llm.add_argument("--llm-gpu-layers", default="auto")
@@ -1062,18 +1121,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     root = Path(__file__).resolve().parents[1]
+    load_dotenv(root / ".env")
     server: LlamaServer | None = None
     judge: TextJudge | None = None
     try:
-        if args.llm_url:
-            base_url = args.llm_url.rstrip("/")
-            llm_model = args.llm_model_name
-        else:
+        if args.llm_local:
             model_path = Path(args.llm_model).resolve() if args.llm_model else default_llm_model_path(root)
             if not model_path.is_file():
                 _log(
                     f"Ошибка: локальная LLM не найдена: {model_path}\n"
-                    f"Укажите --llm-model PATH или используйте --llm-url URL."
+                    f"Укажите --llm-model PATH или используйте облачный API по умолчанию."
                 )
                 return 1
             server_exe = find_llama_server(args.llama_server)
@@ -1089,8 +1146,29 @@ def main(argv: list[str] | None = None) -> int:
             server.start()
             base_url = f"http://127.0.0.1:{args.llm_port}"
             llm_model = "qwen3-4b"
+            api_key = None
+            reasoning = None
+        else:
+            base_url = args.llm_url.rstrip("/")
+            llm_model = args.llm_model_name
+            env_name = str(args.llm_api_key_env or "").strip()
+            api_key = os.environ.get(env_name, "").strip() if env_name else ""
+            is_local_url = "127.0.0.1" in base_url or "localhost" in base_url
+            if not api_key and not is_local_url:
+                _log(
+                    f"Ошибка: не найден API-ключ {env_name or '(env не задан)'}. "
+                    "Добавьте его в .env рядом с проектом или в переменные окружения."
+                )
+                return 1
+            reasoning = args.llm_reasoning or None
+            _log(f"LLM: {llm_model} @ {base_url} (ключ из {env_name})")
 
-        judge = TextJudge(base_url, llm_model)
+        judge = TextJudge(
+            base_url,
+            llm_model,
+            api_key=api_key,
+            reasoning_effort=reasoning,
+        )
         transcriber = WhisperTranscriber(
             model_name=args.whisper_model,
             download_root=Path(args.whisper_download_root).resolve(),

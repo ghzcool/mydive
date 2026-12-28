@@ -109,6 +109,15 @@ def test_short_pause_does_not_split_and_no_timer_cut_for_long_speech():
     assert got[0].duration_s > 6.0
 
 
+def test_load_dotenv_reads_without_overriding(tmp_path, monkeypatch):
+    mod = _load_module()
+    monkeypatch.delenv("AMBIENT_TEST_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("# comment\nexport AMBIENT_TEST_KEY='abc123'\n", encoding="utf-8")
+    mod.load_dotenv(env_file)
+    assert __import__("os").environ["AMBIENT_TEST_KEY"] == "abc123"
+
+
 def test_segmenter_flush_emits_pending_speech():
     mod = _load_module()
     probs = iter([0.9, 0.9, 0.9])
