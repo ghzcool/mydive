@@ -1,5 +1,9 @@
 # Ambient Omni MVP (standalone)
 
+> This was the first experiment. For Russian speech use
+> `scripts/ambient_whisper_mvp.py` (`docs/AMBIENT_WHISPER_MVP.md`): the
+> Qwen2.5-Omni-3B model is English-centric and misrecognizes Russian words.
+
 `scripts/ambient_omni_mvp.py` is a standalone experimental prototype for always-on
 ambient command detection with a local audio-capable multimodal model. It is not
 wired into the MyDive runtime, installer or `--selfcheck`; it only prints the
