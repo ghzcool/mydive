@@ -16,7 +16,13 @@ commands that would be forwarded to MyDive.
   is required; the model fits an 8 GB CUDA GPU with a 4096-token context.
 - The script starts `llama-server` hidden, waits for `/health`, sends short WAV
   utterances as `input_audio` parts to `/v1/chat/completions` with a JSON schema
-  response format, and stops the server it started on exit.
+  response format, and stops the server it started on exit. On Windows the child
+  server is attached to a kill-on-close Job Object, so closing/killing the Python
+  script abruptly also terminates `llama-server`; on startup the script also
+  detects and stops a leftover `Qwen2.5-Omni` server on the chosen port.
+- VRAM controls: `--ctx-size` (default 4096), `--gpu-layers` (default `auto`),
+  `--fit-target MB` (reserve free VRAM for other apps) and `--mmproj-cpu`
+  (keep the audio projector on CPU, ~1.5 GB less VRAM).
 
 ## Audio pipeline
 

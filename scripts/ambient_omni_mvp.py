@@ -260,6 +260,8 @@ class LlamaServer:
         port: int,
         ctx_size: int = 4096,
         gpu_layers: str = "auto",
+        fit_target_mb: int | None = None,
+        mmproj_cpu: bool = False,
         log_path: Path | None = None,
     ) -> None:
         self.server_exe = server_exe
@@ -268,9 +270,12 @@ class LlamaServer:
         self.port = port
         self.ctx_size = ctx_size
         self.gpu_layers = gpu_layers
+        self.fit_target_mb = fit_target_mb
+        self.mmproj_cpu = mmproj_cpu
         self.log_path = log_path
         self.process: subprocess.Popen[bytes] | None = None
         self._started_by_us = False
+        self._job_handle: int | None = None
         self.base_url = f"http://127.0.0.1:{port}"
 
     def is_healthy(self) -> bool:
@@ -280,10 +285,144 @@ class LlamaServer:
         except Exception:  # noqa: BLE001 - health probe is best-effort
             return False
 
-    def start(self, startup_timeout_s: float = 180.0) -> None:
-        if self.is_healthy():
-            _log(f"Использую уже запущенный llama-server на {self.base_url}")
+    @staticmethod
+    def _assign_to_kill_on_close_job(process: subprocess.Popen[bytes]) -> int | None:
+        """Bind the child to a Windows job so closing/killing this script also kills it."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_ulonglong),
+                    ("WriteOperationCount", ctypes.c_ulonglong),
+                    ("OtherOperationCount", ctypes.c_ulonglong),
+                    ("ReadTransferCount", ctypes.c_ulonglong),
+                    ("WriteTransferCount", ctypes.c_ulonglong),
+                    ("OtherTransferCount", ctypes.c_ulonglong),
+                ]
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                kernel32.CloseHandle(job)
+                return None
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(process._handle))):
+                kernel32.CloseHandle(job)
+                return None
+            return int(job)
+        except Exception:  # noqa: BLE001 - fallback to atexit cleanup
+            return None
+
+    def _stop_stale_server_on_port(self) -> None:
+        """Stop a leftover Qwen2.5-Omni llama-server from a previous crashed run."""
+        if not self.is_healthy():
             return
+        try:
+            import psutil
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Порт {self.port} уже занят llama-server. Освободите его или используйте --model-ready."
+            ) from exc
+        pid: int | None = None
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                if (
+                    conn.laddr
+                    and conn.laddr.port == self.port
+                    and conn.status == psutil.CONN_LISTEN
+                    and conn.pid
+                ):
+                    pid = conn.pid
+                    break
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Порт {self.port} уже занят llama-server; не удалось определить процесс: {exc}"
+            ) from exc
+        if pid is None:
+            raise RuntimeError(
+                f"Порт {self.port} уже занят. Остановите старый llama-server или используйте --model-ready."
+            )
+        try:
+            proc = psutil.Process(pid)
+            cmdline = " ".join(proc.cmdline()).lower()
+            name = proc.name().lower()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Не удалось проверить процесс на порту {self.port}: {exc}") from exc
+        if "llama-server" not in name and "llama-server" not in cmdline:
+            raise RuntimeError(
+                f"Порт {self.port} занят другим процессом: {name} (pid={pid})."
+            )
+        if "omni" not in cmdline:
+            raise RuntimeError(
+                f"На порту {self.port} работает другой llama-server (pid={pid}); "
+                "укажите другой --port или используйте --model-ready."
+            )
+        _log(f"Найден старый llama-server (pid={pid}), останавливаю...")
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except psutil.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and self.is_healthy():
+            time.sleep(0.3)
+        if self.is_healthy():
+            raise RuntimeError(f"Не удалось освободить порт {self.port}")
+
+    def _close_job(self) -> None:
+        handle = self._job_handle
+        self._job_handle = None
+        if handle and os.name == "nt":
+            try:
+                import ctypes
+
+                ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def start(self, startup_timeout_s: float = 180.0) -> None:
+        self._stop_stale_server_on_port()
         log_handle = None
         if self.log_path:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -307,6 +446,10 @@ class LlamaServer:
             "-rea",
             "off",
         ]
+        if self.fit_target_mb is not None:
+            cmd += ["--fit-target", str(self.fit_target_mb)]
+        if self.mmproj_cpu:
+            cmd += ["--no-mmproj-offload"]
         creationflags = 0
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -320,6 +463,7 @@ class LlamaServer:
             creationflags=creationflags,
         )
         self._started_by_us = True
+        self._job_handle = self._assign_to_kill_on_close_job(self.process)
         atexit.register(self.stop)
         deadline = time.monotonic() + startup_timeout_s
         while time.monotonic() < deadline:
@@ -348,6 +492,7 @@ class LlamaServer:
         process = self.process
         self.process = None
         if not self._started_by_us or process is None:
+            self._close_job()
             return
         if process.poll() is None:
             process.terminate()
@@ -356,6 +501,8 @@ class LlamaServer:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+        self._close_job()
+        self._started_by_us = False
 
 
 class OmniClassifier:
@@ -755,6 +902,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--ctx-size", type=int, default=4096)
     parser.add_argument("--gpu-layers", default="auto")
+    parser.add_argument(
+        "--fit-target",
+        type=int,
+        default=None,
+        metavar="MB",
+        help="Reserve at least N MiB of VRAM (llama.cpp --fit-target)",
+    )
+    parser.add_argument(
+        "--mmproj-cpu",
+        action="store_true",
+        help="Keep the audio/vision projector on CPU (saves ~1.5 GB VRAM, slightly slower)",
+    )
     parser.add_argument("--server-log", default=str(root / "logs" / "omni-server.log"))
     parser.add_argument("--no-download", action="store_true", help="Never download model files")
     parser.add_argument("--model-ready", action="store_true", help="Assume model/server already running; only classify WAV")
@@ -804,6 +963,8 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 ctx_size=args.ctx_size,
                 gpu_layers=args.gpu_layers,
+                fit_target_mb=args.fit_target,
+                mmproj_cpu=args.mmproj_cpu,
                 log_path=Path(args.server_log).resolve() if args.server_log else None,
             )
             server.start()
