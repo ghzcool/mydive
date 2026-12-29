@@ -37,6 +37,7 @@ class AssistantService:
         webui_server: Any = None,
         mcp_manager: Any = None,
         on_emergency: Callable[[str], None] | None = None,
+        on_config_reloaded: Callable[[], None] | None = None,
     ):
         self.cfg = cfg
         self.overlay = overlay
@@ -44,6 +45,7 @@ class AssistantService:
         self.webui_server = webui_server
         self.mcp_manager = mcp_manager
         self.on_emergency = on_emergency
+        self.on_config_reloaded = on_config_reloaded
         self.on_state = on_state
         self.on_transcript = on_transcript
         self.on_answer = on_answer
@@ -283,6 +285,12 @@ class AssistantService:
                         if self.on_error is not None:
                             try:
                                 self.on_error(message)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    else:
+                        if self.on_config_reloaded is not None:
+                            try:
+                                self.on_config_reloaded()
                             except Exception:  # noqa: BLE001
                                 pass
 

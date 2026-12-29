@@ -187,6 +187,7 @@ class _Bridge(QObject):
     context_action = Signal(str)
     child_state_changed = Signal()
     ready = Signal()
+    config_reloaded = Signal()
     update_result = Signal(object)
     update_downloaded = Signal(object)
     resources_result = Signal(object)
@@ -308,6 +309,7 @@ class DesktopController(QObject):
         self.bridge.context_action.connect(self._on_context_action)
         self.bridge.child_state_changed.connect(self._on_child_state_changed)
         self.bridge.ready.connect(self._on_ready_to_listen)
+        self.bridge.config_reloaded.connect(self._on_config_reloaded)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_downloaded.connect(self._on_update_downloaded)
         self.bridge.resources_result.connect(self._on_resources_result)
@@ -353,6 +355,7 @@ class DesktopController(QObject):
             webui_server=self.web_server,
             mcp_manager=self.mcp_manager,
             on_emergency=lambda action: self.bridge.emergency_requested.emit(action),
+            on_config_reloaded=self.bridge.config_reloaded.emit,
         )
         self._companion_config_sig = self._companion_config_signature(self.cfg)
         self.companion = CompanionService(
@@ -371,6 +374,7 @@ class DesktopController(QObject):
             on_log=self.activity.add,
         )
 
+        self._migrate_legacy_indicator_visibility()
         self._apply_indicator_preferences()
         self._restore_indicator()
         self.tray.show()
@@ -1984,10 +1988,15 @@ class DesktopController(QObject):
             self._log_window.set_wake_phrase(wake_phrase)
         width = int(self.cfg.get("desktop.indicator_width", DEFAULT_INDICATOR_WIDTH))
         opacity = float(self.cfg.get("desktop.indicator_opacity", DEFAULT_INDICATOR_OPACITY))
+        self._indicator_enabled = bool(self.cfg.get("desktop.indicator_enabled", True))
         self._indicator_auto_hide = bool(self.cfg.get("desktop.indicator_auto_hide", True))
         self._indicator_hide_delay_ms = int(self.cfg.get("desktop.indicator_hide_delay_ms", 1200))
         self._indicator_fade_ms = int(self.cfg.get("desktop.indicator_fade_ms", 450))
         self._indicator_ready_delay_ms = int(self.cfg.get("desktop.indicator_ready_delay_ms", 1800))
+        if hasattr(self, "toggle_indicator_action"):
+            self.toggle_indicator_action.blockSignals(True)
+            self.toggle_indicator_action.setChecked(self._indicator_enabled)
+            self.toggle_indicator_action.blockSignals(False)
         self.indicator.set_pill_width(width)
         self.indicator.set_opacity_level(opacity)
         self.indicator.set_muted(bool(getattr(self, "_muted", False)))
@@ -2005,12 +2014,75 @@ class DesktopController(QObject):
             self._apply_state(self.indicator.state(), self.indicator.detail())
         else:
             _controller_update_indicator_autohide_watch(self)
+        if hasattr(self, "child_dots"):
+            self._refresh_child_dots()
         self._position_child_dots()
+
+    def _config_has_indicator_enabled(self) -> bool:
+        try:
+            desktop = self.cfg.data.get("desktop")
+            return isinstance(desktop, dict) and "indicator_enabled" in desktop
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _persist_indicator_enabled(self, enabled: bool) -> None:
+        value = bool(enabled)
+        try:
+            desktop = self.cfg.data.get("desktop")
+            if not isinstance(desktop, dict):
+                desktop = {}
+                self.cfg.data["desktop"] = desktop
+            desktop["indicator_enabled"] = value
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.config_path is not None and Path(self.config_path).is_file():
+                save_settings(
+                    Path(self.config_path),
+                    {"desktop": {"indicator_enabled": value}},
+                )
+        except Exception as exc:  # noqa: BLE001 - runtime toggle still applies
+            activity = getattr(self, "activity", None)
+            if activity is not None:
+                try:
+                    activity.add(f"[desktop] failed to save indicator setting: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _migrate_legacy_indicator_visibility(self) -> None:
+        """Move the old QSettings indicator_visible value into config.toml once."""
+        if self._config_has_indicator_enabled():
+            return
+        raw = self.qsettings.value("indicator_visible", None)
+        if raw is None:
+            return
+        parsed = (
+            raw
+            if isinstance(raw, bool)
+            else str(raw).strip().lower() in {"1", "true", "yes"}
+        )
+        self._persist_indicator_enabled(parsed)
+
+    @_guard_slot
+    def _on_config_reloaded(self) -> None:
+        try:
+            if self.config_path is not None and Path(self.config_path).is_file():
+                self.cfg = Config.load(self.config_path)
+        except Exception as exc:  # noqa: BLE001
+            self.activity.add(f"[desktop] config reload failed: {exc}")
+            return
+        try:
+            self.child_manager.cfg = self.cfg
+            self.mcp_manager.cfg = self.cfg
+        except Exception:  # noqa: BLE001
+            pass
+        self._apply_indicator_preferences()
 
     @_guard_slot
     def _set_indicator_visible(self, visible: bool) -> None:
         self._indicator_enabled = bool(visible)
         self.qsettings.setValue("indicator_visible", self._indicator_enabled)
+        self._persist_indicator_enabled(self._indicator_enabled)
         if self._indicator_enabled:
             self.indicator.cancel_fade()
             self.indicator.show_with_fade()
@@ -2027,10 +2099,6 @@ class DesktopController(QObject):
         self._refresh_child_dots()
 
     def _restore_indicator(self) -> None:
-        raw_visible = self.qsettings.value("indicator_visible", True)
-        self._indicator_enabled = (
-            raw_visible if isinstance(raw_visible, bool) else str(raw_visible).lower() in {"1", "true", "yes"}
-        )
         self.toggle_indicator_action.blockSignals(True)
         self.toggle_indicator_action.setChecked(self._indicator_enabled)
         self.toggle_indicator_action.blockSignals(False)

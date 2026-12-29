@@ -252,7 +252,8 @@ label_font_px = 12            # grid label font size on the returned image (>= 1
 pause_hotkey = "ctrl+alt+m"     # global pause/resume hotkey; empty disables it
 indicator_width = 240           # indicator width in px (180-460)
 indicator_opacity = 0.85        # indicator opacity level 0.25-1.0
-indicator_auto_hide = true      # show on state changes and fade out while waiting
+indicator_enabled = true        # show the on-screen indicator at all
+indicator_auto_hide = true      # show on state changes and smoothly fade out while waiting
 notifications = true            # show tray popups, Windows toasts and background notifications; false disables them
 indicator_hide_delay_ms = 1200  # delay before fading out in waiting_wake
 indicator_ready_delay_ms = 1800 # hold "Готов слушать" startup notice before fading out

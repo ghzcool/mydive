@@ -85,6 +85,8 @@ def test_default_config_values():
     assert cfg.get("tools.view_image.jpeg_quality") == 85
     assert cfg.get("tools.screenshot.grid") is True
     assert cfg.get("desktop.indicator_ready_delay_ms") == 1800
+    assert cfg.get("desktop.indicator_enabled") is True
+    assert cfg.get("desktop.indicator_auto_hide") is True
     assert cfg.get("tools.browser.headless") is True
     assert cfg.get("tools.browser.bridge_port") == 39217
     assert cfg.get("wake.vosk.control_words") is None
@@ -1904,6 +1906,92 @@ def test_unmuted_indicator_autohide_watchdog_reapplies_fade_and_respects_mute(mo
     DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
     assert not any(call[0] == "fade_out" for call in calls)
     assert timer.isActive() is False
+
+
+def test_indicator_show_and_smooth_fade_options_are_independent():
+    from mydive.desktop.app import DesktopController
+
+    calls: list[tuple[Any, ...]] = []
+
+    class FakeIndicator:
+        def __init__(self):
+            self._state = "waiting_wake"
+            self._visible = False
+            self._fading = False
+            self._ratio = 0.85
+
+        def state(self):
+            return self._state
+
+        def isVisible(self):
+            return self._visible
+
+        def is_fading_out(self):
+            return self._fading
+
+        def windowOpacity(self):
+            return self._ratio
+
+        def opacity_level(self):
+            return self._ratio
+
+        def cancel_fade(self):
+            self._fading = False
+            calls.append(("cancel_fade",))
+
+        def show_with_fade(self, duration=180):
+            self._visible = True
+            self._fading = False
+            calls.append(("show", duration))
+
+        def fade_out(self, delay=0, duration=450):
+            self._fading = True
+            calls.append(("fade_out", delay, duration))
+
+        def hide_now(self):
+            self._visible = False
+            self._fading = False
+            calls.append(("hide_now",))
+
+    controller = types.SimpleNamespace(
+        activity=types.SimpleNamespace(add=lambda line: None),
+        indicator=FakeIndicator(),
+        child_manager=types.SimpleNamespace(list_active_sessions=lambda: []),
+        _indicator_enabled=False,
+        _indicator_auto_hide=True,
+        _indicator_hide_delay_ms=1200,
+        _indicator_fade_ms=450,
+        _muted=False,
+    )
+    # Master visibility off: hidden in every state.
+    for state in ("waiting_wake", "thinking", "speaking"):
+        calls.clear()
+        DesktopController._sync_indicator(controller, state, initial=False)
+        assert ("hide_now",) in calls
+        assert not any(call[0] in {"show", "fade_out"} for call in calls)
+
+    # Visible with smooth auto-hide disabled: shown on state changes and stays visible.
+    controller._indicator_enabled = True
+    controller._indicator_auto_hide = False
+    calls.clear()
+    DesktopController._sync_indicator(controller, "thinking", initial=False)
+    assert ("show", 180) in calls
+    calls.clear()
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert not any(call[0] == "fade_out" for call in calls)
+
+    # Smooth auto-hide enabled: fades out only while waiting.
+    controller._indicator_auto_hide = True
+    calls.clear()
+    controller.indicator._visible = True
+    controller.indicator._fading = False
+    DesktopController._sync_indicator(controller, "waiting_wake", initial=False)
+    assert ("fade_out", 1200, 450) in calls
+    calls.clear()
+    controller.indicator._fading = False
+    controller.indicator._visible = True
+    DesktopController._sync_indicator(controller, "thinking", initial=False)
+    assert not any(call[0] == "fade_out" for call in calls)
 
 
 def test_desktop_controller_mute_toggle_updates_indicator_and_service():

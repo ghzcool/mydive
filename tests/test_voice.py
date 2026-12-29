@@ -926,6 +926,87 @@ def test_speak_chunking_can_be_disabled():
     assert len(player.played) == 1
 
 
+def test_indicator_stop_interrupts_answer_playback_immediately():
+    """The indicator Stop button cancels the current turn and cuts off the spoken answer."""
+    class BlockingChunkPlayer:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.stopped = False
+            self.played = 0
+
+        def begin(self):
+            self.stopped = False
+            self.release.clear()
+
+        def play_wav_bytes(self, wav_bytes, blocking=True):
+            if self.stopped:
+                return
+            self.played += 1
+            self.started.set()
+            self.release.wait(timeout=5.0)
+
+        def stop(self):
+            self.stopped = True
+            self.release.set()
+
+    long_answer = " ".join(f"Предложение номер {i} для проверки прерывания ответа." for i in range(12))
+    mic = FakeMic([chunk_bytes(0.0)] + [chunk_bytes(0.3)] * 4 + [chunk_bytes(0.0)] * 4)
+    player = BlockingChunkPlayer()
+    llm = FakeLLM([LLMResponse(content=long_answer)])
+    states: list[tuple[str, str]] = []
+    assistant = VoiceAssistant(
+        mic=mic,
+        wake=FakeWake(triggers=1),
+        stt=FakeSTT("расскажи длинную историю"),
+        tts=FakeTTS(),
+        player=player,
+        agent=Agent(llm, ToolRegistry()),
+        audio_options={"silence_ms": 400, "min_command_ms": 200, "start_timeout_s": 1},
+        speak_replies=True,
+        on_state=lambda state, detail="": states.append((state, detail)),
+    )
+    outcome: dict[str, object] = {}
+    thread = threading.Thread(target=lambda: outcome.setdefault("result", assistant.run_once()))
+    thread.start()
+    assert player.started.wait(2.0)
+    t0 = time.monotonic()
+    assistant.request_cancel()
+    thread.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert not thread.is_alive()
+    assert elapsed < 1.0
+    assert player.played == 1  # no further answer chunks start after Stop
+    assert states[-1] == ("waiting_wake", "")
+    assert assistant._stop_task_event.is_set() is False
+    assistant.close()
+
+
+def test_stop_playback_stops_all_registered_audio_players():
+    from mydive.audio.player import AudioPlayer, stop_all_playback
+
+    first = AudioPlayer({})
+    second = AudioPlayer({})
+    first._stop_event.clear()
+    second._stop_event.clear()
+    stop_all_playback()
+    assert first._stop_event.is_set() is True
+    assert second._stop_event.is_set() is True
+
+    assistant = VoiceAssistant(
+        mic=FakeMic([]),
+        wake=FakeWake(triggers=0),
+        stt=FakeSTT(""),
+        tts=FakeTTS(),
+        player=BlockingPlayer(),
+        agent=Agent(FakeLLM([]), ToolRegistry()),
+    )
+    third = AudioPlayer({})
+    third._stop_event.clear()
+    assistant._stop_playback()
+    assert third._stop_event.is_set() is True
+
+
 def test_speak_interruptible_uses_chunked_pipeline():
     expected = split_speech_chunks(LONG_ANSWER, first_max_chars=30, max_chars=50)
     tts = PipelinedTTS(delay_second=False)

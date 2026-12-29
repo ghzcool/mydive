@@ -283,6 +283,7 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "desktop.pause_hotkey": _hotkey,
     "desktop.indicator_width": _int_range(180, 460),
     "desktop.indicator_opacity": _float_range(0.25, 1.0),
+    "desktop.indicator_enabled": _bool,
     "desktop.indicator_auto_hide": _bool,
     "desktop.notifications": _bool,
     # MCP servers
@@ -374,7 +375,8 @@ class SettingsTool(Tool):
         "sync.git.repo_url/repo_dir/remote/branch/remote_dir/timeout_s; "
         "audio.clarify_timeout_s; desktop.language (en|ru|es|de|fr|it|pt|uk|tr|zh|ja|ko|bg or empty for system language); "
         "desktop.pause_hotkey; desktop.indicator_width; "
-        "desktop.indicator_opacity (0.25-1.0); desktop.indicator_auto_hide (bool, show on state change and fade out); "
+        "desktop.indicator_opacity (0.25-1.0); desktop.indicator_enabled (bool, show the on-screen indicator); "
+        "desktop.indicator_auto_hide (bool, show on state change and smoothly fade out while waiting); "
         "desktop.notifications (bool, show tray popups, Windows toasts and background notifications; false disables them); "
         "mcp.path (JSON store of MCP servers); mcp.timeout_s; mcp.startup_timeout_s; mcp.trust_ttl_hours; "
         "mcp.trust_timeout_s; mcp.max_output_chars. Use the mcp tool to manage/check/connect/call MCP servers. "
@@ -564,6 +566,7 @@ class SettingsTool(Tool):
                 "pause_hotkey": cfg.get("desktop.pause_hotkey", ""),
                 "indicator_width": cfg.get("desktop.indicator_width", 240),
                 "indicator_opacity": cfg.get("desktop.indicator_opacity", 0.85),
+                "indicator_enabled": cfg.get("desktop.indicator_enabled", True),
                 "indicator_auto_hide": cfg.get("desktop.indicator_auto_hide", True),
                 "notifications": cfg.get("desktop.notifications", True),
             },

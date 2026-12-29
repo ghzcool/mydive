@@ -2607,10 +2607,23 @@ class SettingsDialog(QDialog):
         opacity_layout.addWidget(self._opacity_label)
         indicator_form.addRow("Прозрачность индикатора:", opacity_row)
 
+        self._indicator_enabled = QCheckBox("Показывать индикатор", tab)
+        self._indicator_enabled.setChecked(bool(self.cfg.get("desktop.indicator_enabled", True)))
+        self._indicator_enabled.setToolTip(
+            "Показывать плавающий индикатор состояния на экране. Если выключено, индикатор скрыт. "
+            "То же действие есть в меню трея «Показать индикатор»."
+        )
+        indicator_form.addRow("", self._indicator_enabled)
         self._indicator_auto_hide = QCheckBox(
-            "Показывать индикатор при изменении состояния и плавно скрывать в ожидании", tab
+            "Плавно скрывать индикатор в ожидании", tab
         )
         self._indicator_auto_hide.setChecked(bool(self.cfg.get("desktop.indicator_auto_hide", True)))
+        self._indicator_auto_hide.setToolTip(
+            "Показывать индикатор при смене состояния и плавно скрывать его в ожидании команды. "
+            "Если выключено, индикатор остаётся видимым постоянно."
+        )
+        self._indicator_auto_hide.setEnabled(self._indicator_enabled.isChecked())
+        self._indicator_enabled.toggled.connect(self._indicator_auto_hide.setEnabled)
         indicator_form.addRow("", self._indicator_auto_hide)
         layout.addLayout(indicator_form)
 
@@ -2897,6 +2910,7 @@ class SettingsDialog(QDialog):
             "pause_hotkey": hotkey_spec,
             "indicator_width": int(self._indicator_width.value()),
             "indicator_opacity": round(float(self._indicator_opacity.value()) / 100.0, 2),
+            "indicator_enabled": bool(self._indicator_enabled.isChecked()),
             "indicator_auto_hide": bool(self._indicator_auto_hide.isChecked()),
             "notifications": bool(self._desktop_notifications.isChecked()),
         }

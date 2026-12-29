@@ -265,6 +265,44 @@ def test_service_mute_state_updates_assistant_and_persists_across_restart(tmp_pa
     assert not service.is_running
 
 
+def test_service_reload_calls_on_config_reloaded(tmp_path: Path):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("[desktop]\nindicator_enabled = true\n", encoding="utf-8")
+    reloads: list[bool] = []
+    created: list[object] = []
+
+    class ReloadingAssistant:
+        def __init__(self, should_continue):
+            self.should_continue = should_continue
+            self.reload_requested = False
+
+        def run_once(self):
+            if not self.should_continue():
+                return False
+            self.reload_requested = True
+            return True
+
+        def close(self):
+            pass
+
+    def factory(cfg, **kwargs):
+        inst = ReloadingAssistant(kwargs["should_continue"])
+        created.append(inst)
+        return inst
+
+    service = AssistantService(
+        Config.load(config_path),
+        on_config_reloaded=lambda: reloads.append(True),
+        assistant_factory=factory,
+    )
+    service.start()
+    try:
+        assert _wait_until(lambda: len(created) >= 2)
+        assert reloads
+    finally:
+        service.stop()
+
+
 def test_service_restart_uses_new_config(tmp_path: Path):
     created: list[Path] = []
 

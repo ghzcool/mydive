@@ -25,6 +25,13 @@ class StreamingSileroVad:
 
     def __init__(self) -> None:
         import onnxruntime
+
+        # faster_whisper/__init__.py imports faster_whisper.audio, which imports
+        # PyAV. The frozen build excludes PyAV (numpy audio is passed directly),
+        # so install the compatibility stub before importing faster_whisper.
+        from ..stt.compat import ensure_pyav_compat
+
+        ensure_pyav_compat()
         from faster_whisper.utils import get_assets_path
 
         path = Path(get_assets_path()) / "silero_vad_v6.onnx"

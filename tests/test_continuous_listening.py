@@ -394,6 +394,130 @@ def test_continuous_mode_clarifies_then_executes_corrected_command():
     assistant.close()
 
 
+def test_streaming_silero_vad_installs_pyav_compat_before_faster_whisper_import(
+    tmp_path: Path, monkeypatch
+):
+    """Frozen builds exclude PyAV; continuous mode must stub it before importing faster_whisper."""
+    import sys
+    import types
+
+    from mydive.audio.continuous import StreamingSileroVad
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "silero_vad_v6.onnx").write_bytes(b"fake-onnx")
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.__path__ = []  # type: ignore[attr-defined]
+    fake_utils = types.ModuleType("faster_whisper.utils")
+
+    def get_assets_path():
+        if sys.modules.get("av") is None:
+            raise ModuleNotFoundError("No module named 'av'")
+        return str(assets)
+
+    fake_utils.get_assets_path = get_assets_path  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", fake_utils)
+    # Simulate a frozen build without PyAV: importing av raises ModuleNotFoundError.
+    monkeypatch.setitem(sys.modules, "av", None)
+
+    class FakeSessionOptions:
+        pass
+
+    created: list[str] = []
+
+    class FakeInferenceSession:
+        def __init__(self, path, providers=None, sess_options=None):
+            created.append(str(path))
+
+        def run(self, *args, **kwargs):
+            return None, self.h.shape, self.c.shape
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.SessionOptions = FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = FakeInferenceSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    vad = StreamingSileroVad()
+    assert sys.modules["av"] is not None
+    assert created == [str(assets / "silero_vad_v6.onnx")]
+    assert vad.h.shape == (1, 1, 128)
+
+
+def test_continuous_voice_startup_does_not_require_pyav(monkeypatch, tmp_path: Path):
+    """Building the continuous assistant must succeed without the excluded av module."""
+    import sys
+    import types
+
+    from mydive.runtime import voice as voice_mod
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "silero_vad_v6.onnx").write_bytes(b"fake-onnx")
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.__path__ = []  # type: ignore[attr-defined]
+    fake_utils = types.ModuleType("faster_whisper.utils")
+
+    def get_assets_path():
+        if sys.modules.get("av") is None:
+            raise ModuleNotFoundError("No module named 'av'")
+        return str(assets)
+
+    fake_utils.get_assets_path = get_assets_path  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "av", None)
+
+    class FakeSessionOptions:
+        pass
+
+    class FakeInferenceSession:
+        def __init__(self, path, providers=None, sess_options=None):
+            self.path = str(path)
+
+        def run(self, *args, **kwargs):
+            return None, self.h.shape, self.c.shape
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.SessionOptions = FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = FakeInferenceSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    cfg = Config(
+        {
+            "llm": {"active": "opencode"},
+            "audio": {"listening_mode": "continuous_whisper", "silence_ms": 900},
+        },
+        tmp_path,
+    )
+    captured: dict[str, object] = {}
+
+    class FakeContinuousSTT:
+        def __init__(self, options):
+            captured["stt_options"] = dict(options)
+
+    class FakeContinuousFilter:
+        def __init__(self, _cfg, *, criterion=None):
+            captured["criterion"] = criterion
+
+    monkeypatch.setattr(voice_mod, "LocalWhisperSTT", FakeContinuousSTT)
+    monkeypatch.setattr(voice_mod, "ContinuousCommandFilter", FakeContinuousFilter)
+    monkeypatch.setattr(voice_mod, "Microphone", lambda _options: _FakeMic([]))
+    monkeypatch.setattr(voice_mod, "create_wake", lambda _cfg: _FakeWake())
+    monkeypatch.setattr(voice_mod, "create_stt", lambda _cfg: _FakeSTT(""))
+    monkeypatch.setattr(voice_mod, "create_tts", lambda _cfg: _FakeTTS())
+    monkeypatch.setattr(voice_mod, "AudioPlayer", lambda _options: _FakePlayer())
+    monkeypatch.setattr(voice_mod, "build_agent", lambda *_a, **_k: _FakeAgent())
+    assistant = voice_mod.build_voice_assistant(cfg, should_continue=lambda: False)
+    try:
+        assert assistant.continuous_mode is True
+        assert assistant.continuous_segmenter is not None
+        assert sys.modules["av"] is not None
+        assert captured["stt_options"]["model"] == "small"
+    finally:
+        assistant.close()
+
+
 def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
     from mydive.runtime import voice as voice_mod
 

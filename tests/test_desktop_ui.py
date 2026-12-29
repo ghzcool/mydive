@@ -3,6 +3,7 @@
 import os
 import shutil
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,7 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     dialog._wake_phrase.setText("Джарвис")
     dialog._indicator_width.setValue(280)
     dialog._indicator_opacity.setValue(70)
+    dialog._indicator_enabled.setChecked(False)
     dialog._indicator_auto_hide.setChecked(False)
     dialog._desktop_notifications.setChecked(False)
 
@@ -243,6 +245,7 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert saved.get("llm.compact_at_ratio") == 0.8
     assert saved.get("desktop.indicator_width") == 280
     assert saved.get("desktop.indicator_opacity") == 0.7
+    assert saved.get("desktop.indicator_enabled") is False
     assert saved.get("desktop.indicator_auto_hide") is False
     assert saved.get("desktop.notifications") is False
     assert saved.get("llm.max_steps") == 55
@@ -257,6 +260,104 @@ def test_settings_dialog_saves_selected_modules(qapp, tmp_path: Path, monkeypatc
     assert os.environ["LOCAL_LLM_API_KEY"] == "local-secret"
     assert AUTOSTART_CALLS == [(True, config_path)]
     dialog.close()
+
+
+def test_settings_indicator_show_and_smooth_fade_checkboxes_are_separate(qapp, tmp_path: Path):
+    project = _temp_project(tmp_path)
+    config_path = project / "config.toml"
+    cfg = Config.load(config_path)
+    dialog = SettingsDialog(cfg, config_path)
+    assert dialog._indicator_enabled.isChecked() is True
+    assert dialog._indicator_auto_hide.isChecked() is True
+    assert dialog._indicator_auto_hide.isEnabled() is True
+    dialog._indicator_enabled.setChecked(False)
+    assert dialog._indicator_auto_hide.isEnabled() is False
+    assert dialog._indicator_auto_hide.isChecked() is True
+    updates, _env = dialog._collect()
+    assert updates["desktop"]["indicator_enabled"] is False
+    assert updates["desktop"]["indicator_auto_hide"] is True
+    dialog._indicator_enabled.setChecked(True)
+    dialog._indicator_auto_hide.setChecked(False)
+    updates, _env = dialog._collect()
+    assert updates["desktop"]["indicator_enabled"] is True
+    assert updates["desktop"]["indicator_auto_hide"] is False
+    dialog.close()
+
+
+def test_indicator_visibility_setting_migrates_legacy_qsettings_and_persists(tmp_path: Path):
+    from mydive.desktop.app import DesktopController
+
+    class FakeQSettings:
+        def __init__(self, values):
+            self.values = dict(values)
+            self.saved = {}
+
+        def value(self, key, default=None):
+            return self.values.get(key, default)
+
+        def setValue(self, key, value):
+            self.saved[key] = value
+            self.values[key] = value
+
+    class FakeActivity:
+        def add(self, line):
+            pass
+
+    def make_controller(cfg, qsettings):
+        controller = types.SimpleNamespace(
+            cfg=cfg,
+            config_path=config_path,
+            qsettings=qsettings,
+            activity=FakeActivity(),
+        )
+        for name in (
+            "_config_has_indicator_enabled",
+            "_persist_indicator_enabled",
+            "_migrate_legacy_indicator_visibility",
+        ):
+            setattr(controller, name, getattr(DesktopController, name).__get__(controller, object))
+        return controller
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('[desktop]\nlanguage = "ru"\n', encoding="utf-8")
+    cfg = Config.load(config_path)
+    controller = make_controller(cfg, FakeQSettings({"indicator_visible": False}))
+    DesktopController._migrate_legacy_indicator_visibility(controller)
+    assert cfg.get("desktop.indicator_enabled") is False
+    assert Config.load(config_path).get("desktop.indicator_enabled") is False
+
+    # An explicit config value wins over the legacy QSettings key.
+    config_path.write_text("[desktop]\nindicator_enabled = true\n", encoding="utf-8")
+    cfg2 = Config.load(config_path)
+    controller2 = make_controller(cfg2, FakeQSettings({"indicator_visible": False}))
+    DesktopController._migrate_legacy_indicator_visibility(controller2)
+    assert cfg2.get("desktop.indicator_enabled") is True
+    assert Config.load(config_path).get("desktop.indicator_enabled") is True
+
+
+def test_settings_tool_supports_indicator_visibility_and_fade(tmp_path: Path):
+    from mydive.tools.settings import SettingsTool
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[desktop]\nindicator_enabled = true\nindicator_auto_hide = true\n",
+        encoding="utf-8",
+    )
+    tool = SettingsTool({"_root": str(tmp_path), "_config_path": "config.toml"})
+    result = tool.run(
+        action="set",
+        changes={
+            "desktop.indicator_enabled": False,
+            "desktop.indicator_auto_hide": False,
+        },
+    )
+    assert not result.is_error
+    saved = Config.load(config_path)
+    assert saved.get("desktop.indicator_enabled") is False
+    assert saved.get("desktop.indicator_auto_hide") is False
+    summary = tool.run(action="get").text
+    assert "indicator_enabled" in summary
+    assert "indicator_auto_hide" in summary
 
 
 def test_settings_dialog_validation_and_tts_pages(qapp, tmp_path: Path):

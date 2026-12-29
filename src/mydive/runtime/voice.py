@@ -1191,6 +1191,12 @@ class VoiceAssistant:
                 stop()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from ..audio.player import stop_all_playback
+
+            stop_all_playback()
+        except Exception:  # noqa: BLE001 - optional global stop must never break barge-in
+            pass
         self._emit_speech_event("stop", utterance_id="", owner="voice")
 
     @staticmethod
@@ -1662,13 +1668,18 @@ class VoiceAssistant:
         owner: str = "voice_answer",
         recent_window_s: float | None = None,
     ) -> tuple[str, str | None]:
+        if self._stop_task_event.is_set():
+            return ("stopped", None)
         coordinator = get_speech_coordinator()
         lease, reason = coordinator.acquire(
             text,
             owner=owner,
+            cancel_event=self._stop_task_event,
             recent_window_s=recent_window_s,
         )
         if lease is None:
+            if reason == "cancelled":
+                return ("stopped", None)
             print(f"[speech] skipped ({reason}) owner={owner}: {str(text)[:100]}", flush=True)
             return ("finished", None)
         completed = False
@@ -1715,7 +1726,7 @@ class VoiceAssistant:
                 # so two threads never call sd.play() concurrently. Chunks are played
                 # sequentially: the next begins only after the previous finishes.
                 with self._speak_lock:
-                    while not synth_cancel.is_set():
+                    while not synth_cancel.is_set() and not self._stop_task_event.is_set():
                         try:
                             item = result_queue.get(timeout=0.05)
                         except queue.Empty:
@@ -1724,7 +1735,7 @@ class VoiceAssistant:
                             continue
                         if item is None:
                             break
-                        if synth_cancel.is_set():
+                        if synth_cancel.is_set() or self._stop_task_event.is_set():
                             break
                         chunk_index = chunk_counter[0]
                         chunk_counter[0] += 1

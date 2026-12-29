@@ -259,6 +259,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     _fix_console_encoding()
+    # The frozen desktop/voice build excludes PyAV; install the stub before any
+    # code path can import faster_whisper (continuous listening, STT models).
+    try:
+        from .stt.compat import ensure_pyav_compat
+
+        ensure_pyav_compat()
+    except Exception:  # noqa: BLE001 - compatibility helper must never block startup
+        pass
     frozen = bool(getattr(sys, "frozen", False))
     if frozen:
         try:

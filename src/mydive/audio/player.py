@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from typing import Any
 
 import numpy as np
 
 from .capture import resolve_device
 from .wav import AudioClip
+
+_PLAYERS: "weakref.WeakSet[AudioPlayer]" = weakref.WeakSet()
+_PLAYERS_LOCK = threading.Lock()
+
+
+def stop_all_playback() -> None:
+    """Stop every live AudioPlayer (voice answers, speak tool, notifications)."""
+    with _PLAYERS_LOCK:
+        players = list(_PLAYERS)
+    for player in players:
+        try:
+            player.stop()
+        except Exception:  # noqa: BLE001 - stopping one player must not skip others
+            pass
 
 
 class AudioPlayer:
@@ -30,6 +45,8 @@ class AudioPlayer:
         self._resolved = False
         self._stop_event = threading.Event()
         self._chunk_ms = float(options.get("play_chunk_ms", 30.0) or 30.0)
+        with _PLAYERS_LOCK:
+            _PLAYERS.add(self)
 
     def _get_device(self) -> int | None:
         if not self._resolved:
