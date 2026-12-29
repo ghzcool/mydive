@@ -65,6 +65,24 @@ def test_pause_segmenter_splits_by_voice_pause_without_timer_cut():
     assert emitted[0].duration_s > 3.5
 
 
+def test_pause_segmenter_reports_active_voice_state():
+    probs = iter([0.0, 0.9, 0.8, 0.1, 0.1, 0.1])
+    seg = PauseSegmenter(
+        prob_fn=lambda _frame: next(probs),
+        pause_ms=96,
+        min_speech_ms=64,
+        pre_roll_ms=64,
+        speech_pad_ms=0,
+    )
+    assert seg.is_speaking is False
+    assert seg.feed_frame(_frame()) is None
+    assert seg.is_speaking is False
+    seg.feed_frame(_frame())
+    assert seg.is_speaking is True
+    seg.reset()
+    assert seg.is_speaking is False
+
+
 def test_filter_prompt_includes_criterion_and_imperfect_audio_rules():
     prompt = build_continuous_filter_prompt("Только команды про браузер")
     assert "Только команды про браузер" in prompt
@@ -301,6 +319,65 @@ def _make_continuous_assistant(segmenter, stt, filter_obj, *, chunks=None, agent
         **kwargs,
     )
     return assistant, mic, tts, player, agent_obj
+
+
+class _VoiceActivitySegmenter:
+    """Segmenter double exposing is_speaking transitions before emitting a segment."""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.is_speaking = False
+        self.resets = 0
+
+    def feed_samples(self, samples):
+        speaking, emit = self.steps.pop(0) if self.steps else (False, False)
+        self.is_speaking = bool(speaking)
+        return [_segment()] if emit else []
+
+    def reset(self):
+        self.resets += 1
+        self.is_speaking = False
+
+
+def test_continuous_mode_shows_indicator_as_soon_as_voice_is_detected():
+    stt = _FakeSTT("передай соль")
+    flt = _FakeFilter(
+        [{"decision": "ignore", "command": "", "confidence": 0.9, "reason": "разговор"}]
+    )
+    seg = _VoiceActivitySegmenter([(True, False), (False, True)])
+    states: list[tuple[str, str]] = []
+    assistant, _mic, _tts, _player, agent = _make_continuous_assistant(
+        seg,
+        stt,
+        flt,
+        chunks=[b"\x00" * 1600] * 4,
+        on_state=lambda state, detail="": states.append((state, detail)),
+    )
+    assert assistant.run_once() is False
+    assert agent.inputs == []
+    assert ("listening", "continuous") in states
+    # Indicator shows immediately when VAD hears voice, before transcription starts.
+    assert states.index(("listening", "continuous")) < states.index(("thinking", ""))
+    # After speech ends/ignored ambient speech the loop returns to background listening.
+    assert states[-1] == ("waiting_wake", "continuous")
+    assistant.close()
+
+
+def test_continuous_mode_ignored_short_voice_returns_to_background_listening():
+    seg = _VoiceActivitySegmenter([(True, False), (False, False)])
+    states: list[tuple[str, str]] = []
+    assistant, _mic, _tts, _player, agent = _make_continuous_assistant(
+        seg,
+        _FakeSTT(""),
+        _FakeFilter([]),
+        chunks=[b"\x00" * 1600] * 4,
+        on_state=lambda state, detail="": states.append((state, detail)),
+    )
+    assert assistant.run_once() is False
+    assert agent.inputs == []
+    assert ("listening", "continuous") in states
+    assert states[-1] == ("waiting_wake", "continuous")
+    assistant.close()
 
 
 def test_continuous_mode_skips_audio_when_screen_locked():

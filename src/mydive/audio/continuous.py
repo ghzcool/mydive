@@ -119,6 +119,11 @@ class PauseSegmenter:
         self._active = False
         self._buffer = np.zeros(0, dtype=np.float32)
 
+    @property
+    def is_speaking(self) -> bool:
+        """True while VAD has detected an active utterance (before its pause)."""
+        return bool(self._active)
+
     def reset(self) -> None:
         self._recent.clear()
         self._active_frames = []

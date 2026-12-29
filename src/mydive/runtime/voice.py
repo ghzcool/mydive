@@ -1870,6 +1870,15 @@ class VoiceAssistant:
         parent_pending_since: float | None = None
         mic_retry_at = 0.0
 
+        def reset_continuous_voice_state() -> None:
+            """Reset the segmenter and leave the active-listening indicator state."""
+            try:
+                segmenter.reset()
+            except Exception:  # noqa: BLE001 - a broken reset must not kill the loop
+                pass
+            if self._state_name == "listening":
+                self._set_state("waiting_wake", "continuous")
+
         while True:
             if not self._continue():
                 return ""
@@ -1915,10 +1924,7 @@ class VoiceAssistant:
                         pass
                     continue
             if self._is_screen_locked():
-                try:
-                    segmenter.reset()
-                except Exception:  # noqa: BLE001
-                    pass
+                reset_continuous_voice_state()
                 try:
                     self._close_mic()
                 except Exception:  # noqa: BLE001
@@ -1927,10 +1933,7 @@ class VoiceAssistant:
                 time.sleep(0.2)
                 continue
             if self.is_muted():
-                try:
-                    segmenter.reset()
-                except Exception:  # noqa: BLE001
-                    pass
+                reset_continuous_voice_state()
                 try:
                     self._close_mic()
                 except Exception:  # noqa: BLE001
@@ -1954,10 +1957,7 @@ class VoiceAssistant:
                 )
                 continue
             if self.is_muted() or self._is_screen_locked():
-                try:
-                    segmenter.reset()
-                except Exception:  # noqa: BLE001
-                    pass
+                reset_continuous_voice_state()
                 continue
             if pending is not None and time.monotonic() > float(pending.get("deadline", 0.0)):
                 print("[voice] continuous clarification timeout; continuing listening.", flush=True)
@@ -1968,19 +1968,21 @@ class VoiceAssistant:
                 segments = segmenter.feed_samples(pcm16_to_float32(chunk))
             except Exception as exc:  # noqa: BLE001 - a bad VAD frame must not kill listening
                 print(f"[voice] continuous VAD error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-                try:
-                    segmenter.reset()
-                except Exception:  # noqa: BLE001
-                    pass
+                reset_continuous_voice_state()
                 continue
+            if not segments:
+                # Show the indicator as soon as Silero VAD hears voice, before the
+                # pause finishes the utterance and transcription/LLM filtering starts.
+                if bool(getattr(segmenter, "is_speaking", False)):
+                    if self._state_name != "listening":
+                        self._set_state("listening", "continuous")
+                elif self._state_name == "listening":
+                    self._set_state("waiting_wake", "continuous")
             for segment in segments:
                 if not self._continue():
                     return ""
                 if self.is_muted() or self._is_screen_locked(force=True):
-                    try:
-                        segmenter.reset()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    reset_continuous_voice_state()
                     break
                 transcript = ""
                 result: dict[str, Any] | None = None
