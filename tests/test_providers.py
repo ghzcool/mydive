@@ -108,6 +108,174 @@ def test_stt_local_whisper_with_fake_model(monkeypatch, tmp_path: Path):
     assert created["length"] == 1600
 
 
+def test_tinyasr_catalog_and_language_resolution():
+    from mydive.stt import tinyasr_models as tm
+
+    assert "en-ru-uk" in tm.TINYASR_MODEL_IDS
+    assert tm.model_languages("en-ru-uk") == ("en", "ru", "uk")
+    assert tm.resolve_model_id("", "ru") == "en-ru-uk"
+    assert tm.resolve_model_id("auto", "de") == "fr-de"
+    assert tm.resolve_model_id("en-ru-uk", "ru") == "en-ru-uk"
+    assert tm.resolve_model_language("en-ru-uk", "ru") == "ru"
+    assert tm.resolve_model_language("zh", "zh") == "zh-Hans"
+    assert tm.resolve_model_language("en-ru-uk", "") is None
+    assert tm.resolve_model_language("en-ru-uk", "auto") is None
+    with pytest.raises(ValueError):
+        tm.resolve_model_id("unknown-model", "ru")
+    with pytest.raises(ValueError):
+        tm.resolve_model_language("en-ru-uk", "de")
+    assert "Русский" in tm.model_label("en-ru-uk")
+
+
+def test_tinyasr_model_download_and_state(tmp_path: Path, monkeypatch):
+    import gzip
+    import hashlib
+    import time
+
+    from mydive.stt import tinyasr_models as tm
+
+    payloads = {
+        "fake-model": gzip.compress(b"fake tzf model data " * 20),
+        "silero_vad": gzip.compress(b"fake vad onnx data " * 20),
+        "tinylid": gzip.compress(b"fake tinylid data " * 20),
+    }
+    assets = {
+        name: {
+            "languages": ["xx", "yy"] if name == "fake-model" else [name],
+            "format": "TZF7",
+            "url": f"https://example.invalid/{name}.gz",
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        for name, data in payloads.items()
+    }
+    monkeypatch.setattr(tm, "TINYASR_ASSETS", assets)
+    monkeypatch.setattr(tm, "TINYASR_MODEL_IDS", ("fake-model",))
+    monkeypatch.setattr(tm, "DEFAULT_MODEL", "fake-model")
+    with tm._LOCK:
+        tm._STATES.clear()
+        tm._KEY_LOCKS.clear()
+
+    def fake_stream(asset, destination, progress=None):
+        data = payloads[next(name for name, entry in assets.items() if entry["url"] == asset["url"])]
+        midpoint = max(1, len(data) // 2)
+        with destination.open("wb") as fh:
+            fh.write(data[:midpoint])
+            if progress is not None:
+                progress(midpoint)
+            fh.write(data[midpoint:])
+            if progress is not None:
+                progress(len(data))
+
+    monkeypatch.setattr(tm, "_stream_download", fake_stream)
+    root = tmp_path / "tinyasr"
+    missing = tm.get_state(root, "fake-model", "xx")
+    assert missing["state"] == "missing" and missing["total"] > 0
+    started = tm.start_download(root, "fake-model", "xx")
+    assert started["state"] in {"downloading", "ready"}
+    deadline = time.time() + 3.0
+    while time.time() < deadline and tm.get_state(root, "fake-model", "xx")["state"] != "ready":
+        time.sleep(0.01)
+    ready = tm.get_state(root, "fake-model", "xx")
+    assert ready["state"] == "ready" and ready["path"].endswith("fake-model.tzf")
+    assert (root / "fake-model.tzf").read_bytes().startswith(b"fake tzf")
+    assert (root / "silero_vad.onnx").is_file()
+    assert not (root / "tinylid.bin").exists()
+    paths = tm.installed_model_paths(root, "fake-model", "xx")
+    assert paths and paths["asr"].endswith("fake-model.tzf")
+
+    # Auto language needs tinylid as well.
+    paths_auto = tm.ensure_downloaded(root, "fake-model", "")
+    assert paths_auto["tinylid"].endswith("tinylid.bin")
+    assert (root / "tinylid.bin").is_file()
+
+
+def test_tinyasr_stt_uses_native_engine_and_auto_language(tmp_path: Path, monkeypatch):
+    from mydive.stt import tinyasr_models as tm
+    from mydive.stt import tinyasr_native as tn
+
+    calls: list[dict[str, Any]] = []
+
+    class FakeEngine:
+        def __init__(self, library_path):
+            calls.append({"library": str(library_path)})
+
+        def load_model(self, asr, vad, *, threads=0, tinylid_path=None):
+            calls[-1].update(asr=str(asr), vad=str(vad), threads=threads, tinylid=str(tinylid_path or ""))
+
+        def transcribe(self, pcm, language=None, *, beam=0):
+            calls[-1].update(pcm_len=len(pcm), language=language, beam=beam)
+            return " привет   мир "
+
+        def close(self):
+            calls[-1]["closed"] = True
+
+    monkeypatch.setattr(
+        tm,
+        "ensure_downloaded",
+        lambda root, model, language=None: {
+            "asr": str(tmp_path / "model.tzf"),
+            "vad": str(tmp_path / "silero_vad.onnx"),
+            "tinylid": str(tmp_path / "tinylid.bin"),
+            "model": "en-ru-uk",
+            "language": "ru" if language else "",
+        },
+    )
+    monkeypatch.setattr(tn, "TinyAsrEngine", FakeEngine)
+    monkeypatch.setattr(tn, "find_tinyasr_library", lambda root: tmp_path / "tinyasr.dll")
+    (tmp_path / "tinyasr.dll").write_bytes(b"fake dll")
+
+    cfg = Config(
+        {
+            "stt": {
+                "active": "tinyasr",
+                "tinyasr": {
+                    "model": "en-ru-uk",
+                    "language": "ru",
+                    "threads": 2,
+                    "download_root": "models/tinyasr",
+                },
+            }
+        },
+        tmp_path,
+    )
+    stt = create_stt(cfg)
+    assert isinstance(stt, tn.TinyAsrSTT)
+    assert stt.transcribe(make_clip()) == "привет мир"
+    assert calls[-1]["library"] == str(tmp_path / "tinyasr.dll")
+    assert calls[-1]["threads"] == 2
+    assert calls[-1]["language"] == "ru"
+    assert calls[-1]["tinylid"] == ""
+    assert calls[-1]["pcm_len"] == 1600
+
+    cfg_auto = Config(
+        {
+            "stt": {
+                "active": "tinyasr",
+                "tinyasr": {"model": "en-ru-uk", "language": "", "threads": 0},
+            }
+        },
+        tmp_path,
+    )
+    stt_auto = create_stt(cfg_auto)
+    assert stt_auto.transcribe(make_clip()) == "привет мир"
+    assert calls[-1]["language"] is None
+    assert calls[-1]["tinylid"].endswith("tinylid.bin")
+    stt_auto.close()
+
+
+def test_find_tinyasr_library_from_extracted_dependency_pack(tmp_path: Path, monkeypatch):
+    from mydive.stt.tinyasr_native import find_tinyasr_library
+
+    monkeypatch.delenv("MYDIVE_TINYASR_DLL", raising=False)
+    pack = tmp_path / "deps" / "_extracted" / "tinyasr-1-2"
+    pack.mkdir(parents=True)
+    dll = pack / "tinyasr.dll"
+    dll.write_bytes(b"fake")
+    (pack / ".ready").write_text("ok", encoding="utf-8")
+    assert find_tinyasr_library(tmp_path) == dll
+
+
 def test_stt_factory_and_custom(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MYDIVE_STT_TEST_KEY", "k")
 

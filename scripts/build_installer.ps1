@@ -55,7 +55,7 @@ if ($missingRuntime.Count -gt 0) {
     }
 }
 
-Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts/pyside6/sdcpp)..."
+Write-Host "Building dependency packs for resources-v1 (playwright/vosk/onnxruntime/ctranslate2/piper_tts/pyside6/tinyasr/sdcpp)..."
 & uv run python scripts\build_dependency_packs.py
 if ($LASTEXITCODE -ne 0) { throw "Failed to build dependency packs" }
 

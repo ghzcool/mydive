@@ -27,6 +27,7 @@ artifacts/
 tmp/
 *.wav.tmp
 packaging/sdcpp/
+tinyasr/
 imagemagick/
 
 # OS / editors

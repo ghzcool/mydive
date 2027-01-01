@@ -5,13 +5,18 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
+import tarfile
+import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "deps"
-PACKAGES = ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6", "sdcpp"]
+PACKAGES = ["playwright", "vosk", "onnxruntime", "ctranslate2", "piper_tts", "pyside6", "tinyasr", "sdcpp"]
+TINYASR_COMMIT = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+TINYASR_SOURCE_URL = f"https://github.com/dkaraush/tinyasr/archive/{TINYASR_COMMIT}.tar.gz"
 SDCPP_FILES = (
     "sd-server.exe",
     "sd-cli.exe",
@@ -171,11 +176,107 @@ def build_pyside6_pack() -> Path:
     return target
 
 
+def _tinyasr_build_source() -> Path:
+    cache_root = ROOT / "build" / "tinyasr-build"
+    source_dir = cache_root / f"tinyasr-{TINYASR_COMMIT}"
+    if not source_dir.is_dir():
+        cache_root.mkdir(parents=True, exist_ok=True)
+        archive = cache_root / f"tinyasr-{TINYASR_COMMIT}.tar.gz"
+        if not archive.is_file():
+            print(f"downloading tinyasr source {TINYASR_SOURCE_URL} ...")
+            request = urllib.request.Request(
+                TINYASR_SOURCE_URL, headers={"User-Agent": "mydive-build/1.0"}
+            )
+            tmp = archive.with_suffix(".tar.gz.part")
+            with urllib.request.urlopen(request, timeout=180) as response, tmp.open("wb") as fh:
+                shutil.copyfileobj(response, fh)
+            os.replace(tmp, archive)
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(cache_root, filter="data")
+    if not source_dir.is_dir():
+        raise RuntimeError(f"tinyasr source directory was not extracted: {source_dir}")
+    return source_dir
+
+
+def _tinyasr_dll() -> tuple[Path, Path | None]:
+    env_dll = os.environ.get("MYDIVE_TINYASR_DLL", "").strip()
+    candidates: list[Path] = []
+    if env_dll:
+        candidates.append(Path(env_dll).expanduser())
+    candidates.extend(
+        [
+            ROOT / "tinyasr" / "tinyasr.dll",
+            ROOT / "packaging" / "tinyasr" / "tinyasr.dll",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            license_path = candidate.parent / "LICENSE"
+            if not license_path.is_file():
+                license_path = candidate.parent / "LICENSE-tinyasr.txt"
+            return candidate, license_path if license_path.is_file() else None
+    source_dir = _tinyasr_build_source()
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise RuntimeError(
+            "tinyasr.dll is not staged and cargo/Rust was not found. Install Rust "
+            "(https://rustup.rs), place a built tinyasr.dll in tinyasr/, or set MYDIVE_TINYASR_DLL."
+        )
+    cargo_toml = source_dir / "Cargo.toml"
+    text = cargo_toml.read_text(encoding="utf-8")
+    if '"cdylib"' not in text:
+        updated = text.replace(
+            'crate-type = ["rlib", "staticlib"]',
+            'crate-type = ["rlib", "staticlib", "cdylib"]',
+        )
+        if updated == text:
+            raise RuntimeError(f"unable to update crate-type in {cargo_toml}")
+        cargo_toml.write_text(updated, encoding="utf-8")
+    print("building tinyasr.dll from pinned upstream source ...")
+    subprocess.run(
+        [cargo, "build", "--release", "--features", "c-api"],
+        cwd=source_dir,
+        check=True,
+    )
+    dll = source_dir / "target" / "release" / "tinyasr.dll"
+    if not dll.is_file():
+        raise RuntimeError(f"tinyasr.dll was not produced: {dll}")
+    license_path = source_dir / "LICENSE"
+    return dll, license_path if license_path.is_file() else None
+
+
+def build_tinyasr_pack(out_dir: Path | None = None) -> Path:
+    dll, license_path = _tinyasr_dll()
+    out = Path(out_dir) if out_dir is not None else OUT_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "tinyasr.zip"
+    tmp = target.with_suffix(".zip.tmp")
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            archive.write(dll, "tinyasr.dll")
+            if license_path is not None and license_path.is_file():
+                archive.write(license_path, "LICENSE-tinyasr.txt")
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    print(
+        f"built {_display_path(target)}: tinyasr.dll "
+        f"{dll.stat().st_size / (1024 * 1024):.1f} MB -> "
+        f"{target.stat().st_size / (1024 * 1024):.1f} MB"
+    )
+    return target
+
+
 def build_pack(name: str) -> Path:
     if name == "pyside6":
         return build_pyside6_pack()
     if name == "sdcpp":
         return build_sdcpp_pack()
+    if name == "tinyasr":
+        return build_tinyasr_pack()
     source = package_dir(name)
     top = source.parent
     OUT_DIR.mkdir(parents=True, exist_ok=True)

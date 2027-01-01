@@ -134,11 +134,15 @@ SPECS: dict[str, Callable[[Any], Any]] = {
     "llm.compact_at_ratio": _float_range(0.3, 0.95),
     "llm.compact_keep_turns": _int_range(0, 10),
     # STT
-    "stt.active": _enum("local_whisper", "openai"),
+    "stt.active": _enum("local_whisper", "tinyasr", "openai"),
     "stt.local_whisper.model": _nonempty_str,
     "stt.local_whisper.device": _enum("auto", "cuda", "cpu"),
     "stt.local_whisper.compute_type": _enum("auto", "float16", "int8"),
     "stt.local_whisper.language": _string,
+    "stt.tinyasr.model": _string,
+    "stt.tinyasr.language": _string,
+    "stt.tinyasr.threads": _int_range(0, 64),
+    "stt.tinyasr.download_root": _nonempty_str,
     "stt.openai.base_url": _nonempty_str,
     "stt.openai.model": _nonempty_str,
     "stt.openai.language": _string,
@@ -348,7 +352,9 @@ class SettingsTool(Tool):
         "llm.local.model; llm.local.base_url; llm.max_steps (1-20000, actions budget per request); "
         "llm.reasoning_effort (''|none|minimal|low|medium|high|max; 'none' disables reasoning); "
         "llm.context_window_tokens; llm.compact_at_ratio (0.3-0.95); "
-        "stt.active; stt.local_whisper.model; tools.screenshot.max_width (0 = original, or max width px); "
+        "stt.active (local_whisper|tinyasr|openai); stt.local_whisper.model; "
+        "stt.tinyasr.model; stt.tinyasr.language (empty = auto-detect); stt.tinyasr.threads (0 = auto); "
+        "stt.tinyasr.download_root; tools.screenshot.max_width (0 = original, or max width px); "
         "tools.screenshot.grid (bool; default true, overlay screen-coordinate grid with labels); tools.screenshot.crosshair (bool); "
         "tools.screenshot.grid_step (0 = auto ~40-60 px on scaled image, or fixed screen px); "
         "tools.screenshot.label_font_px (12-48, grid label font in image pixels); "
@@ -439,7 +445,11 @@ class SettingsTool(Tool):
                 "compact_at_ratio": cfg.get("llm.compact_at_ratio", 0.9),
                 "compact_keep_turns": cfg.get("llm.compact_keep_turns", 2),
             },
-            "stt": {"active": stt_active, "model": cfg.get(f"stt.{stt_active}.model", "")},
+            "stt": {
+                "active": stt_active,
+                "model": cfg.get(f"stt.{stt_active}.model", ""),
+                "language": cfg.get(f"stt.{stt_active}.language", ""),
+            },
             "tts": {
                 "active": tts_active,
                 "macvox.voice": cfg.get("tts.macvox.voice", ""),

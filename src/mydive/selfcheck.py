@@ -97,6 +97,9 @@ def run_selfcheck() -> int:
         "mydive.stt.local_whisper",
         "mydive.stt.compat",
         "mydive.stt.whisper_models",
+        "mydive.stt.tinyasr_catalog",
+        "mydive.stt.tinyasr_models",
+        "mydive.stt.tinyasr_native",
         "mydive.runtime.continuous",
         "mydive.tools.skills",
         "mydive.tools.ask_user",
@@ -182,6 +185,16 @@ def run_selfcheck() -> int:
             cfg = Config.load()
             data_dir = cfg.root
         results["data_dir"] = str(data_dir)
+        from .stt.tinyasr_native import find_tinyasr_library
+
+        tinyasr_library = find_tinyasr_library(data_dir)
+        checks["tinyasr_library"] = (
+            f"ok ({tinyasr_library})"
+            if tinyasr_library is not None
+            else "MISSING: tinyasr.dll (deps/tinyasr.zip dependency pack)"
+        )
+        if tinyasr_library is None:
+            ok = False
         model = data_dir / "models" / "vosk-model-small-ru-0.22"
         checks["vosk_model"] = "ok" if model.exists() else f"MISSING: {model}"
         if not model.exists():

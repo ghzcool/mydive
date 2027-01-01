@@ -68,6 +68,17 @@ from ..images.zimage_models import (
     start_download as start_zimage_download,
 )
 from ..stt.whisper_models import format_bytes, get_state as whisper_download_state, start_download as start_whisper_download
+from ..stt.tinyasr_models import (
+    DEFAULT_MODEL as TINYASR_DEFAULT_MODEL,
+    TINYASR_MODEL_IDS,
+    get_state as tinyasr_download_state,
+    language_label as tinyasr_language_label,
+    model_label as tinyasr_model_label,
+    model_languages as tinyasr_model_languages,
+    resolve_model_id as resolve_tinyasr_model_id,
+    resolve_model_language as resolve_tinyasr_language,
+    start_download as start_tinyasr_download,
+)
 from ..memory import MemoryStore, SkillStore
 from ..models import (
     VOSK_WAKE_MODELS,
@@ -106,6 +117,12 @@ DEFAULTS: dict[tuple[str, str], dict[str, Any]] = {
         "device": "auto",
         "compute_type": "auto",
         "language": "ru",
+    },
+    ("stt", "tinyasr"): {
+        "model": TINYASR_DEFAULT_MODEL,
+        "language": "ru",
+        "threads": 0,
+        "download_root": "models/tinyasr",
     },
     ("stt", "openai"): {
         "base_url": "https://api.openai.com/v1",
@@ -193,6 +210,7 @@ LLM_CHOICES = [
 ]
 STT_CHOICES = [
     ("local_whisper", "Локальный faster-whisper"),
+    ("tinyasr", "TinyASR (локальный, компактный)"),
     ("openai", "OpenAI-совместимый API (облако / сервер)"),
 ]
 TTS_CHOICES = [
@@ -356,13 +374,16 @@ class SettingsDialog(QDialog):
         self._build_memory_tab()
         self._build_sync_tab()
         self._build_mcp_tab()
-        self._build_voice_tab()
         self._build_system_tab()
         self._build_about_tab()
         self._whisper_timer = QTimer(self)
         self._whisper_timer.setInterval(300)
         self._whisper_timer.timeout.connect(self._update_whisper_status)
         self._whisper_timer.start()
+        self._tinyasr_timer = QTimer(self)
+        self._tinyasr_timer.setInterval(300)
+        self._tinyasr_timer.timeout.connect(self._update_tinyasr_status)
+        self._tinyasr_timer.start()
         self._image_timer = QTimer(self)
         self._image_timer.setInterval(400)
         self._image_timer.timeout.connect(self._update_zimage_status)
@@ -669,6 +690,65 @@ class SettingsDialog(QDialog):
                 model.currentIndexChanged.connect(self._on_whisper_model_changed)
                 self._update_whisper_status()
                 return {"model": model, "device": device, "compute_type": compute, "language": language}
+            if value == "tinyasr":
+                current_model = str(
+                    self._val("stt", value, "model") or TINYASR_DEFAULT_MODEL
+                )
+                model_choices = [
+                    (mid, tinyasr_model_label(mid)) for mid in TINYASR_MODEL_IDS
+                ]
+                model = self._combo(model_choices, current_model)
+                language = QComboBox(page)
+                threads = QSpinBox(page)
+                threads.setRange(0, 64)
+                threads.setSingleStep(1)
+                threads.setSpecialValueText(tr("Авто"))
+                threads.setValue(int(self._val("stt", value, "threads") or 0))
+                threads.setToolTip(
+                    tr("Количество потоков CPU для TinyASR; «Авто» выбирает до 4 потоков.")
+                )
+                status_label = QLabel(page)
+                status_label.setWordWrap(True)
+                progress = QProgressBar(page)
+                progress.setRange(0, 100)
+                progress.setTextVisible(False)
+                progress.setFixedHeight(12)
+                progress.setVisible(False)
+                form.addRow("Модель:", model)
+                form.addRow("Язык:", language)
+                form.addRow("Потоки CPU:", threads)
+                form.addRow("Готовность модели:", status_label)
+                form.addRow("", progress)
+                note = QLabel(
+                    "Локальный TinyASR: компактные модели (~30–38 МБ) для 75 языков, быстрый CPU-инференс. "
+                    "Модель и Silero VAD скачиваются после выбора в папку models/tinyasr; для автоопределения языка "
+                    "дополнительно скачивается tinylid (~4 МБ).",
+                    page,
+                )
+                note.setWordWrap(True)
+                note.setStyleSheet("color: #666;")
+                form.addRow("", note)
+                self._tinyasr_model_combo = model
+                self._tinyasr_language_combo = language
+                self._tinyasr_threads_spin = threads
+                self._tinyasr_status_label = status_label
+                self._tinyasr_progress = progress
+                download_root = str(
+                    self._val("stt", value, "download_root") or "models/tinyasr"
+                )
+                self._tinyasr_download_root = self.cfg.resolve_path(download_root)
+                self._populate_tinyasr_languages(
+                    str(model.currentData() or ""),
+                    str(self._val("stt", value, "language") or ""),
+                )
+                model.currentIndexChanged.connect(self._on_tinyasr_model_changed)
+                language.currentIndexChanged.connect(self._on_tinyasr_selection_changed)
+                self._update_tinyasr_status()
+                return {
+                    "model": model,
+                    "language": language,
+                    "threads": threads,
+                }
             base_url = self._editable_combo(
                 ["https://api.openai.com/v1", "http://127.0.0.1:8000/v1"], self._val("stt", value, "base_url")
             )
@@ -685,13 +765,158 @@ class SettingsDialog(QDialog):
             return {"base_url": base_url, "model": model, "language": language, "api_key": api_key}
 
         active = str(self.cfg.get("stt.active", "local_whisper") or "local_whisper")
-        tab = self._provider_tab(
-            "Распознавание речи:", STT_CHOICES, active, self._stt_pages, builder,
-            "Модуль «голос → текст». Локальный faster-whisper или OpenAI-совместимый сервис.",
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        top = QFormLayout()
+        combo = QComboBox(tab)
+        for value, label in STT_CHOICES:
+            combo.addItem(label, value)
+        index = combo.findData(active)
+        if index < 0:
+            index = 0
+        combo.setCurrentIndex(index)
+        top.addRow("Распознавание речи:", combo)
+        layout.addLayout(top)
+        info = QLabel(
+            "Модуль «голос → текст»: локальный faster-whisper, компактный TinyASR или OpenAI-совместимый сервис.",
+            tab,
         )
-        self._stt_combo = self._stt_pages["__combo__"]
-        self._stt_stack = self._stt_pages["__stack__"]
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #666;")
+        layout.addWidget(info)
+        stack = QStackedWidget(tab)
+        for value, _label in STT_CHOICES:
+            page, form = self._new_page()
+            self._stt_pages[value] = builder(page, form, value)
+            stack.addWidget(page)
+        stack.setCurrentIndex(index)
+        combo.currentIndexChanged.connect(lambda i: stack.setCurrentIndex(i))
+        combo.currentIndexChanged.connect(self._on_stt_provider_changed)
+        self._stt_pages["__combo__"] = combo
+        self._stt_pages["__stack__"] = stack
+        self._stt_combo = combo
+        self._stt_stack = stack
+        layout.addWidget(stack)
+        self._add_voice_controls(tab, layout)
         self._add_tab(tab, "Распознавание речи")
+
+    def _populate_tinyasr_languages(self, model_id: str, current: Any = "") -> None:
+        combo = getattr(self, "_tinyasr_language_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tr("Авто (определить язык)"), "")
+        for code in tinyasr_model_languages(str(model_id or "")):
+            combo.addItem(tinyasr_language_label(code), code)
+        requested = str(current or "").strip()
+        index = combo.findData(requested) if requested else 0
+        if index < 0 and requested:
+            try:
+                resolved = resolve_tinyasr_language(str(model_id), requested)
+            except ValueError:
+                resolved = None
+            if resolved is not None:
+                index = combo.findData(resolved)
+        if index < 0:
+            index = 1 if combo.count() > 1 else 0
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _on_tinyasr_model_changed(self, _index: int = 0) -> None:
+        combo = getattr(self, "_tinyasr_model_combo", None)
+        if combo is None:
+            return
+        language_combo = getattr(self, "_tinyasr_language_combo", None)
+        current = language_combo.currentData() if language_combo is not None else ""
+        self._populate_tinyasr_languages(str(combo.currentData() or ""), current)
+        self._on_tinyasr_selection_changed()
+
+    def _on_tinyasr_selection_changed(self, _index: int = 0) -> None:
+        combo = getattr(self, "_tinyasr_model_combo", None)
+        root = getattr(self, "_tinyasr_download_root", None)
+        if combo is None or root is None:
+            return
+        model_id = str(combo.currentData() or "")
+        language_combo = getattr(self, "_tinyasr_language_combo", None)
+        language = str(language_combo.currentData() or "") if language_combo is not None else ""
+        if model_id:
+            try:
+                state = tinyasr_download_state(root, model_id, language)
+                if state.get("state") in {"missing", "error"}:
+                    start_tinyasr_download(root, model_id, language)
+            except Exception:  # noqa: BLE001 - UI status reports errors
+                pass
+        self._update_tinyasr_status()
+
+    def _on_stt_provider_changed(self, _index: int = 0) -> None:
+        combo = getattr(self, "_stt_combo", None)
+        if combo is not None and str(combo.currentData() or "") == "tinyasr":
+            self._on_tinyasr_selection_changed()
+
+    def _update_tinyasr_status(self) -> None:
+        combo = getattr(self, "_tinyasr_model_combo", None)
+        label = getattr(self, "_tinyasr_status_label", None)
+        progress = getattr(self, "_tinyasr_progress", None)
+        root = getattr(self, "_tinyasr_download_root", None)
+        if combo is None or label is None or progress is None or root is None:
+            return
+        model = str(combo.currentData() or "")
+        if not model:
+            label.setText("")
+            progress.setVisible(False)
+            return
+        language_combo = getattr(self, "_tinyasr_language_combo", None)
+        language = str(language_combo.currentData() or "") if language_combo is not None else ""
+        state = tinyasr_download_state(root, model, language)
+        status = str(state.get("state", "missing"))
+        if status == "ready":
+            size = int(state.get("downloaded") or state.get("total") or 0)
+            label.setText(
+                tr("Модель «{}» готова ✓{}").format(
+                    model, f" ({format_bytes(size)})" if size else ""
+                )
+            )
+            label.setStyleSheet("color: #2e7d32;")
+            progress.setVisible(False)
+        elif status == "downloading":
+            downloaded = int(state.get("downloaded") or 0)
+            total = int(state.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(downloaded * 100 / total)))
+                progress.setRange(0, 100)
+                progress.setValue(percent)
+                label.setText(
+                    tr("Скачивается модель «{}»: {}% ({} из {})").format(
+                        model, percent, format_bytes(downloaded), format_bytes(total)
+                    )
+                )
+            else:
+                progress.setRange(0, 0)
+                label.setText(
+                    tr("Скачивается модель «{}»: {}").format(
+                        model, format_bytes(downloaded)
+                    )
+                )
+            label.setStyleSheet("color: #1565c0;")
+            progress.setVisible(True)
+        elif status == "error":
+            label.setText(
+                tr("Ошибка загрузки модели «{}»: {}").format(
+                    model, state.get("error") or tr("неизвестная ошибка")
+                )
+            )
+            label.setStyleSheet("color: #c62828;")
+            progress.setVisible(False)
+        else:
+            label.setText(
+                tr("Модель «{}» не загружена — загрузка начнётся после выбора модели или сохранения настроек.").format(
+                    model
+                )
+            )
+            label.setStyleSheet("color: #666;")
+            progress.setVisible(False)
 
     def _on_whisper_model_changed(self, _index: int = 0) -> None:
         combo = getattr(self, "_whisper_model_combo", None)
@@ -1416,14 +1641,14 @@ class SettingsDialog(QDialog):
         mapping = {
             "llm": 0,
             "stt": 1,
+            "voice": 1,
             "tts": 2,
             "images": 3,
             "memory": 4,
             "sync": 5,
             "mcp": 6,
-            "voice": 7,
-            "system": 8,
-            "about": 9,
+            "system": 7,
+            "about": 8,
         }
         key = str(name or "").strip().lower()
         index = mapping.get(key)
@@ -2310,10 +2535,7 @@ class SettingsDialog(QDialog):
     def _mcp_refresh_clicked(self) -> None:
         self._refresh_mcp_table()
 
-    def _build_voice_tab(self) -> None:
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
+    def _add_voice_controls(self, tab: QWidget, layout: QVBoxLayout) -> None:
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -2501,7 +2723,6 @@ class SettingsDialog(QDialog):
         form.addRow("Порог громкости микрофона:", self._rms_threshold)
         layout.addLayout(form)
         layout.addStretch(1)
-        self._add_tab(tab, "Пробуждение и голос")
 
     def _build_system_tab(self) -> None:
         tab = QWidget(self)
@@ -2741,6 +2962,12 @@ class SettingsDialog(QDialog):
             "compute_type": self._data_of(lw["compute_type"]),
             "language": self._data_of(lw["language"]),
         }
+        ta = self._stt_pages["tinyasr"]
+        stt_sections["tinyasr"] = {
+            "model": self._data_of(ta["model"]),
+            "language": self._data_of(ta["language"]),
+            "threads": int(ta["threads"].value()),
+        }
         oa = self._stt_pages["openai"]
         stt_sections["openai"] = {
             "base_url": self._text_of(oa["base_url"]),
@@ -2938,6 +3165,14 @@ class SettingsDialog(QDialog):
         if active == "local_whisper":
             if not stt[active].get("model"):
                 return "Выберите модель faster-whisper."
+        elif active == "tinyasr":
+            try:
+                model_id = resolve_tinyasr_model_id(
+                    stt[active].get("model"), stt[active].get("language")
+                )
+                resolve_tinyasr_language(model_id, stt[active].get("language"))
+            except ValueError as exc:
+                return str(exc)
         elif not stt[active].get("model") or not stt[active].get("base_url"):
             return "Выберите модель и Base URL для выбранного провайдера распознавания речи."
         tts = updates["tts"]
@@ -3101,6 +3336,15 @@ class SettingsDialog(QDialog):
                 state = whisper_download_state(root, model)
                 if state.get("state") in {"missing", "error"}:
                     start_whisper_download(root, model)
+        if str(updates.get("stt", {}).get("active", "")) == "tinyasr":
+            tinyasr_page = updates["stt"].get("tinyasr", {})
+            model = str(tinyasr_page.get("model") or "")
+            language = str(tinyasr_page.get("language") or "")
+            root = getattr(self, "_tinyasr_download_root", None)
+            if model and root is not None:
+                state = tinyasr_download_state(root, model, language)
+                if state.get("state") in {"missing", "error"}:
+                    start_tinyasr_download(root, model, language)
         audio_updates = updates.get("audio", {})
         if str(audio_updates.get("listening_mode", "wake_word")) == "continuous_whisper":
             continuous_model = str(audio_updates.get("continuous", {}).get("model") or "")
@@ -3120,6 +3364,7 @@ class SettingsDialog(QDialog):
     def _stop_timers(self) -> None:
         for name in (
             "_whisper_timer",
+            "_tinyasr_timer",
             "_image_timer",
             "_piper_timer",
             "_sync_timer",

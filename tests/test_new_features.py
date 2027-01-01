@@ -74,6 +74,8 @@ def test_default_config_values():
     assert cfg.get("images.enabled") is False
     assert cfg.get("audio.silence_ms") == 2000
     assert cfg.get("stt.local_whisper.model") == "small"
+    assert cfg.get("stt.tinyasr.model") == "en-ru-uk"
+    assert cfg.get("stt.tinyasr.language") == "ru"
     assert cfg.get("audio.clarify_timeout_s") == 10
     assert cfg.get("voice.speak_progress") is True
     assert cfg.get("skills.auto_learn") is True

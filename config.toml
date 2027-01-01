@@ -115,7 +115,7 @@ temperature = 0.2
 timeout_s = 180
 
 [stt]
-active = "local_whisper"   # local_whisper | openai | "pkg.module:Class"
+active = "local_whisper"   # local_whisper | tinyasr | openai | "pkg.module:Class"
 
 [stt.local_whisper]
 model = "small"
@@ -123,6 +123,12 @@ device = "auto"
 compute_type = "auto"
 language = "ru"
 download_root = "models/whisper"
+
+[stt.tinyasr]
+model = "en-ru-uk"        # TinyASR model bundle (or empty = choose by language)
+language = "ru"           # empty = auto-detect language via tinylid
+threads = 0               # 0 = auto (up to 4 CPU threads)
+download_root = "models/tinyasr"
 
 [stt.openai]
 base_url = "https://api.openai.com/v1"

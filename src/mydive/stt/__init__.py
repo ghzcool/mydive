@@ -9,9 +9,11 @@ from ..plugins import load_provider
 from .base import STTClient
 from .local_whisper import LocalWhisperSTT
 from .openai_transcribe import OpenAITranscribeSTT
+from .tinyasr_native import TinyAsrSTT
 
 BUILTINS: dict[str, Callable[[dict[str, Any]], STTClient]] = {
     "local_whisper": LocalWhisperSTT,
+    "tinyasr": TinyAsrSTT,
     "openai": OpenAITranscribeSTT,
 }
 

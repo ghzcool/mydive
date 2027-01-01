@@ -360,6 +360,100 @@ def test_settings_tool_supports_indicator_visibility_and_fade(tmp_path: Path):
     assert "indicator_auto_hide" in summary
 
 
+def test_settings_speech_tab_merges_recognition_pages_and_tinyasr(qapp, tmp_path: Path, monkeypatch):
+    project = _temp_project(tmp_path)
+    config_path = project / "config.toml"
+    starts: list[tuple[Any, str, str]] = []
+    states: dict[str, dict[str, Any]] = {}
+
+    def fake_state(root, model, language=""):
+        if model in states:
+            return dict(states[model])
+        return {"state": "missing", "downloaded": 0, "total": 100, "error": ""}
+
+    monkeypatch.setattr("mydive.desktop.settings_dialog.tinyasr_download_state", fake_state)
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.start_tinyasr_download",
+        lambda root, model, language="": starts.append((root, str(model), str(language)))
+        or {"state": "downloading"},
+    )
+    cfg = Config.load(config_path)
+    dialog = SettingsDialog(cfg, config_path)
+    tab_names = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
+    assert "Распознавание речи" in tab_names
+    assert "Пробуждение и голос" not in tab_names
+    assert len(tab_names) == 9
+    dialog.select_tab("voice")
+    assert dialog.tabs.currentIndex() == 1
+    tab_widget = dialog.tabs.currentWidget().widget()
+    for widget in (
+        dialog._stt_combo,
+        dialog._listening_mode,
+        dialog._continuous_whisper_model,
+        dialog._wake_phrase,
+        dialog._wake_model_path,
+        dialog._voice_language,
+    ):
+        assert tab_widget.isAncestorOf(widget)
+
+    assert dialog._stt_combo.findData("tinyasr") >= 0
+    dialog._stt_combo.setCurrentIndex(dialog._stt_combo.findData("tinyasr"))
+    assert starts and starts[-1][1] == "en-ru-uk" and starts[-1][2] == "ru"
+    assert dialog._tinyasr_language_combo.currentData() == "ru"
+    dialog._tinyasr_model_combo.setCurrentIndex(dialog._tinyasr_model_combo.findData("fr-de"))
+    assert dialog._tinyasr_language_combo.currentData() == "fr"
+    assert "de" in [dialog._tinyasr_language_combo.itemData(i) for i in range(dialog._tinyasr_language_combo.count())]
+    dialog._tinyasr_language_combo.setCurrentIndex(dialog._tinyasr_language_combo.findData("de"))
+    dialog._tinyasr_threads_spin.setValue(3)
+    updates, _env = dialog._collect()
+    assert updates["stt"]["active"] == "tinyasr"
+    assert updates["stt"]["tinyasr"] == {"model": "fr-de", "language": "de", "threads": 3}
+    assert dialog._validate(updates) is None
+
+    states["fr-de"] = {"state": "downloading", "downloaded": 50, "total": 100, "error": ""}
+    dialog._update_tinyasr_status()
+    assert "50%" in dialog._tinyasr_status_label.text()
+    assert dialog._tinyasr_progress.value() == 50
+    states["fr-de"] = {"state": "ready", "downloaded": 42000000, "total": 42000000, "error": ""}
+    dialog._update_tinyasr_status()
+    assert "готова" in dialog._tinyasr_status_label.text().lower()
+
+    dialog.accept()
+    saved = Config.load(config_path)
+    assert saved.get("stt.active") == "tinyasr"
+    assert saved.get("stt.tinyasr.model") == "fr-de"
+    assert saved.get("stt.tinyasr.language") == "de"
+    assert saved.get("stt.tinyasr.threads") == 3
+    dialog._whisper_timer.stop()
+    dialog._tinyasr_timer.stop()
+    dialog.close()
+
+
+def test_settings_tool_supports_tinyasr(tmp_path: Path):
+    from mydive.tools.settings import SettingsTool
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('[stt]\nactive = "local_whisper"\n', encoding="utf-8")
+    tool = SettingsTool({"_root": str(tmp_path), "_config_path": "config.toml"})
+    result = tool.run(
+        action="set",
+        changes={
+            "stt.active": "tinyasr",
+            "stt.tinyasr.model": "en-ru-uk",
+            "stt.tinyasr.language": "ru",
+            "stt.tinyasr.threads": 2,
+        },
+    )
+    assert not result.is_error
+    saved = Config.load(config_path)
+    assert saved.get("stt.active") == "tinyasr"
+    assert saved.get("stt.tinyasr.model") == "en-ru-uk"
+    assert saved.get("stt.tinyasr.language") == "ru"
+    assert saved.get("stt.tinyasr.threads") == 2
+    summary = tool.run(action="get").text
+    assert "tinyasr" in summary
+
+
 def test_settings_dialog_validation_and_tts_pages(qapp, tmp_path: Path):
     project = _temp_project(tmp_path)
     config_path = project / "config.toml"
