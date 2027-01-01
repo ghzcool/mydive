@@ -958,6 +958,25 @@ class VoiceAssistant:
         except Exception:  # noqa: BLE001
             pass
         try:
+            wake = getattr(self, "wake", None)
+            if wake is not None and hasattr(wake, "close"):
+                wake.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            stt = getattr(self, "stt", None)
+            if stt is not None and hasattr(stt, "close"):
+                stt.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(self, "continuous_stt", None) is not self.stt:
+            try:
+                continuous_stt = getattr(self, "continuous_stt", None)
+                if continuous_stt is not None and hasattr(continuous_stt, "close"):
+                    continuous_stt.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
             stop = getattr(self.player, "stop", None)
             if callable(stop):
                 stop()
@@ -2565,23 +2584,6 @@ def build_voice_assistant(
         continuous_options["clarify_timeout_s"] = float(
             cont.get("clarify_timeout_s", cfg.get("audio.clarify_timeout_s", 10.0)) or 10.0
         )
-        language = str(
-            cont.get("language")
-            or cfg.get("stt.local_whisper.language")
-            or cfg.get("voice.language")
-            or "ru"
-        ).strip()
-        continuous_stt = LocalWhisperSTT(
-            {
-                "model": str(cont.get("model") or cfg.get("stt.local_whisper.model", "small")),
-                "device": str(cont.get("device") or "cpu"),
-                "compute_type": str(cont.get("compute_type") or "int8"),
-                "language": language,
-                "download_root": str(cfg.get("stt.local_whisper.download_root", "models/whisper")),
-                "_root": str(cfg.root),
-                "beam_size": int(cont.get("beam_size", 5) or 5),
-            }
-        )
         criterion = str(
             cont.get("filter_criterion") or DEFAULT_CONTINUOUS_FILTER_CRITERION
         ).strip()
@@ -2599,10 +2601,13 @@ def build_voice_assistant(
             pre_roll_ms=int(cont.get("pre_roll_ms", 320)),
             speech_pad_ms=int(cont.get("speech_pad_ms", 250)),
         )
+    active_stt = create_stt(cfg)
+    if continuous_mode:
+        continuous_stt = active_stt
     assistant = VoiceAssistant(
         mic=Microphone(audio_options),
         wake=create_wake(cfg),
-        stt=create_stt(cfg),
+        stt=active_stt,
         tts=create_tts(cfg),
         player=AudioPlayer(audio_options),
         agent=agent,

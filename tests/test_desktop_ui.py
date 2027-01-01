@@ -389,15 +389,19 @@ def test_settings_speech_tab_merges_recognition_pages_and_tinyasr(qapp, tmp_path
     for widget in (
         dialog._stt_combo,
         dialog._listening_mode,
-        dialog._continuous_whisper_model,
         dialog._wake_phrase,
         dialog._wake_model_path,
         dialog._voice_language,
     ):
         assert tab_widget.isAncestorOf(widget)
+    assert not hasattr(dialog, "_continuous_whisper_model")
 
     assert dialog._stt_combo.findData("tinyasr") >= 0
+    assert dialog._wake_model_path.isEnabled() is True
     dialog._stt_combo.setCurrentIndex(dialog._stt_combo.findData("tinyasr"))
+    assert dialog._wake_model_path.isEnabled() is False
+    assert dialog._wake_phrase.isEnabled() is True
+    assert "TinyASR" in dialog._wake_models_note.text()
     assert starts and starts[-1][1] == "en-ru-uk" and starts[-1][2] == "ru"
     assert dialog._tinyasr_language_combo.currentData() == "ru"
     dialog._tinyasr_model_combo.setCurrentIndex(dialog._tinyasr_model_combo.findData("fr-de"))

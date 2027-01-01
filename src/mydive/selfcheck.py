@@ -93,6 +93,7 @@ def run_selfcheck() -> int:
         "mydive.images.openrouter",
         "mydive.tts.openrouter",
         "mydive.wake.vosk_wake",
+        "mydive.wake.tinyasr_wake",
         "mydive.audio.continuous",
         "mydive.stt.local_whisper",
         "mydive.stt.compat",

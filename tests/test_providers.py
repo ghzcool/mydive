@@ -264,6 +264,107 @@ def test_tinyasr_stt_uses_native_engine_and_auto_language(tmp_path: Path, monkey
     stt_auto.close()
 
 
+def test_tinyasr_wake_detector_matches_phrase_and_auto_selects_with_tinyasr_stt(
+    tmp_path: Path, monkeypatch
+):
+    import mydive.wake as wake_pkg
+    import mydive.wake.tinyasr_wake as tw
+
+    events_seq = [
+        [{"type": "partial", "open": [{"text": "Компьютер."}], "tail": []}],
+        [{"type": "partial", "open": [{"text": "Компьютер,"}, {"text": "открой"}], "tail": []}],
+    ]
+
+    class FakeEngine:
+        def __init__(self, library_path):
+            self.library_path = library_path
+            self.loaded = None
+            self.start_calls = 0
+            self.closed = 0
+            self.push_calls = 0
+
+        def load_model(self, asr, vad, *, threads=0, tinylid_path=None):
+            self.loaded = (str(asr), str(vad), threads)
+
+        def _match_language(self, language):
+            return language
+
+        def start_stream(self, language=None, *, beam=0, low_cpu=False):
+            self.start_calls += 1
+            self.language = language
+
+        def push_stream(self, pcm):
+            self.push_calls += 1
+            return events_seq.pop(0) if events_seq else []
+
+        def close_stream(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(tw, "TinyAsrEngine", FakeEngine)
+    monkeypatch.setattr(tw, "find_tinyasr_library", lambda root: tmp_path / "tinyasr.dll")
+    monkeypatch.setattr(
+        tw.tm,
+        "ensure_downloaded",
+        lambda root, model, language=None: {
+            "asr": str(tmp_path / "en-ru-uk.tzf"),
+            "vad": str(tmp_path / "silero_vad.onnx"),
+            "model": model,
+            "language": language or "",
+        },
+    )
+    detector = tw.TinyAsrWakeDetector(
+        {
+            "phrase": "компьютер",
+            "aliases": ["комп"],
+            "model": "en-ru-uk",
+            "language": "ru",
+            "threads": 2,
+            "download_root": "models/tinyasr",
+            "_root": str(tmp_path),
+        }
+    )
+    assert detector.language == "ru"
+    assert detector._engine.loaded[2] == 2
+    pcm = b"\x00\x00" * 800
+    assert detector.feed(pcm) is True
+    assert detector._engine.start_calls == 2  # reset starts a fresh stream
+    assert detector.feed(pcm) is True  # alias/partial with "компьютер" also matches
+    detector.close()
+
+    # create_wake picks TinyASR automatically when TinyASR is the active STT.
+    chosen: list[dict[str, Any]] = []
+
+    class FakeWake:
+        def __init__(self, options):
+            chosen.append(dict(options))
+
+        def reset(self):
+            pass
+
+        def feed(self, pcm):
+            return False
+
+    monkeypatch.setitem(wake_pkg.BUILTINS, "tinyasr", FakeWake)
+    cfg = Config(
+        {
+            "stt": {
+                "active": "tinyasr",
+                "tinyasr": {"model": "en-ru-uk", "language": "ru", "threads": 2},
+            },
+            "wake": {"vosk": {"phrase": "компьютер", "aliases": ["комп"], "model_path": "models/x"}},
+        },
+        tmp_path,
+    )
+    result = wake_pkg.create_wake(cfg)
+    assert isinstance(result, FakeWake)
+    assert chosen and chosen[-1]["model"] == "en-ru-uk"
+    assert chosen[-1]["phrase"] == "компьютер"
+    assert chosen[-1]["aliases"] == ["комп"]
+
+
 def test_find_tinyasr_library_from_extracted_dependency_pack(tmp_path: Path, monkeypatch):
     from mydive.stt.tinyasr_native import find_tinyasr_library
 

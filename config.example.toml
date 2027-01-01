@@ -223,7 +223,7 @@ api_key_env = "OPENROUTER_API_KEY"
 timeout_s = 300
 
 [wake]
-active = "vosk"
+active = "vosk"            # awake detector: vosk; when stt.active = "tinyasr" the same TinyASR model detects the wake phrase
 
 [wake.vosk]
 # Model options: models/vosk-model-small-ru-0.22 (~46 MB, fast default),
@@ -248,13 +248,10 @@ clarify_timeout_s = 10        # how long ask_user waits for a spoken answer befo
 clarify_silence_ms = 900
 clarify_max_duration_s = 15
 block_ms = 50
-listening_mode = "wake_word"   # wake_word (Vosk) | continuous_whisper (Silero pause + faster-whisper CPU + LLM filter)
+listening_mode = "wake_word"   # wake_word | continuous_whisper (Silero pause + active STT model + LLM filter)
 
 [audio.continuous]
-model = "small"
-device = "cpu"
-compute_type = "int8"
-language = ""          # empty = stt.local_whisper.language (ru)
+# The speech model is the single active STT provider/model configured in [stt].
 min_speech_ms = 200
 pre_roll_ms = 320
 speech_pad_ms = 250

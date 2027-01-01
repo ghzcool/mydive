@@ -116,6 +116,7 @@ class TinyAsrEngine:
         self.version = version
         self._models: Any = None
         self._lid: Any = None
+        self._session: Any = None
         self.languages: tuple[str, ...] = ()
         self.threads = 1
 
@@ -158,6 +159,26 @@ class TinyAsrEngine:
         lib.tinyasr_file_next.restype = ctypes.c_char_p
         lib.tinyasr_file_free.argtypes = [ctypes.c_void_p]
         lib.tinyasr_file_free.restype = None
+        lib.tinyasr_session_new.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.tinyasr_session_new.restype = ctypes.c_void_p
+        lib.tinyasr_session_push.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        lib.tinyasr_session_push.restype = ctypes.c_char_p
+        lib.tinyasr_session_finish.argtypes = [ctypes.c_void_p]
+        lib.tinyasr_session_finish.restype = ctypes.c_char_p
+        lib.tinyasr_session_free.argtypes = [ctypes.c_void_p]
+        lib.tinyasr_session_free.restype = None
         lib.tinylid_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         lib.tinylid_load.restype = ctypes.c_void_p
         lib.tinylid_free.argtypes = [ctypes.c_void_p]
@@ -310,7 +331,74 @@ class TinyAsrEngine:
             self._lib.tinyasr_file_free(handle)
         return _words_to_text(pieces)
 
+    @staticmethod
+    def _parse_events(raw: Any) -> list[dict[str, Any]]:
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - ignore a malformed event batch
+            return []
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def start_stream(
+        self,
+        language: str | None = None,
+        *,
+        beam: int = 0,
+        low_cpu: bool = False,
+    ) -> None:
+        """Open a live TinyASR streaming session (used for wake-word detection)."""
+        if not self._models:
+            raise TinyAsrError("TinyASR model is not loaded")
+        self.close_stream()
+        chosen = self._match_language(language)
+        if not chosen:
+            chosen = self.languages[0] if self.languages else ""
+        if not chosen:
+            raise TinyAsrError("TinyASR model has no language for streaming")
+        err = _err_buffer()
+        session = self._lib.tinyasr_session_new(
+            self._models,
+            chosen.encode("utf-8"),
+            None,
+            max(0, int(beam or 0)),
+            1 if low_cpu else 0,
+            ctypes.cast(err, ctypes.c_void_p),
+            len(err),
+        )
+        if not session:
+            raise TinyAsrError(f"TinyASR failed to start live session: {_err_text(err)}")
+        self._session = session
+
+    def push_stream(self, pcm: np.ndarray) -> list[dict[str, Any]]:
+        if not self._session:
+            raise TinyAsrError("TinyASR live session is not started")
+        samples = np.ascontiguousarray(np.asarray(pcm, dtype=np.float32).reshape(-1))
+        if samples.size == 0:
+            return []
+        raw = self._lib.tinyasr_session_push(
+            self._session,
+            samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            samples.size,
+        )
+        return self._parse_events(raw)
+
+    def finish_stream(self) -> list[dict[str, Any]]:
+        if not self._session:
+            return []
+        return self._parse_events(self._lib.tinyasr_session_finish(self._session))
+
+    def close_stream(self) -> None:
+        if self._session:
+            try:
+                self._lib.tinyasr_session_free(self._session)
+            except Exception:  # noqa: BLE001
+                pass
+            self._session = None
+
     def close(self) -> None:
+        self.close_stream()
         if self._lid:
             try:
                 self._lib.tinylid_free(self._lid)

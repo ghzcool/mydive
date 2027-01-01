@@ -577,11 +577,11 @@ def test_continuous_voice_startup_does_not_require_pyav(monkeypatch, tmp_path: P
         def __init__(self, _cfg, *, criterion=None):
             captured["criterion"] = criterion
 
-    monkeypatch.setattr(voice_mod, "LocalWhisperSTT", FakeContinuousSTT)
     monkeypatch.setattr(voice_mod, "ContinuousCommandFilter", FakeContinuousFilter)
     monkeypatch.setattr(voice_mod, "Microphone", lambda _options: _FakeMic([]))
     monkeypatch.setattr(voice_mod, "create_wake", lambda _cfg: _FakeWake())
-    monkeypatch.setattr(voice_mod, "create_stt", lambda _cfg: _FakeSTT(""))
+    active_stt = _FakeSTT("")
+    monkeypatch.setattr(voice_mod, "create_stt", lambda _cfg: active_stt)
     monkeypatch.setattr(voice_mod, "create_tts", lambda _cfg: _FakeTTS())
     monkeypatch.setattr(voice_mod, "AudioPlayer", lambda _options: _FakePlayer())
     monkeypatch.setattr(voice_mod, "build_agent", lambda *_a, **_k: _FakeAgent())
@@ -589,8 +589,8 @@ def test_continuous_voice_startup_does_not_require_pyav(monkeypatch, tmp_path: P
     try:
         assert assistant.continuous_mode is True
         assert assistant.continuous_segmenter is not None
+        assert assistant.continuous_stt is active_stt
         assert sys.modules["av"] is not None
-        assert captured["stt_options"]["model"] == "small"
     finally:
         assistant.close()
 
@@ -605,7 +605,6 @@ def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
                 "listening_mode": "continuous_whisper",
                 "silence_ms": 900,
                 "continuous": {
-                    "model": "tiny",
                     "filter_criterion": "Только команды про файлы",
                     "clarify_timeout_s": 7,
                     "pause_ms": 700,
@@ -616,10 +615,6 @@ def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
     )
     captured: dict[str, object] = {}
 
-    class FakeContinuousSTT:
-        def __init__(self, options):
-            captured["stt_options"] = dict(options)
-
     class FakeContinuousFilter:
         def __init__(self, _cfg, *, criterion=None):
             captured["criterion"] = criterion
@@ -628,19 +623,25 @@ def test_build_voice_assistant_wires_continuous_configuration(monkeypatch):
         def reset(self):
             pass
 
-    monkeypatch.setattr(voice_mod, "LocalWhisperSTT", FakeContinuousSTT)
+    active_stt = _FakeSTT("")
+
+    def fake_create_stt(_cfg):
+        captured["create_stt_calls"] = int(captured.get("create_stt_calls", 0)) + 1
+        return active_stt
+
     monkeypatch.setattr(voice_mod, "ContinuousCommandFilter", FakeContinuousFilter)
     monkeypatch.setattr(voice_mod, "PauseSegmenter", lambda **_kw: FakePauseSegmenter())
     monkeypatch.setattr(voice_mod, "Microphone", lambda _options: _FakeMic([]))
     monkeypatch.setattr(voice_mod, "create_wake", lambda _cfg: _FakeWake())
-    monkeypatch.setattr(voice_mod, "create_stt", lambda _cfg: _FakeSTT(""))
+    monkeypatch.setattr(voice_mod, "create_stt", fake_create_stt)
     monkeypatch.setattr(voice_mod, "create_tts", lambda _cfg: _FakeTTS())
     monkeypatch.setattr(voice_mod, "AudioPlayer", lambda _options: _FakePlayer())
     monkeypatch.setattr(voice_mod, "build_agent", lambda *_a, **_k: _FakeAgent())
     assistant = voice_mod.build_voice_assistant(cfg, should_continue=lambda: False)
     assert assistant.continuous_mode is True
-    assert captured["stt_options"]["model"] == "tiny"
-    assert captured["stt_options"]["device"] == "cpu"
+    assert assistant.continuous_stt is active_stt
+    assert assistant.stt is active_stt
+    assert captured["create_stt_calls"] == 1
     assert captured["criterion"] == "Только команды про файлы"
     assert assistant.continuous_options["pause_ms"] == 900
     assert assistant.continuous_clarify_timeout_s == 7.0
@@ -657,7 +658,6 @@ def test_settings_tool_supports_continuous_paths(tmp_path: Path):
         action="set",
         changes={
             "audio.listening_mode": "continuous_whisper",
-            "audio.continuous.model": "tiny",
             "audio.continuous.filter_criterion": "Только файлы",
             "audio.silence_ms": 900,
         },
@@ -665,14 +665,16 @@ def test_settings_tool_supports_continuous_paths(tmp_path: Path):
     assert not result.is_error
     saved = Config.load(config_path)
     assert saved.get("audio.listening_mode") == "continuous_whisper"
-    assert saved.get("audio.continuous.model") == "tiny"
     assert saved.get("audio.continuous.filter_criterion") == "Только файлы"
     assert saved.get("audio.silence_ms") == 900
     summary = tool.run(action="get").text
     assert "continuous_whisper" in summary
+    # There is one STT model setting; the old separate continuous model path is gone.
+    with pytest.raises(ValueError):
+        tool.run(action="set", path="audio.continuous.model", value="tiny")
 
 
-def test_settings_dialog_saves_continuous_mode_model_and_criterion(tmp_path: Path, monkeypatch):
+def test_settings_dialog_saves_continuous_mode_criterion_and_single_stt(tmp_path: Path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -681,6 +683,11 @@ def test_settings_dialog_saves_continuous_mode_model_and_criterion(tmp_path: Pat
     from mydive.desktop.settings_dialog import SettingsDialog
 
     monkeypatch.setattr("mydive.desktop.settings_dialog.start_whisper_download", lambda *_a, **_k: None)
+    monkeypatch.setattr("mydive.desktop.settings_dialog.start_tinyasr_download", lambda *_a, **_k: {"state": "downloading"})
+    monkeypatch.setattr(
+        "mydive.desktop.settings_dialog.tinyasr_download_state",
+        lambda *_a, **_k: {"state": "missing", "downloaded": 0, "total": 100, "error": ""},
+    )
     monkeypatch.setattr("mydive.desktop.settings_dialog.is_autostart_enabled", lambda: False)
     monkeypatch.setattr("mydive.desktop.settings_dialog.set_autostart", lambda *_a, **_k: None)
     (tmp_path / "config.toml").write_text(
@@ -690,18 +697,20 @@ def test_settings_dialog_saves_continuous_mode_model_and_criterion(tmp_path: Pat
     (tmp_path / ".env").write_text("OPENCODE_API_KEY=old\n", encoding="utf-8")
     config_path = tmp_path / "config.toml"
     dialog = SettingsDialog(Config.load(config_path), config_path)
+    assert not hasattr(dialog, "_continuous_whisper_model")
+    dialog._stt_combo.setCurrentIndex(dialog._stt_combo.findData("tinyasr"))
     dialog._listening_mode.setCurrentIndex(
         dialog._listening_mode.findData("continuous_whisper")
     )
-    dialog._continuous_whisper_model.setCurrentIndex(
-        dialog._continuous_whisper_model.findData("tiny")
-    )
     dialog._continuous_filter_criterion.setPlainText("Только команды про файлы")
+    assert not dialog._wake_phrase.isEnabled()
     updates, _env = dialog._collect()
+    assert updates["stt"]["active"] == "tinyasr"
+    assert updates["stt"]["tinyasr"]["model"] == "en-ru-uk"
     assert updates["audio"]["listening_mode"] == "continuous_whisper"
-    assert updates["audio"]["continuous"]["model"] == "tiny"
-    assert updates["audio"]["continuous"]["filter_criterion"] == "Только команды про файлы"
+    assert updates["audio"]["continuous"] == {"filter_criterion": "Только команды про файлы"}
     assert dialog._validate(updates) is None
     dialog._whisper_timer.stop()
+    dialog._tinyasr_timer.stop()
     dialog.close()
     app.processEvents()
